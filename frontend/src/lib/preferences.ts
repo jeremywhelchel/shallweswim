@@ -1,4 +1,4 @@
-const PREFERENCES_KEY = "shallweswim.appPreferences";
+export const PREFERENCES_STORAGE_KEY = "shallweswim.appPreferences";
 const PREFERENCES_VERSION = 1;
 
 export type TemperatureUnit = "F" | "C";
@@ -20,7 +20,7 @@ let appVisitRecordedForThisPage = false;
 
 export function readAppPreferences(): AppPreferences {
   try {
-    const raw = window.localStorage.getItem(PREFERENCES_KEY);
+    const raw = window.localStorage.getItem(PREFERENCES_STORAGE_KEY);
     if (!raw) {
       return defaultPreferences();
     }
@@ -34,7 +34,7 @@ export function readAppPreferences(): AppPreferences {
 export function writeAppPreferences(preferences: AppPreferences) {
   try {
     window.localStorage.setItem(
-      PREFERENCES_KEY,
+      PREFERENCES_STORAGE_KEY,
       JSON.stringify(normalizePreferences(preferences)),
     );
   } catch {

@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { BrowserRouter, Route, Routes, useParams } from "react-router-dom";
-import { useAppBootstrap } from "../api/bootstrap";
+import { useBootstrapView } from "../api/bootstrap";
 import { AppShell } from "../components/AppShell";
+import { assertNever } from "../lib/assertNever";
 import {
   clearLastLocationCode,
   getLastLocationCode,
@@ -26,61 +27,74 @@ const queryClient = new QueryClient({
 });
 
 function DefaultLocationPage() {
-  const bootstrap = useAppBootstrap();
+  const bootstrap = useBootstrapView();
+  const data = bootstrap.kind === "ready" ? bootstrap.data : null;
   const savedLocationCode = getLastLocationCode();
   const savedLocationIsValid = Boolean(
-    bootstrap.data &&
-      savedLocationCode &&
-      bootstrap.data.locations[savedLocationCode],
+    data && savedLocationCode && data.locations[savedLocationCode],
   );
 
   useEffect(() => {
-    if (bootstrap.data && savedLocationCode && !savedLocationIsValid) {
+    if (data && savedLocationCode && !savedLocationIsValid) {
       clearLastLocationCode();
     }
-  }, [bootstrap.data, savedLocationCode, savedLocationIsValid]);
+  }, [data, savedLocationCode, savedLocationIsValid]);
 
-  if (bootstrap.isLoading) {
-    return <LocationPlaceholderPage preserveDefaultUrl />;
+  switch (bootstrap.kind) {
+    case "loading":
+    case "failed":
+      return <LocationPlaceholderPage preserveDefaultUrl />;
+    case "ready": {
+      const locationCode =
+        savedLocationIsValid && savedLocationCode
+          ? savedLocationCode
+          : bootstrap.data.default_location_code;
+      return (
+        <LocationPage
+          bootstrap={bootstrap.data}
+          key={locationCode}
+          locationCode={locationCode}
+        />
+      );
+    }
+    default:
+      return assertNever(bootstrap);
   }
-
-  if (bootstrap.isError || !bootstrap.data) {
-    return <LocationPlaceholderPage preserveDefaultUrl />;
-  }
-
-  const locationCode =
-    savedLocationIsValid && savedLocationCode
-      ? savedLocationCode
-      : bootstrap.data.default_location_code;
-
-  return (
-    <LocationPage bootstrap={bootstrap.data} locationCode={locationCode} />
-  );
 }
 
-function LocationRoute() {
+export function LocationRoute() {
   const { locationCode } = useParams();
-  const bootstrap = useAppBootstrap();
-  const effectiveCode =
-    locationCode ?? bootstrap.data?.default_location_code ?? "nyc";
+  const bootstrap = useBootstrapView();
+  const data = bootstrap.kind === "ready" ? bootstrap.data : null;
+  const effectiveCode = locationCode ?? data?.default_location_code ?? "nyc";
 
   useEffect(() => {
-    if (bootstrap.data?.locations[effectiveCode]) {
+    if (data?.locations[effectiveCode]) {
       setLastLocationCode(effectiveCode);
     }
-  }, [bootstrap.data, effectiveCode]);
+  }, [data, effectiveCode]);
 
-  if (bootstrap.isLoading || bootstrap.isError || !bootstrap.data) {
-    return <LocationPlaceholderPage locationCode={locationCode} />;
+  switch (bootstrap.kind) {
+    case "loading":
+    case "failed":
+      return <LocationPlaceholderPage locationCode={locationCode} />;
+    case "ready":
+      // Keyed by location so the conditions observer, the webcam load latch,
+      // and local selections such as the temperature plot reset when
+      // navigating between locations. The temperature unit lives in
+      // localStorage and survives.
+      return bootstrap.data.locations[effectiveCode] ? (
+        <LocationPage
+          bootstrap={bootstrap.data}
+          key={effectiveCode}
+          locationCode={effectiveCode}
+        />
+      ) : (
+        <NotFoundPage />
+      );
+    default:
+      return assertNever(bootstrap);
   }
-
-  if (bootstrap.data.locations[effectiveCode]) {
-    return (
-      <LocationPage bootstrap={bootstrap.data} locationCode={effectiveCode} />
-    );
-  }
-
-  return <NotFoundPage />;
 }
 
 export function App() {

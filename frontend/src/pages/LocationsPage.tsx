@@ -1,16 +1,19 @@
 import { Link } from "react-router-dom";
-import { useAppBootstrap } from "../api/bootstrap";
-import { useLocationConditions } from "../api/conditions";
+import { useBootstrapView } from "../api/bootstrap";
+import {
+  CONDITIONS_REFRESH_ERROR_MESSAGE,
+  type ConditionsView,
+  useConditionsView,
+} from "../api/conditions";
 import type { components } from "../api/generated";
 import { PageMessage } from "../components/PageMessage";
 import { usePageTitle } from "../hooks/usePageTitle";
+import { useTemperatureUnit } from "../hooks/useTemperatureUnit";
+import { assertNever } from "../lib/assertNever";
 import { formatStationTimestamp } from "../lib/format";
 import { LOCATIONS_PAGE_TITLE } from "../lib/pageTitle";
-import { getTemperatureUnit } from "../lib/preferences";
-import {
-  formatWaterTemperature,
-  resolveTemperatureUnit,
-} from "../lib/temperature";
+import type { TemperatureUnit } from "../lib/preferences";
+import { formatWaterTemperature } from "../lib/temperature";
 
 type AppBootstrapResponse = components["schemas"]["AppBootstrapResponse"];
 type AppBootstrapLocation = components["schemas"]["AppBootstrapLocation"];
@@ -24,24 +27,25 @@ type FeatureChip = {
 };
 
 export function LocationsRoutePage() {
-  const bootstrap = useAppBootstrap();
+  const bootstrap = useBootstrapView();
   usePageTitle(LOCATIONS_PAGE_TITLE);
 
-  if (bootstrap.isLoading) {
-    return <PageMessage title="Loading locations" />;
+  switch (bootstrap.kind) {
+    case "loading":
+      return <PageMessage title="Loading locations" />;
+    case "failed":
+      return (
+        <PageMessage
+          body="The React shell loaded, but location metadata could not be fetched."
+          title="Locations unavailable"
+          tone="warning"
+        />
+      );
+    case "ready":
+      return <LocationsPage bootstrap={bootstrap.data} />;
+    default:
+      return assertNever(bootstrap);
   }
-
-  if (bootstrap.isError || !bootstrap.data) {
-    return (
-      <PageMessage
-        body="The React shell loaded, but location metadata could not be fetched."
-        title="Locations unavailable"
-        tone="warning"
-      />
-    );
-  }
-
-  return <LocationsPage bootstrap={bootstrap.data} />;
 }
 
 export function LocationsPage({
@@ -80,13 +84,11 @@ export function LocationsPage({
 function LocationCard({ location }: { location: AppBootstrapLocation }) {
   const metadata = location.metadata;
   const featureChips = locationFeatureChips(metadata.features);
-  const conditions = useLocationConditions(metadata.code);
-  const temperatureUnit = resolveTemperatureUnit({
-    locationDefault: metadata.default_temperature_unit,
-    preference: getTemperatureUnit(),
-  });
-  const temperature = temperatureStatus(conditions.data, temperatureUnit);
-  const hasTemperatureError = conditions.isError && !conditions.data;
+  const conditions = useConditionsView(metadata.code);
+  const [temperatureUnit] = useTemperatureUnit(
+    metadata.default_temperature_unit,
+  );
+  const temperature = temperatureStatus(conditions, temperatureUnit);
 
   return (
     <Link
@@ -113,18 +115,10 @@ function LocationCard({ location }: { location: AppBootstrapLocation }) {
       <div className="mt-4">
         <p className="text-sm text-slate-700">Water temperature</p>
         <p className="mt-1 font-mono font-semibold text-3xl text-swim-blue">
-          {conditions.isPending
-            ? "..."
-            : hasTemperatureError
-              ? "Unavailable"
-              : temperature.value}
+          {temperature.value}
         </p>
         <p className="mt-2 min-h-10 text-xs text-slate-600">
-          {conditions.isPending
-            ? "Loading latest reading..."
-            : hasTemperatureError
-              ? "Latest water temperature is unavailable."
-              : temperature.detail}
+          {temperature.detail}
         </p>
       </div>
 
@@ -147,17 +141,42 @@ function LocationCard({ location }: { location: AppBootstrapLocation }) {
   );
 }
 
+const UNAVAILABLE_TEMPERATURE = {
+  detail: "Latest water temperature is unavailable.",
+  value: "Unavailable",
+};
+
 function temperatureStatus(
-  conditions: LocationConditions | undefined,
-  temperatureUnit: components["schemas"]["AppLocationMetadata"]["default_temperature_unit"],
+  view: ConditionsView,
+  temperatureUnit: TemperatureUnit,
+): { detail: string; value: string } {
+  switch (view.kind) {
+    case "loading":
+      return { detail: "Loading latest reading...", value: "..." };
+    case "failed":
+      return UNAVAILABLE_TEMPERATURE;
+    case "ready": {
+      const reading = readyTemperatureStatus(view.data, temperatureUnit);
+      return view.refreshError
+        ? {
+            ...reading,
+            detail: `${reading.detail} ${CONDITIONS_REFRESH_ERROR_MESSAGE}`,
+          }
+        : reading;
+    }
+    default:
+      return assertNever(view);
+  }
+}
+
+function readyTemperatureStatus(
+  conditions: LocationConditions,
+  temperatureUnit: TemperatureUnit,
 ) {
-  const temperature = conditions?.temperature;
+  const temperature = conditions.temperature;
 
   if (!temperature) {
-    return {
-      detail: "Latest water temperature is unavailable.",
-      value: "Unavailable",
-    };
+    return UNAVAILABLE_TEMPERATURE;
   }
 
   const station = temperature.station_name ?? conditions.location.name;

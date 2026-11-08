@@ -1,12 +1,18 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
+import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import type { ConditionsView } from "../api/conditions";
 import type { components } from "../api/generated";
 import type { TransitStatus } from "../api/transit";
 import {
@@ -14,13 +20,32 @@ import {
   locationPageTitle,
   PAGE_NOT_FOUND_TITLE,
 } from "../lib/pageTitle";
-import { ConditionsSummary, LocationPage } from "../pages/LocationPage";
-import { LocationsPage } from "../pages/LocationsPage";
+import { EmbedPage } from "../pages/EmbedPage";
+import {
+  ConditionsSummary,
+  LocationPage,
+  PlannerPlotImage,
+} from "../pages/LocationPage";
+import { LocationPlaceholderPage } from "../pages/LocationPlaceholderPage";
+import { LocationsPage, LocationsRoutePage } from "../pages/LocationsPage";
 import { NotFoundPage } from "../pages/NotFoundPage";
+import { LocationRoute } from "./App";
+
+// Fixtures plan for 2026-05-13T08:30 New York time, which the planner accepts
+// only within its range of the current time, so pin the clock to 07:30 there
+// (as the e2e suite does). Only Date is faked; timers stay real for waitFor.
+const FIXED_NOW = new Date("2026-05-13T11:30:00Z");
 
 beforeEach(() => {
+  vi.useFakeTimers({ now: FIXED_NOW, toFake: ["Date"] });
   window.localStorage.clear();
   document.title = "shall we swim?";
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  onlineManager.setOnline(true);
 });
 
 const bootstrapPayload: components["schemas"]["AppBootstrapResponse"] = {
@@ -268,21 +293,23 @@ function renderLocationWithConditions({
   );
 }
 
+function readyView(
+  data: components["schemas"]["LocationConditions"],
+  { refreshError = false }: { refreshError?: boolean } = {},
+): ConditionsView {
+  return { kind: "ready", data, refreshError, isPlaceholder: false };
+}
+
 function renderConditions(
   overrides: Partial<components["schemas"]["LocationConditions"]> = {},
 ) {
   return render(
     <MemoryRouter>
       <ConditionsSummary
-        conditions={{
-          ...conditionsPayload,
-          ...overrides,
-        }}
-        hasError={false}
-        isLoading={false}
         location={bootstrapPayload.locations.nyc}
         onSetTemperatureUnit={() => {}}
         temperatureUnit="F"
+        view={readyView({ ...conditionsPayload, ...overrides })}
       />
     </MemoryRouter>,
   );
@@ -1830,11 +1857,10 @@ test("renders unavailable condition states on first-load failure", () => {
   render(
     <MemoryRouter>
       <ConditionsSummary
-        hasError
-        isLoading={false}
         location={bootstrapPayload.locations.nyc}
         onSetTemperatureUnit={() => {}}
         temperatureUnit="F"
+        view={{ kind: "failed" }}
       />
     </MemoryRouter>,
   );
@@ -1852,19 +1878,17 @@ test("keeps water movement summary when tide state is unavailable", () => {
   render(
     <MemoryRouter>
       <ConditionsSummary
-        conditions={{
+        location={bootstrapPayload.locations.nyc}
+        onSetTemperatureUnit={() => {}}
+        temperatureUnit="F"
+        view={readyView({
           ...conditionsPayload,
           tides: {
             past: conditionsPayload.tides?.past ?? [],
             next: conditionsPayload.tides?.next ?? [],
             state: null,
           },
-        }}
-        hasError={false}
-        isLoading={false}
-        location={bootstrapPayload.locations.nyc}
-        onSetTemperatureUnit={() => {}}
-        temperatureUnit="F"
+        })}
       />
     </MemoryRouter>,
   );
@@ -2189,4 +2213,300 @@ test("stops presenting an old observed flow as the current condition", () => {
   expect(screen.getByText("0.8 kt")).toBeVisible();
   expect(screen.getByText("3 days ago")).toBeVisible();
   expect(screen.getByText(/No newer reading is available/)).toBeVisible();
+});
+
+test("closing the planner returns to current conditions", async () => {
+  renderLocation({
+    initialEntry: "/nyc?planner=open&at=2026-05-13T08:30:00",
+  });
+  expect(screen.getByText("2.2 ft")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Plan" }));
+
+  await waitFor(() => {
+    expect(screen.getByText("1.6 ft")).toBeVisible();
+  });
+  expect(screen.queryByRole("region", { name: "Planner mode" })).toBeNull();
+  expect(screen.queryByText("May 13, 2026, 8:30 AM")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Now" })).toBeNull();
+});
+
+test("an out-of-range at shows current conditions with the slider at now", () => {
+  renderLocation({
+    initialEntry: "/nyc?planner=open&at=2026-05-15T08:30:00",
+  });
+
+  expect(screen.getByText("1.6 ft")).toBeVisible();
+  expect(screen.queryByText("Planned for")).toBeNull();
+  expect(screen.getByLabelText("Planner time")).toHaveValue("0");
+});
+
+test("detail is not offered without a detail plot", () => {
+  const location = syntheticLocation({
+    code: "dtl",
+    features: {
+      tides: true,
+      currents: true,
+      water_movement_planning: false,
+      water_movement_detail: true,
+      water_movement_detail_plot_type: null,
+    },
+  });
+
+  renderLocation({
+    bootstrap: syntheticBootstrap(location),
+    initialEntry: "/dtl?detail=open",
+    locationCode: "dtl",
+  });
+
+  expect(screen.queryByRole("button", { name: /details/i })).toBeNull();
+  expect(
+    screen.queryByRole("region", { name: /detail chart/ }),
+  ).not.toBeInTheDocument();
+});
+
+test("conditions that failed to refresh still report absent predictions as absent", () => {
+  render(
+    <MemoryRouter>
+      <ConditionsSummary
+        location={bootstrapPayload.locations.nyc}
+        onSetTemperatureUnit={() => {}}
+        temperatureUnit="F"
+        view={readyView(
+          { ...conditionsPayload, tides: null, current: null },
+          { refreshError: true },
+        )}
+      />
+    </MemoryRouter>,
+  );
+
+  expect(
+    screen.getByText("There's no tide or current prediction for this time."),
+  ).toBeVisible();
+  expect(screen.getByText("61.4°F")).toBeVisible();
+});
+
+test("the embed keeps last data on a refresh error and says predictions are absent", async () => {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+    },
+  });
+  queryClient.setQueryData(["app-bootstrap"], bootstrapPayload);
+  queryClient.setQueryData(["location-conditions", "nyc", null], {
+    ...conditionsPayload,
+    tides: null,
+    current: null,
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("{}", { status: 503 })),
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/nyc/embed"]}>
+        <Routes>
+          <Route path=":locationCode/embed" element={<EmbedPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  await act(() =>
+    queryClient.refetchQueries({ queryKey: ["location-conditions"] }),
+  );
+
+  expect(
+    await screen.findByText(
+      "Could not refresh latest conditions. Showing last loaded data.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByText("No tide prediction for this time.")).toBeVisible();
+  expect(
+    screen.getByText("No current prediction for this time."),
+  ).toBeVisible();
+  expect(screen.getByText("61.4°F")).toBeVisible();
+});
+
+test("the embed shows and saves the temperature unit preference", () => {
+  window.localStorage.setItem(
+    "shallweswim.appPreferences",
+    JSON.stringify({ version: 1, temperatureUnit: "C" }),
+  );
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+    },
+  });
+  queryClient.setQueryData(["app-bootstrap"], bootstrapPayload);
+  queryClient.setQueryData(
+    ["location-conditions", "nyc", null],
+    conditionsPayload,
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/nyc/embed"]}>
+        <Routes>
+          <Route path=":locationCode/embed" element={<EmbedPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  expect(screen.getByText("16.3°C")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "°F" }));
+  expect(screen.getByText("61.4°F")).toBeVisible();
+  expect(
+    JSON.parse(
+      window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+    ),
+  ).toMatchObject({ temperatureUnit: "F" });
+});
+
+test("navigating between locations does not show the previous location's conditions", () => {
+  const sfo = syntheticLocation({
+    code: "sfo",
+    features: { temperature: true, tides: true, currents: true },
+  });
+  const bootstrap = {
+    ...bootstrapPayload,
+    location_order: ["nyc", "sfo"],
+    locations: { ...bootstrapPayload.locations, sfo },
+  };
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+    },
+  });
+  queryClient.setQueryData(["app-bootstrap"], bootstrap);
+  queryClient.setQueryData(
+    ["location-conditions", "nyc", null],
+    conditionsPayload,
+  );
+  // sfo's conditions never arrive.
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>(() => {})),
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/nyc"]}>
+        <Routes>
+          <Route path=":locationCode" element={<LocationRoute />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("61.4°F")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("link", { name: "sfo" }));
+
+  expect(screen.getByText("Test SFO")).toBeVisible();
+  expect(screen.queryByText("61.4°F")).toBeNull();
+  expect(screen.getByText("Loading the latest station reading.")).toBeVisible();
+});
+
+test("an offline bootstrap fetch reads as loading, never location not found", async () => {
+  onlineManager.setOnline(false);
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <LocationPlaceholderPage locationCode="nyc" />
+        <LocationsRoutePage />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() =>
+    expect(queryClient.getQueryState(["app-bootstrap"])?.fetchStatus).toBe(
+      "paused",
+    ),
+  );
+  expect(screen.getByText("Loading app shell")).toBeVisible();
+  expect(screen.getByText("Loading locations")).toBeVisible();
+  expect(screen.queryByText("Location not found")).toBeNull();
+  expect(screen.queryByText("Locations unavailable")).toBeNull();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+describe("planner chart", () => {
+  const preloads: Array<{
+    onerror: (() => void) | null;
+    onload: (() => void) | null;
+    src: string;
+  }> = [];
+
+  beforeEach(() => {
+    preloads.length = 0;
+    vi.stubGlobal(
+      "Image",
+      class {
+        onerror: (() => void) | null = null;
+        onload: (() => void) | null = null;
+        #src = "";
+        get src() {
+          return this.#src;
+        }
+        set src(value: string) {
+          this.#src = value;
+          preloads.push(this);
+        }
+      },
+    );
+  });
+
+  test("a failed first image shows an unavailable state", () => {
+    render(<PlannerPlotImage alt="Chart for 8:00 AM" src="/plot?at=8" />);
+
+    fireEvent.error(screen.getByRole("img", { name: "Chart for 8:00 AM" }));
+
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(
+      screen.getByText("Chart for 8:00 AM is unavailable right now."),
+    ).toBeVisible();
+  });
+
+  test("a failed preload replaces the old chart with an unavailable state for the new time", () => {
+    const view = render(
+      <PlannerPlotImage alt="Chart for 8:00 AM" src="/plot?at=8" />,
+    );
+    view.rerender(
+      <PlannerPlotImage alt="Chart for 9:00 AM" src="/plot?at=9" />,
+    );
+
+    expect(
+      screen.getByRole("img", { name: "Chart for 8:00 AM" }),
+    ).toBeVisible();
+    expect(screen.getByText("Updating")).toBeVisible();
+    const preload = preloads.find((image) => image.src === "/plot?at=9");
+    expect(preload).toBeDefined();
+
+    act(() => preload?.onerror?.());
+
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(
+      screen.getByText("Chart for 9:00 AM is unavailable right now."),
+    ).toBeVisible();
+  });
+
+  test("a loaded preload replaces the old chart", () => {
+    const view = render(
+      <PlannerPlotImage alt="Chart for 8:00 AM" src="/plot?at=8" />,
+    );
+    view.rerender(
+      <PlannerPlotImage alt="Chart for 9:00 AM" src="/plot?at=9" />,
+    );
+
+    act(() => preloads.find((image) => image.src === "/plot?at=9")?.onload?.());
+
+    expect(
+      screen.getByRole("img", { name: "Chart for 9:00 AM" }),
+    ).toHaveAttribute("src", "/plot?at=9");
+    expect(screen.queryByText("Updating")).toBeNull();
+  });
 });

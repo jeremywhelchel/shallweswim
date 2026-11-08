@@ -1142,9 +1142,15 @@ not a product requirement for this milestone.
   offset, e.g. `?at=2026-05-18T15:30:00`. The location code supplies the
   timezone; backend endpoints reject `Z`, explicit offsets, DST-ambiguous
   local instants, and times outside the ±24h prediction window.
+- An `?at=` that does not parse, or lies outside the scrubber's range
+  (3 hours back to 24 hours ahead of now), is treated as "now" everywhere:
+  label, scrubber, and requests. The scrubber position is derived from `?at=`
+  relative to the current time.
 - `?planner=open` controls in-card scrubber visibility independently of `?at=`.
 - `?detail=open` controls in-card detail-panel visibility independently of
-  `?planner=open` and `?at=`.
+  `?planner=open` and `?at=`, and only for locations with a detail plot.
+- `parsePlannerState` and `writePlannerState` (`src/lib/planner.ts`) are the
+  only reader and writer of these params.
 - Shift-aware backend endpoints accept `?at=` directly:
   `/api/{loc}/currents?at=…` and
   `/api/{loc}/plots/current_tide?at=…` or `/api/{loc}/plots/tide?at=…`.
@@ -1158,15 +1164,15 @@ History semantics:
 | Open planner controls from no-shift state          | adds `?planner=open`                      | push     |
 | Open detail panel from no-shift state              | adds `?detail=open`                       | push     |
 | Scrub time in planner controls                     | updates `?at=…`                           | replace  |
-| Close planner controls                             | drops `?planner=open`, keeps `?at`        | replace  |
+| Close planner controls                             | drops `?planner=open` and `?at`           | replace  |
 | Close detail panel                                 | drops `?detail=open`, keeps `?at`         | replace  |
 | Reset to now                                       | drops `?at`                               | replace  |
 
 Direct-entry edge case: if a user lands on
 `/{loc}?planner=open&at=…` via a shared link, browser Back follows
-normal browser history (leaves the app entirely). The in-app close control still
-replaces to `/{loc}?at=…` so dismissal behaves the same as in a fresh
-session. The same rule applies to `?detail=open&at=…`.
+normal browser history (leaves the app entirely). The in-app close control
+replaces to `/{loc}`, returning to current conditions. Closing the detail panel
+from `?detail=open&at=…` replaces to `/{loc}?at=…`.
 
 #### Capability Rules
 
@@ -1487,13 +1493,15 @@ Current behavior:
   not analytics: it stays on the device, is not sent to the backend, and exists
   only so the UI can avoid showing a prompt before the user has demonstrated
   repeat interest.
+- Persist the chosen temperature unit. The dashboard, the locations page, and
+  the embed all read it through `useTemperatureUnit`, falling back to the
+  location default, and follow a change made in another tab.
 
 Potential future persisted preferences:
 
 - selected temperature plot mode
 - dismissed existing-site adoption banner
 - dismissed or snoozed install-app prompt
-- preferred temperature unit
 
 ## External Embeds And Third-Party Data
 

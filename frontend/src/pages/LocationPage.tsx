@@ -1,4 +1,11 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import {
   Anchor,
   GitHub,
@@ -9,11 +16,18 @@ import {
   Video,
 } from "react-feather";
 import { Link, useSearchParams } from "react-router-dom";
-import { useLocationConditions } from "../api/conditions";
+import {
+  CONDITIONS_FAILED_MESSAGE,
+  CONDITIONS_REFRESH_ERROR_MESSAGE,
+  type ConditionsView,
+  useConditionsView,
+} from "../api/conditions";
 import type { components } from "../api/generated";
 import { useTransitRoute } from "../api/transit";
 import { useDeferredImage } from "../hooks/useDeferredImage";
 import { usePageTitle } from "../hooks/usePageTitle";
+import { useTemperatureUnit } from "../hooks/useTemperatureUnit";
+import { assertNever } from "../lib/assertNever";
 import {
   formatAge,
   formatMagnitude,
@@ -23,14 +37,27 @@ import {
 } from "../lib/format";
 import { LOCATION_NOT_FOUND_TITLE, locationPageTitle } from "../lib/pageTitle";
 import {
-  getTemperatureUnit,
-  setTemperatureUnit as persistTemperatureUnit,
-  type TemperatureUnit,
-} from "../lib/preferences";
-import {
-  formatWaterTemperature,
-  resolveTemperatureUnit,
-} from "../lib/temperature";
+  closeDetail,
+  closePlanner,
+  nextPlannerPlotState,
+  openDetail,
+  openPlanner,
+  PLANNER_MAX_MINUTES,
+  PLANNER_MIN_MINUTES,
+  PLANNER_STEP_MINUTES,
+  type PlannerCapabilities,
+  type PlannerState,
+  type PlannerTime,
+  parsePlannerState,
+  parseWallTime,
+  plannerSliderMinutes,
+  resetPlannerTime,
+  setPlannerOffset,
+  type WaterMovementPlotType,
+  writePlannerState,
+} from "../lib/planner";
+import type { TemperatureUnit } from "../lib/preferences";
+import { formatWaterTemperature } from "../lib/temperature";
 
 type AppBootstrapResponse = components["schemas"]["AppBootstrapResponse"];
 type AppBootstrapLocation = components["schemas"]["AppBootstrapLocation"];
@@ -45,9 +72,6 @@ type AppPresentationLink = components["schemas"]["AppPresentationLink"];
 type AppWebcamConfig = components["schemas"]["AppWebcamConfig"];
 type AppWindyConfig = components["schemas"]["AppWindyConfig"];
 
-const PLANNER_MIN_MINUTES = -180;
-const PLANNER_MAX_MINUTES = 1440;
-const PLANNER_STEP_MINUTES = 15;
 const AT_TIDE_EDGE_PCT = 0.07;
 const NEAR_TIDE_EDGE_PCT = 0.15;
 const GENTLE_CURRENT_MAX_KT = 0.4;
@@ -119,41 +143,39 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
       : LOCATION_NOT_FOUND_TITLE,
   );
   const [searchParams, setSearchParams] = useSearchParams();
-  const [preferredTemperatureUnit, setPreferredTemperatureUnit] =
-    useState<TemperatureUnit | null>(() => getTemperatureUnit());
+  const [temperatureUnit, setTemperatureUnit] = useTemperatureUnit(
+    location?.metadata.default_temperature_unit,
+  );
+  const features = location?.metadata.features;
   const supportsWaterMovementPlanning = Boolean(
-    location?.metadata.features.water_movement_planning,
+    features?.water_movement_planning,
   );
-  const supportsWaterMovementDetail = Boolean(
-    location?.metadata.features.water_movement_detail,
-  );
+  // Detail is only offered when there is a detail plot to show.
+  const detailPlotType = features?.water_movement_detail
+    ? (features.water_movement_detail_plot_type ?? null)
+    : null;
+  const supportsWaterMovementDetail = detailPlotType !== null;
   const showsWaterMovement = Boolean(
-    location?.metadata.features.tides ||
+    features?.tides ||
       supportsWaterMovementPlanning ||
-      supportsWaterMovementDetail,
+      features?.water_movement_detail,
   );
-  const showsObservedFlow = Boolean(
-    location?.metadata.features.currents && !showsWaterMovement,
-  );
+  const showsObservedFlow = Boolean(features?.currents && !showsWaterMovement);
   const hasWaterMovementControls =
     supportsWaterMovementPlanning || supportsWaterMovementDetail;
-  const plannerOpen =
-    supportsWaterMovementPlanning && searchParams.get("planner") === "open";
-  const detailOpen =
-    supportsWaterMovementDetail && searchParams.get("detail") === "open";
-  const plannerAt = supportsWaterMovementPlanning
-    ? searchParams.get("at")
-    : null;
-  const conditions = useLocationConditions(locationCode, plannerAt);
-  const firstConditionsSettled = !conditions.isPending;
-  const temperatureUnit = resolveTemperatureUnit({
-    locationDefault: location?.metadata.default_temperature_unit,
-    preference: preferredTemperatureUnit,
-  });
-  const setTemperatureUnit = (unit: TemperatureUnit) => {
-    setPreferredTemperatureUnit(unit);
-    persistTemperatureUnit(unit);
+  const plannerCapabilities: PlannerCapabilities = {
+    planning: supportsWaterMovementPlanning,
+    detailPlotType,
+    timezone: location?.metadata.timezone ?? "UTC",
   };
+  const planner = parsePlannerState(
+    searchParams,
+    plannerCapabilities,
+    new Date(),
+  );
+  const plannerAt = planner.time.kind === "planned" ? planner.time.at : null;
+  const conditions = useConditionsView(locationCode, plannerAt);
+  const firstConditionsSettled = conditions.kind !== "loading";
 
   if (!location) {
     return (
@@ -165,56 +187,26 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
     );
   }
 
-  const staleMessage =
-    conditions.isRefetchError && conditions.data
-      ? "Could not refresh latest conditions. Showing last loaded data."
-      : null;
-  const unavailableMessage =
-    conditions.isError && !conditions.data
-      ? "Unable to load latest conditions. Please try again later."
-      : null;
-  const setPlannerAt = (at: string | null) => {
-    const next = new URLSearchParams(searchParams);
-    next.set("planner", "open");
-    if (at) {
-      next.set("at", at);
-    } else {
-      next.delete("at");
-    }
-    setSearchParams(next, { replace: true });
+  const conditionsMessage = conditionsStatusMessage(conditions);
+  const applyPlanner = (
+    transition: (state: PlannerState) => PlannerState,
+    { replace }: { replace: boolean },
+  ) => {
+    // Re-parse at the moment of the event so offsets are relative to now.
+    const current = parsePlannerState(
+      searchParams,
+      plannerCapabilities,
+      new Date(),
+    );
+    setSearchParams(writePlannerState(transition(current), searchParams), {
+      replace,
+    });
   };
-  const resetPlannerAt = () => {
-    const next = new URLSearchParams(searchParams);
-    next.delete("at");
-    setSearchParams(next, { replace: true });
-  };
-  const openPlanner = () => {
-    const next = new URLSearchParams(searchParams);
-    next.set("planner", "open");
-    setSearchParams(next, { replace: false });
-  };
-  const closePlanner = () => {
-    const next = new URLSearchParams(searchParams);
-    next.delete("planner");
-    setSearchParams(next, { replace: true });
-  };
-  const openDetail = () => {
-    const next = new URLSearchParams(searchParams);
-    next.set("detail", "open");
-    setSearchParams(next, { replace: false });
-  };
-  const closeDetail = () => {
-    const next = new URLSearchParams(searchParams);
-    next.delete("detail");
-    setSearchParams(next, { replace: true });
-  };
-  const detailPlotType =
-    location.metadata.features.water_movement_detail_plot_type;
-  const waterMovementPlotType =
+  const waterMovementPlotType: WaterMovementPlotType =
     detailPlotType ??
     (location.metadata.features.currents ? "current_tide" : "tide");
   const detailPlotUrl =
-    detailOpen && supportsWaterMovementDetail && detailPlotType
+    planner.detail === "open" && detailPlotType
       ? `/api/${locationCode}/plots/${detailPlotType}${
           plannerAt ? `?at=${encodeURIComponent(plannerAt)}` : ""
         }`
@@ -246,31 +238,44 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
       </header>
 
       <ConditionsSummary
-        conditions={conditions.data}
-        hasError={conditions.isError && !conditions.data}
-        isLoading={conditions.isPending}
         location={location}
         onSetTemperatureUnit={setTemperatureUnit}
         showObservedFlow={showsObservedFlow}
         showWaterMovement={showsWaterMovement}
         temperatureUnit={temperatureUnit}
+        view={conditions}
         waterMovementControls={
           hasWaterMovementControls
             ? {
-                at: plannerAt,
-                detailOpen,
+                detailOpen: detailPlotUrl !== null,
                 label: plannerAt
                   ? formatPlannerTimeLabel(plannerAt)
                   : "Current conditions",
                 location,
-                onCloseDetail: closeDetail,
-                onClosePlanner: closePlanner,
-                onOpenDetail: openDetail,
-                onOpenPlanner: openPlanner,
-                onResetAt: resetPlannerAt,
-                onSetAt: setPlannerAt,
-                plannerOpen,
+                onCloseDetail: () =>
+                  applyPlanner(closeDetail, { replace: true }),
+                onClosePlanner: () =>
+                  applyPlanner(closePlanner, { replace: true }),
+                onOpenDetail: () =>
+                  applyPlanner(openDetail, { replace: false }),
+                onOpenPlanner: () =>
+                  applyPlanner(openPlanner, { replace: false }),
+                onResetAt: () =>
+                  applyPlanner(resetPlannerTime, { replace: true }),
+                onSetOffset: (minutes: number) =>
+                  applyPlanner(
+                    (state) =>
+                      setPlannerOffset(
+                        state,
+                        minutes,
+                        location.metadata.timezone,
+                        new Date(),
+                      ),
+                    { replace: true },
+                  ),
+                plannerOpen: planner.planner === "open",
                 plotUrl: detailPlotUrl,
+                time: planner.time,
                 plotType: waterMovementPlotType,
                 supportsDetail: supportsWaterMovementDetail,
                 supportsPlanning: supportsWaterMovementPlanning,
@@ -278,9 +283,9 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
             : undefined
         }
       />
-      {staleMessage || unavailableMessage ? (
+      {conditionsMessage ? (
         <p className="border-swim-alert border-l-4 bg-white px-4 py-3 text-sm text-swim-alert">
-          {staleMessage ?? unavailableMessage}
+          {conditionsMessage}
         </p>
       ) : null}
 
@@ -322,25 +327,35 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
   );
 }
 
+/** The page-level note for a conditions view, or null when there is none. */
+export function conditionsStatusMessage(view: ConditionsView): string | null {
+  switch (view.kind) {
+    case "loading":
+      return null;
+    case "ready":
+      return view.refreshError ? CONDITIONS_REFRESH_ERROR_MESSAGE : null;
+    case "failed":
+      return CONDITIONS_FAILED_MESSAGE;
+    default:
+      return assertNever(view);
+  }
+}
+
 export function ConditionsSummary({
-  conditions,
-  hasError,
-  isLoading,
   location,
   onSetTemperatureUnit,
   showObservedFlow = false,
   showWaterMovement = true,
   temperatureUnit,
+  view,
   waterMovementControls,
 }: {
-  conditions?: LocationConditions;
-  hasError: boolean;
-  isLoading: boolean;
   location: AppBootstrapLocation;
   onSetTemperatureUnit: (unit: TemperatureUnit) => void;
   showObservedFlow?: boolean;
   showWaterMovement?: boolean;
   temperatureUnit: TemperatureUnit;
+  view: ConditionsView;
   waterMovementControls?: WaterMovementControls;
 }) {
   const detailMode = Boolean(waterMovementControls?.detailOpen);
@@ -349,36 +364,49 @@ export function ConditionsSummary({
     ? "grid gap-0 rounded border border-swim-line bg-white md:grid-cols-[1fr_2fr] md:items-start md:gap-4 md:border-0 md:bg-transparent"
     : "grid gap-0 rounded border border-swim-line bg-white md:border-0 md:bg-transparent";
 
-  if (isLoading) {
-    return (
-      <section aria-busy="true" className={summaryClassName}>
-        <LoadingTemperatureSummary />
-        {showMovementPanel ? (
-          <LoadingWaterMovementSummary
-            observed={showObservedFlow && !showWaterMovement}
-          />
-        ) : null}
-      </section>
-    );
+  let conditions: LocationConditions | undefined;
+  let isPlaceholder = false;
+  switch (view.kind) {
+    case "loading":
+      return (
+        <section aria-busy="true" className={summaryClassName}>
+          <LoadingTemperatureSummary />
+          {showMovementPanel ? (
+            <LoadingWaterMovementSummary
+              observed={showObservedFlow && !showWaterMovement}
+            />
+          ) : null}
+        </section>
+      );
+    case "ready":
+      conditions = view.data;
+      isPlaceholder = view.isPlaceholder;
+      break;
+    case "failed":
+      conditions = undefined;
+      break;
+    default:
+      return assertNever(view);
   }
 
   // The server answers a prediction only inside the window it holds. When the
   // conditions loaded but carry no tide or current for a location that has
-  // them, the prediction is absent for this time, not unavailable.
+  // them, the prediction is absent for this time, not unavailable. That holds
+  // when a later refresh failed too: the last data still says absent.
   const absentPredictionMessage =
-    showWaterMovement &&
-    conditions &&
-    !hasError &&
-    !conditions.tides &&
-    !conditions.current
+    showWaterMovement && conditions && !conditions.tides && !conditions.current
       ? absentPredictionWording(location.metadata.features)
       : null;
 
+  // While a new planner time loads, the previous time's data stays on screen,
+  // dimmed and marked busy.
   return (
-    <section className={summaryClassName}>
+    <section
+      aria-busy={isPlaceholder || undefined}
+      className={`${summaryClassName}${isPlaceholder ? " opacity-60 transition-opacity" : ""}`}
+    >
       <TemperatureSummary
         conditions={conditions}
-        hasError={hasError}
         location={location}
         onSetTemperatureUnit={onSetTemperatureUnit}
         temperatureUnit={temperatureUnit}
@@ -389,16 +417,13 @@ export function ConditionsSummary({
         >
           <WaterMovementSummary
             absentPredictionMessage={absentPredictionMessage}
-            current={hasError ? undefined : conditions?.current}
-            tides={hasError ? undefined : conditions?.tides}
+            current={conditions?.current}
+            tides={conditions?.tides}
             waterMovementControls={waterMovementControls}
           />
         </div>
       ) : showObservedFlow ? (
-        <ObservedFlowSummary
-          current={hasError ? undefined : conditions?.current}
-          hasError={hasError}
-        />
+        <ObservedFlowSummary current={conditions?.current} />
       ) : null}
     </section>
   );
@@ -470,14 +495,8 @@ function LoadingDriftBar({ label }: { label: string }) {
   );
 }
 
-function ObservedFlowSummary({
-  current,
-  hasError,
-}: {
-  current?: CurrentInfo | null;
-  hasError: boolean;
-}) {
-  const hasCurrent = Boolean(current && !hasError);
+function ObservedFlowSummary({ current }: { current?: CurrentInfo | null }) {
+  const hasCurrent = Boolean(current);
   const currentValue =
     hasCurrent && current
       ? `${formatMagnitude(Math.abs(current.magnitude))} kt`
@@ -593,7 +612,6 @@ function WaterMovementHeader({
 }
 
 type WaterMovementControls = {
-  at: string | null;
   detailOpen: boolean;
   label: string;
   location: AppBootstrapLocation;
@@ -602,47 +620,40 @@ type WaterMovementControls = {
   onOpenDetail: () => void;
   onOpenPlanner: () => void;
   onResetAt: () => void;
-  onSetAt: (at: string | null) => void;
+  onSetOffset: (minutes: number) => void;
   plannerOpen: boolean;
   plotUrl: string | null;
-  plotType: "current_tide" | "tide";
+  plotType: WaterMovementPlotType;
   supportsDetail: boolean;
   supportsPlanning: boolean;
+  time: PlannerTime;
 };
 
 export function TemperatureSummary({
   className = "border-swim-line border-b p-3 md:rounded md:border md:bg-white md:p-4",
   conditions,
-  hasError,
   location,
   onSetTemperatureUnit,
   temperatureUnit,
 }: {
   className?: string;
+  /** Undefined when the conditions could not be loaded. */
   conditions?: LocationConditions;
-  hasError: boolean;
   location: AppBootstrapLocation;
   onSetTemperatureUnit: (unit: TemperatureUnit) => void;
   temperatureUnit: TemperatureUnit;
 }) {
-  const temperatureValue =
-    conditions?.temperature && !hasError
-      ? formatWaterTemperature(conditions.temperature, temperatureUnit)
-      : "Unavailable";
-  const stationName =
-    conditions?.temperature && !hasError
-      ? conditions.temperature.station_name ||
-        conditions.location.name ||
-        "station"
-      : null;
-  const stationTimestamp =
-    conditions?.temperature && !hasError
-      ? formatStationTimestamp(conditions.temperature.timestamp)
-      : null;
-  const freshness =
-    conditions?.temperature && !hasError
-      ? conditions.temperature.freshness
-      : null;
+  const temperature = conditions?.temperature;
+  const temperatureValue = temperature
+    ? formatWaterTemperature(temperature, temperatureUnit)
+    : "Unavailable";
+  const stationName = temperature
+    ? temperature.station_name || conditions?.location.name || "station"
+    : null;
+  const stationTimestamp = temperature
+    ? formatStationTimestamp(temperature.timestamp)
+    : null;
+  const freshness = temperature ? temperature.freshness : null;
   const isOld = freshness?.state === "old";
   const temperatureMayDiffer = shouldShowTemperatureMayDifferNote({
     location,
@@ -810,9 +821,10 @@ function WaterMovementSummary({
   const description =
     absentPredictionMessage ??
     describeWaterMovement(tides?.state, movementCurrent);
-  const plannedLabel = waterMovementControls?.at
-    ? waterMovementControls.label
-    : null;
+  const plannedLabel =
+    waterMovementControls?.time.kind === "planned"
+      ? waterMovementControls.label
+      : null;
   const detailOpen = Boolean(
     waterMovementControls?.detailOpen && waterMovementControls.plotUrl,
   );
@@ -860,10 +872,9 @@ function WaterMovementSummary({
         ) : null}
         {waterMovementControls?.plannerOpen ? (
           <PlannerControls
-            at={waterMovementControls.at}
             label={waterMovementControls.label}
-            location={waterMovementControls.location}
-            onSetAt={waterMovementControls.onSetAt}
+            onSetOffset={waterMovementControls.onSetOffset}
+            time={waterMovementControls.time}
           />
         ) : null}
       </section>
@@ -1292,7 +1303,7 @@ function WaterMovementActions({
   );
 }
 
-function PlannerPlotImage({
+export function PlannerPlotImage({
   alt,
   containerClassName = "relative mt-3",
   src,
@@ -1301,78 +1312,77 @@ function PlannerPlotImage({
   containerClassName?: string;
   src: string;
 }) {
-  const [displayed, setDisplayed] = useState({ alt, src });
-  const [isLoadingNext, setIsLoadingNext] = useState(false);
+  const [state, dispatch] = useReducer(nextPlannerPlotState, {
+    kind: "showing",
+    image: { alt, src },
+  });
 
   useEffect(() => {
-    if (src === displayed.src) {
-      setDisplayed({ alt, src });
-      setIsLoadingNext(false);
+    dispatch({ type: "requested", image: { alt, src } });
+  }, [alt, src]);
+
+  const preloadSrc = state.kind === "updating" ? state.next.src : null;
+  useEffect(() => {
+    if (preloadSrc === null) {
       return;
     }
-
-    let cancelled = false;
     const image = new Image();
-    setIsLoadingNext(true);
-    image.onload = () => {
-      if (!cancelled) {
-        setDisplayed({ alt, src });
-        setIsLoadingNext(false);
-      }
-    };
-    image.onerror = () => {
-      if (!cancelled) {
-        setIsLoadingNext(false);
-      }
-    };
-    image.src = src;
-
+    image.onload = () => dispatch({ type: "loaded", src: preloadSrc });
+    image.onerror = () => dispatch({ type: "failed", src: preloadSrc });
+    image.src = preloadSrc;
     return () => {
-      cancelled = true;
+      image.onload = null;
+      image.onerror = null;
     };
-  }, [alt, displayed.src, src]);
+  }, [preloadSrc]);
 
-  return (
-    <div className={containerClassName}>
-      <img alt={displayed.alt} className="w-full" src={displayed.src} />
-      {isLoadingNext ? (
-        <div className="absolute right-2 top-2 rounded bg-white/90 px-2 py-1 font-mono text-[11px] text-slate-600 shadow-sm">
-          Updating
+  switch (state.kind) {
+    case "showing":
+      return (
+        <div className={containerClassName}>
+          <img
+            alt={state.image.alt}
+            className="w-full"
+            onError={() => dispatch({ type: "failed", src: state.image.src })}
+            src={state.image.src}
+          />
         </div>
-      ) : null}
-    </div>
-  );
+      );
+    case "updating":
+      return (
+        <div className={containerClassName}>
+          <img alt={state.shown.alt} className="w-full" src={state.shown.src} />
+          <div className="absolute right-2 top-2 rounded bg-white/90 px-2 py-1 font-mono text-[11px] text-slate-600 shadow-sm">
+            Updating
+          </div>
+        </div>
+      );
+    case "failed":
+      return (
+        <div className={containerClassName}>
+          <p
+            className="rounded border border-swim-line bg-white px-3 py-6 text-center text-sm text-slate-600"
+            role="status"
+          >
+            {state.image.alt} is unavailable right now.
+          </p>
+        </div>
+      );
+    default:
+      return assertNever(state);
+  }
 }
 
 function PlannerControls({
-  at,
   label,
-  location,
-  onSetAt,
+  onSetOffset,
+  time,
 }: {
-  at: string | null;
   label: string;
-  location: AppBootstrapLocation;
-  onSetAt: (at: string | null) => void;
+  onSetOffset: (minutes: number) => void;
+  time: PlannerTime;
 }) {
-  const baseAtRef = useRef(formatLocationIso(new Date(), location));
-  const baseDate = parseLocationIso(baseAtRef.current);
-  const sliderValue = at
-    ? clamp(
-        Math.round(
-          (parseLocationIso(at).getTime() - baseDate.getTime()) /
-            60_000 /
-            PLANNER_STEP_MINUTES,
-        ) * PLANNER_STEP_MINUTES,
-        PLANNER_MIN_MINUTES,
-        PLANNER_MAX_MINUTES,
-      )
-    : 0;
-  const setMinuteOffset = (minutes: number) => {
-    onSetAt(
-      minutes === 0 ? null : formatLocalIso(addMinutes(baseDate, minutes)),
-    );
-  };
+  const sliderValue = plannerSliderMinutes(time);
 
   return (
     <section aria-label="Planner mode" className="mt-1">
@@ -1386,9 +1396,7 @@ function PlannerControls({
           id="planner-time-slider"
           max={PLANNER_MAX_MINUTES}
           min={PLANNER_MIN_MINUTES}
-          onChange={(event) =>
-            setMinuteOffset(Number(event.currentTarget.value))
-          }
+          onChange={(event) => onSetOffset(Number(event.currentTarget.value))}
           step={PLANNER_STEP_MINUTES}
           type="range"
           value={sliderValue}
@@ -1399,10 +1407,6 @@ function PlannerControls({
       </div>
     </section>
   );
-}
-
-function addMinutes(date: Date, minutes: number) {
-  return new Date(date.getTime() + minutes * 60_000);
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -1427,32 +1431,13 @@ function formatPlannerOffset(minutes: number) {
   return `${sign}${hours}h ${remainingMinutes}m`;
 }
 
-function parseLocationIso(at: string) {
-  const match = at.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/,
-  );
-  if (!match) {
-    return new Date();
-  }
-
-  const [, year, month, day, hour, minute, second = "00"] = match;
-  return new Date(
-    Number(year),
-    Number(month) - 1,
-    Number(day),
-    Number(hour),
-    Number(minute),
-    Number(second),
-  );
-}
-
 function parseApiDate(value: string) {
   const parsed = new Date(value);
   if (!Number.isNaN(parsed.getTime())) {
     return parsed;
   }
 
-  return parseLocationIso(value);
+  return parseWallTime(value) ?? new Date();
 }
 
 function parseApiLocalWallDate(value: string) {
@@ -1472,30 +1457,6 @@ function parseApiLocalWallDate(value: string) {
     Number(minute),
     Number(second),
   );
-}
-
-function formatLocalIso(date: Date) {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-function formatLocationIso(date: Date, location: AppBootstrapLocation) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23",
-    hour12: false,
-    minute: "2-digit",
-    month: "2-digit",
-    second: "2-digit",
-    timeZone: location.metadata.timezone,
-    year: "numeric",
-  }).formatToParts(date);
-  const values = Object.fromEntries(
-    parts.map((part) => [part.type, part.value]),
-  );
-
-  return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}:${values.second}`;
 }
 
 function formatPlannerTimeLabel(at: string) {

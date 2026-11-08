@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
-import { useAppBootstrap } from "../api/bootstrap";
+import { useBootstrapView } from "../api/bootstrap";
 import { PageMessage } from "../components/PageMessage";
+import { assertNever } from "../lib/assertNever";
 
 type LocationPlaceholderPageProps = {
   locationCode?: string;
@@ -11,24 +12,29 @@ export function LocationPlaceholderPage({
   locationCode,
   preserveDefaultUrl = false,
 }: LocationPlaceholderPageProps) {
-  const bootstrap = useAppBootstrap();
-  const effectiveCode =
-    locationCode ?? bootstrap.data?.default_location_code ?? "nyc";
-  const location = bootstrap.data?.locations[effectiveCode]?.metadata;
+  const bootstrap = useBootstrapView();
 
-  if (bootstrap.isLoading) {
-    return <PageMessage title="Loading app shell" />;
+  switch (bootstrap.kind) {
+    case "loading":
+      return <PageMessage title="Loading app shell" />;
+    case "failed":
+      return (
+        <PageMessage
+          tone="warning"
+          title="App metadata is unavailable"
+          body="The React shell loaded, but bootstrap metadata could not be fetched."
+        />
+      );
+    case "ready":
+      break;
+    default:
+      return assertNever(bootstrap);
   }
 
-  if (bootstrap.isError) {
-    return (
-      <PageMessage
-        tone="warning"
-        title="App metadata is unavailable"
-        body="The React shell loaded, but bootstrap metadata could not be fetched."
-      />
-    );
-  }
+  // "Location not found" only once bootstrap has answered and the code is
+  // not in it.
+  const effectiveCode = locationCode ?? bootstrap.data.default_location_code;
+  const location = bootstrap.data.locations[effectiveCode]?.metadata;
 
   if (!location) {
     return (

@@ -1,10 +1,16 @@
-import { useState } from "react";
 import { useParams } from "react-router-dom";
-import { useAppBootstrap } from "../api/bootstrap";
-import { useLocationConditions } from "../api/conditions";
+import { type BootstrapView, useBootstrapView } from "../api/bootstrap";
+import {
+  CONDITIONS_FAILED_MESSAGE,
+  CONDITIONS_REFRESH_ERROR_MESSAGE,
+  type ConditionsView,
+  useConditionsView,
+} from "../api/conditions";
 import type { components } from "../api/generated";
 import { PageMessage } from "../components/PageMessage";
 import { usePageTitle } from "../hooks/usePageTitle";
+import { useTemperatureUnit } from "../hooks/useTemperatureUnit";
+import { assertNever } from "../lib/assertNever";
 import {
   formatAge,
   formatMagnitude,
@@ -12,7 +18,6 @@ import {
   formatTimestamp,
 } from "../lib/format";
 import { locationPageTitle } from "../lib/pageTitle";
-import type { TemperatureUnit } from "../lib/preferences";
 import { TemperatureSummary, WindyEmbed } from "./LocationPage";
 import "../styles/embed.css";
 
@@ -20,8 +25,11 @@ type Location = components["schemas"]["AppBootstrapLocation"];
 
 export function EmbedPage() {
   const { locationCode = "" } = useParams();
-  const bootstrap = useAppBootstrap();
-  const location = bootstrap.data?.locations[locationCode];
+  const bootstrap = useBootstrapView();
+  const location =
+    bootstrap.kind === "ready"
+      ? bootstrap.data.locations[locationCode]
+      : undefined;
   usePageTitle(
     location
       ? locationPageTitle(location.metadata.swim_location)
@@ -40,15 +48,7 @@ export function EmbedPage() {
       {location ? (
         <EmbedConditions key={locationCode} location={location} />
       ) : (
-        <PageMessage
-          title={
-            bootstrap.isPending
-              ? "Loading swimming conditions"
-              : bootstrap.isError
-                ? "Unable to load swimming conditions"
-                : "Location not found"
-          }
-        />
+        <PageMessage title={embedBootstrapTitle(bootstrap)} />
       )}
       <footer className="text-sm">
         For more info see{" "}
@@ -66,32 +66,59 @@ export function EmbedPage() {
   );
 }
 
+function embedBootstrapTitle(bootstrap: BootstrapView) {
+  switch (bootstrap.kind) {
+    case "loading":
+      return "Loading swimming conditions";
+    case "failed":
+      return "Unable to load swimming conditions";
+    case "ready":
+      return "Location not found";
+    default:
+      return assertNever(bootstrap);
+  }
+}
+
+function embedStatus(
+  view: ConditionsView,
+  features: Location["metadata"]["features"],
+) {
+  switch (view.kind) {
+    case "loading":
+      return "Loading latest conditions…";
+    case "failed":
+      return CONDITIONS_FAILED_MESSAGE;
+    case "ready": {
+      if (view.refreshError) {
+        return CONDITIONS_REFRESH_ERROR_MESSAGE;
+      }
+      const { temperature, tides, current } = view.data;
+      const partial =
+        (features.temperature && !temperature) ||
+        (features.tides &&
+          (!tides?.past.length || (tides?.next.length ?? 0) < 2)) ||
+        (features.currents && !current);
+      return partial ? "Some conditions are currently unavailable." : "";
+    }
+    default:
+      return assertNever(view);
+  }
+}
+
 function EmbedConditions({ location }: { location: Location }) {
   const { metadata } = location;
-  const conditions = useLocationConditions(metadata.code);
-  const [unit, setUnit] = useState<TemperatureUnit>(
-    metadata.default_temperature_unit,
-  );
-  const { temperature, tides, current } = conditions.data ?? {};
+  const conditions = useConditionsView(metadata.code);
+  const [unit, setUnit] = useTemperatureUnit(metadata.default_temperature_unit);
+  const data = conditions.kind === "ready" ? conditions.data : undefined;
+  const { tides, current } = data ?? {};
   const features = metadata.features;
-  const partial =
-    (features.temperature && !temperature) ||
-    (features.tides &&
-      (!tides?.past.length || (tides?.next.length ?? 0) < 2)) ||
-    (features.currents && !current);
-  const status = conditions.isPending
-    ? "Loading latest conditions…"
-    : conditions.isError
-      ? conditions.data
-        ? "Could not refresh latest conditions. Showing last loaded data."
-        : "Unable to load latest conditions. Please try again later."
-      : partial
-        ? "Some conditions are currently unavailable."
-        : "";
+  const status = embedStatus(conditions, features);
+  const isLoading = conditions.kind === "loading";
   const events = [tides?.past.at(-1), tides?.next[0], tides?.next[1]];
-  // The conditions loaded, so a missing tide or current is a prediction the
-  // server does not hold for this time, not a failed load.
-  const predictionAbsent = Boolean(conditions.data) && !conditions.isError;
+  // There is data, even if a later refresh failed, so a missing tide or
+  // current is a prediction the server does not hold for this time, not a
+  // failed load.
+  const predictionAbsent = conditions.kind === "ready";
 
   return (
     <>
@@ -105,7 +132,7 @@ function EmbedConditions({ location }: { location: Location }) {
         className={`grid items-start gap-3 ${features.temperature && (features.tides || features.currents) ? "md:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)]" : ""}`}
       >
         {features.temperature ? (
-          conditions.isPending ? (
+          isLoading ? (
             <section className="embed-card" aria-busy="true">
               <h2 className="font-semibold">Water Temperature</h2>
               <p className="mt-2 text-sm">Loading water temperature…</p>
@@ -113,8 +140,7 @@ function EmbedConditions({ location }: { location: Location }) {
           ) : (
             <TemperatureSummary
               className="embed-card"
-              conditions={conditions.data}
-              hasError={conditions.isError && !conditions.data}
+              conditions={data}
               location={location}
               onSetTemperatureUnit={setUnit}
               temperatureUnit={unit}
@@ -154,7 +180,7 @@ function EmbedConditions({ location }: { location: Location }) {
                           </time>
                         ) : (
                           <p className="mt-2">
-                            {conditions.isPending ? "Loading…" : "Unavailable"}
+                            {isLoading ? "Loading…" : "Unavailable"}
                           </p>
                         )}
                       </div>
@@ -193,7 +219,7 @@ function EmbedConditions({ location }: { location: Location }) {
                   </>
                 ) : (
                   <p className="mt-2 text-sm">
-                    {conditions.isPending
+                    {isLoading
                       ? "Loading…"
                       : predictionAbsent
                         ? "No current prediction for this time."

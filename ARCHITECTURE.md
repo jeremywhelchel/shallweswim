@@ -178,6 +178,19 @@ URL helpers. It does not make loopback HTTP calls and does not include live
 condition summaries, ratings, safety guidance, or forecast claims. React remains
 the primary interactive UI once JavaScript loads.
 
+React state follows the State standard in section 2. Pages read a fetch
+through one derived view, never TanStack's status flags: `useConditionsView`
+returns a `ConditionsView` (`loading`, `ready` with `refreshError` and
+`isPlaceholder`, or `failed`) and `useBootstrapView` a `BootstrapView`
+(`loading`, `failed`, or `ready`), and a fetch paused while offline is
+`loading`. The location page's planner and detail URL params (`planner`,
+`at`, `detail`) are read only by `parsePlannerState` and written only by
+`writePlannerState` in `frontend/src/lib/planner.ts`; handlers apply pure
+transitions between the two. The temperature unit is owned by
+`useTemperatureUnit`, which persists through `lib/preferences.ts` and follows
+other tabs through the `storage` event. The location page is keyed by location
+code so per-location state resets on navigation.
+
 Local development may leave `frontend/dist` absent; app routes then return a
 clear not-built response. Production/container startup passes
 `--require-frontend-dist` and fails loudly if the built shell is missing.
@@ -867,9 +880,10 @@ Public `/{location}/embed` routes use the same durable React HTML shell and
 location validation as the dashboard, with location-specific metadata and an
 embed canonical URL. The React route sits outside `AppShell` to omit navigation
 and installation UI. `EmbedPage` uses bootstrap presentation metadata and
-`useLocationConditions` (including its periodic refresh), the shared temperature
-summary (with an optional container class for embed styling) and Windy component,
-and shared formatters. The embed arranges swimming data in responsive cards
+`useConditionsView` (including its periodic refresh), the saved temperature-unit
+preference through `useTemperatureUnit`, the shared temperature summary (with an
+optional container class for embed styling) and Windy component, and shared
+formatters. The embed arranges swimming data in responsive cards
 and keeps the Windy map/forecast together below them. It never fetches upstream
 station data. Links to the dashboard/detail view open safely in a new tab.
 The original Jinja embed remains under `/legacy/{location}/embed` for comparison.

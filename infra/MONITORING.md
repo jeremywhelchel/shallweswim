@@ -99,7 +99,8 @@ exist only for log entries written after the metric was created; nothing is
 backfilled. And a label's description is immutable: changing it replaces the
 metric and erases its history, which is why `snapshot_feed_age_seconds`
 still describes its outcome label as "success or carried" although the
-outcome set gained `held`.
+outcome set gained `held`, and `snapshot_gcs` still describes its outcome
+label as "success or failed" although the outcome set gained `blocked`.
 
 ## Alert policies
 

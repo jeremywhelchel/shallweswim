@@ -405,7 +405,7 @@ resource "google_logging_metric" "snapshot_gcs" {
     labels {
       key         = "outcome"
       value_type  = "STRING"
-      description = "One of success, blocked, or failed."
+      description = "One of success or failed."
     }
   }
 

@@ -14,22 +14,52 @@ const listeners = new Set<() => void>();
 // a toggle still takes effect for the rest of this page's life.
 let unsavedUnit: TemperatureUnit | null = null;
 
+// The preference as last read from storage. It is kept only while there are
+// subscribers: every change then reaches `notify`, which invalidates it. With
+// no subscribers nothing would invalidate it, so reads go to storage.
+type Snapshot =
+  | { kind: "unread" }
+  | { kind: "read"; unit: TemperatureUnit | null };
+let snapshot: Snapshot = { kind: "unread" };
+
+function notify() {
+  snapshot = { kind: "unread" };
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+// One `storage` listener for the page, fanned out to every subscriber.
+function onStorage(event: StorageEvent) {
+  if (event.key === null || event.key === PREFERENCES_STORAGE_KEY) {
+    notify();
+  }
+}
+
 function subscribe(listener: () => void) {
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === PREFERENCES_STORAGE_KEY) {
-      listener();
-    }
-  };
+  if (listeners.size === 0) {
+    snapshot = { kind: "unread" };
+    window.addEventListener("storage", onStorage);
+  }
   listeners.add(listener);
-  window.addEventListener("storage", onStorage);
   return () => {
     listeners.delete(listener);
-    window.removeEventListener("storage", onStorage);
+    if (listeners.size === 0) {
+      window.removeEventListener("storage", onStorage);
+      snapshot = { kind: "unread" };
+    }
   };
 }
 
 function getSnapshot(): TemperatureUnit | null {
-  return getTemperatureUnit() ?? unsavedUnit;
+  if (snapshot.kind === "read") {
+    return snapshot.unit;
+  }
+  const unit = getTemperatureUnit() ?? unsavedUnit;
+  if (listeners.size > 0) {
+    snapshot = { kind: "read", unit };
+  }
+  return unit;
 }
 
 /**
@@ -44,9 +74,7 @@ export function useTemperatureUnit(
   const setUnit = useCallback((unit: TemperatureUnit) => {
     setTemperatureUnit(unit);
     unsavedUnit = getTemperatureUnit() === unit ? null : unit;
-    for (const listener of listeners) {
-      listener();
-    }
+    notify();
   }, []);
 
   return [resolveTemperatureUnit({ locationDefault, preference }), setUnit];

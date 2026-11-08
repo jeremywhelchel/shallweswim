@@ -51,3 +51,39 @@ test("follows a change saved by another tab", () => {
   });
   expect(result.current[0]).toBe("F");
 });
+
+test("registers one storage listener however many components subscribe", () => {
+  const addEventListener = vi.spyOn(window, "addEventListener");
+  const removeEventListener = vi.spyOn(window, "removeEventListener");
+  const storageCalls = (spy: typeof addEventListener) =>
+    spy.mock.calls.filter(([type]) => type === "storage").length;
+
+  const first = renderHook(() => useTemperatureUnit("F"));
+  const second = renderHook(() => useTemperatureUnit("F"));
+  const third = renderHook(() => useTemperatureUnit("C"));
+  expect(storageCalls(addEventListener)).toBe(1);
+
+  first.unmount();
+  second.unmount();
+  expect(storageCalls(removeEventListener)).toBe(0);
+  third.unmount();
+  expect(storageCalls(removeEventListener)).toBe(1);
+
+  addEventListener.mockRestore();
+  removeEventListener.mockRestore();
+});
+
+test("re-renders read the cached preference, not storage", () => {
+  writeAppPreferences({ version: 1, temperatureUnit: "C" });
+  const first = renderHook(() => useTemperatureUnit("F"));
+  const second = renderHook(() => useTemperatureUnit("F"));
+  const getItem = vi.spyOn(Storage.prototype, "getItem");
+
+  first.rerender();
+  second.rerender();
+  first.rerender();
+
+  expect(getItem).not.toHaveBeenCalled();
+  expect(first.result.current[0]).toBe("C");
+  getItem.mockRestore();
+});

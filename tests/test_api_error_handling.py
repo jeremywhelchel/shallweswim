@@ -27,9 +27,11 @@ from shallweswim.config import (
     CoopsTempFeedConfig,
     CoopsTideFeedConfig,
     LocationConfig,
+    NwisCurrentFeedConfig,
 )
-from shallweswim.core.feeds import FEED_CURRENTS, FEED_TIDES
+from shallweswim.core.feeds import FEED_CURRENTS, FEED_LIVE_TEMPS, FEED_TIDES
 from shallweswim.core.manager import LocationDataManager
+from shallweswim.core.queries import DataUnavailableError
 from tests.helpers import create_test_app, install_managers
 
 
@@ -217,6 +219,78 @@ def test_conditions_ignores_unavailable_derived_tide_frame(
     assert data["tides"]["past"][0]["type"] == "low"
     assert data["tides"]["next"][0]["type"] == "high"
     mock_manager.get_tide_info_at_time.assert_called_once()
+
+
+def test_conditions_all_blank_temperature_is_absent(
+    app_with_mock_manager: Any,
+) -> None:
+    """A live temperature with no value in any row is null, not a 503."""
+    app, mock_manager = app_with_mock_manager
+    mock_manager.has_data = True
+
+    def has_feed_data_side_effect(feed_name: str) -> bool:
+        return feed_name in (FEED_LIVE_TEMPS, FEED_TIDES)
+
+    mock_manager.has_feed_data.side_effect = has_feed_data_side_effect
+    mock_manager.get_current_temperature.side_effect = DataUnavailableError(
+        "No row has a 'water_temp' reading"
+    )
+    mock_manager.get_tide_info_at_time.return_value = create_mock_tide_info()
+    mock_manager.predict_tide_at_time.return_value = None
+
+    response = TestClient(app).get("/api/nyc/conditions")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["temperature"] is None
+    assert data["tides"] is not None
+
+
+def test_conditions_all_blank_observed_current_is_absent(
+    app_with_mock_manager: Any,
+) -> None:
+    """An observed current with no velocity in any row is null, not a 503."""
+    app, mock_manager = app_with_mock_manager
+    mock_manager.has_data = True
+    observed_config = create_nyc_config().model_copy(
+        update={
+            "currents_source": NwisCurrentFeedConfig(
+                site_no="12345678", parameter_cd="72255", name="River Current"
+            )
+        }
+    )
+
+    def has_feed_data_side_effect(feed_name: str) -> bool:
+        return feed_name == FEED_CURRENTS
+
+    mock_manager.has_feed_data.side_effect = has_feed_data_side_effect
+    mock_manager.get_current_flow_info.side_effect = DataUnavailableError(
+        "No row has a 'velocity' reading"
+    )
+
+    with patch("shallweswim.config.get", return_value=observed_config):
+        response = TestClient(app).get("/api/nyc/conditions")
+
+    assert response.status_code == 200
+    assert response.json()["current"] is None
+    mock_manager.get_current_flow_info.assert_called_once()
+
+
+def test_conditions_unavailable_tides_returns_503(
+    app_with_mock_manager: Any,
+) -> None:
+    """A builder whose feed data turns out unavailable answers 503, not 500."""
+    app, mock_manager = app_with_mock_manager
+    mock_manager.has_data = True
+
+    with patch(
+        "shallweswim.api.routes.api_conditions_tide_info",
+        side_effect=DataUnavailableError("Feed 'tides' data not available"),
+    ):
+        response = TestClient(app).get("/api/nyc/conditions")
+
+    assert response.status_code == 503
+    assert "tides" in response.json()["detail"]
 
 
 def test_conditions_all_feeds_missing_specific_data(

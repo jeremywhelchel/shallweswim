@@ -432,10 +432,12 @@ class NdbcApi(BaseApiClient):
 
         Returns:
             DataFrame indexed by timezone-aware UTC time, with columns:
-                water_temp: float - Water temperature in °F
+                water_temp: float - Water temperature in °F, one row per
+                reading; rows with no water temperature are dropped
 
         Raises:
             NdbcDataError: If the response has no usable temperature column
+            StationUnavailableError: If no row has a water temperature
         """
         location_code = location_code or station_id
         begin_date_str = begin_date.strftime("%Y-%m-%d")
@@ -486,18 +488,11 @@ class NdbcApi(BaseApiClient):
                 raise NdbcDataError(error_msg)
 
             temp_df.index.name = "time"
+            # A buoy reports its other sensors while the water sensor is down,
+            # leaving rows with no water temperature; they are not readings.
+            temp_df = temp_df.dropna(subset=["water_temp"])
             # Order by the absolute instant, which is what the UTC index is.
             temp_df = temp_df.sort_index()
-
-            self.log(
-                (
-                    f"Successfully processed {len(temp_df)} temperature readings "
-                    f"for NDBC station {station_id} from {begin_date_str} to {end_date_str}"
-                ),
-                level=logging.DEBUG,
-                location_code=location_code,
-            )
-            return temp_df
 
         except Exception as e:
             error_msg = (
@@ -506,6 +501,25 @@ class NdbcApi(BaseApiClient):
             )
             self.log(error_msg, level=logging.ERROR, location_code=location_code)
             raise NdbcDataError(error_msg) from e
+
+        # Outside the try above, so the expected condition is not rewrapped.
+        if temp_df.empty:
+            error_msg = (
+                f"NDBC station {station_id} returned no water temperature "
+                f"readings from {begin_date_str} to {end_date_str}"
+            )
+            self.log(error_msg, level=logging.WARNING, location_code=location_code)
+            raise StationUnavailableError(error_msg)
+
+        self.log(
+            (
+                f"Successfully processed {len(temp_df)} temperature readings "
+                f"for NDBC station {station_id} from {begin_date_str} to {end_date_str}"
+            ),
+            level=logging.DEBUG,
+            location_code=location_code,
+        )
+        return temp_df
 
 
 class _NdbcHttpResponse:

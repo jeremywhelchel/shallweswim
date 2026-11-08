@@ -14,7 +14,7 @@ import aiohttp
 import pandas as pd
 import pytest
 
-from shallweswim.clients.base import RetryableClientError
+from shallweswim.clients.base import RetryableClientError, StationUnavailableError
 
 # Local imports
 from shallweswim.clients.ndbc import (
@@ -562,6 +562,64 @@ async def test_missing_temp_column_ocean(
                 end_date=datetime.date(2025, 4, 19),
                 mode="ocean",
             )
+
+
+@pytest.mark.asyncio
+async def test_temperature_drops_rows_without_water_temperature(
+    ndbc_client: NdbcApi,
+) -> None:
+    """Rows a buoy reports while its water sensor is down are not readings."""
+    index = pd.MultiIndex.from_tuples(
+        [
+            ("44013", pd.Timestamp("2025-04-19 10:00:00", tz="UTC")),
+            ("44013", pd.Timestamp("2025-04-19 11:00:00", tz="UTC")),
+        ],
+        names=["station_id", "timestamp"],
+    )
+    raw = pd.DataFrame({"WTMP": [15.0, "MM"]}, index=index)
+    with patch.object(
+        ndbc_client, "request_with_retry", new_callable=AsyncMock
+    ) as mock_request:
+        mock_request.return_value = raw
+
+        result = await ndbc_client.temperature(
+            station_id="44013",
+            begin_date=datetime.date(2025, 4, 19),
+            end_date=datetime.date(2025, 4, 19),
+        )
+
+    assert list(result.index) == [pd.Timestamp("2025-04-19 10:00:00", tz="UTC")]
+    assert result["water_temp"].iloc[0] == pytest.approx(c_to_f(15.0))
+
+
+@pytest.mark.asyncio
+async def test_temperature_with_water_sensor_down_is_station_unavailable(
+    ndbc_client: NdbcApi,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No water temperature in any row is station-unavailable, logged as WARNING."""
+    index = pd.MultiIndex.from_tuples(
+        [
+            ("44013", pd.Timestamp("2025-04-19 10:00:00", tz="UTC")),
+            ("44013", pd.Timestamp("2025-04-19 11:00:00", tz="UTC")),
+        ],
+        names=["station_id", "timestamp"],
+    )
+    raw = pd.DataFrame({"WTMP": ["MM", "MM"], "ATMP": [12.0, 12.5]}, index=index)
+    with patch.object(
+        ndbc_client, "request_with_retry", new_callable=AsyncMock
+    ) as mock_request:
+        mock_request.return_value = raw
+
+        with pytest.raises(StationUnavailableError):
+            await ndbc_client.temperature(
+                station_id="44013",
+                begin_date=datetime.date(2025, 4, 19),
+                end_date=datetime.date(2025, 4, 19),
+            )
+
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+    assert any(r.levelname == "WARNING" for r in caplog.records)
 
 
 FALL_BACK_REALTIME_BODY = """#YY  MM DD hh mm WDIR WSPD GST  WVHT   DPD   APD MWD   PRES  ATMP  WTMP  DEWP  VIS PTDY  TIDE

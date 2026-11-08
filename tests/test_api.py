@@ -1458,6 +1458,53 @@ def test_currents_endpoint_prefers_at_over_shift(
     mock_manager.predict_flow_at_time.assert_called_once_with(mock_dt)
 
 
+@freeze_time("2026-05-18T18:00:00Z")
+def test_currents_endpoint_reports_clamped_shift(
+    test_client: TestClient, mock_data_managers: dict[str, LocationConfig]
+) -> None:
+    """navigation.shift and its neighbours derive from the shift applied."""
+    assert isinstance(test_client.app, FastAPI)
+    mock_manager = test_client.app.state.snapshot.managers["nyc"]
+    mock_manager.predict_flow_at_time.return_value = None
+
+    response = test_client.get("/api/nyc/currents?shift=5000")
+
+    assert response.status_code == status.HTTP_200_OK
+    navigation = response.json()["navigation"]
+    assert navigation["shift"] == 1440
+    assert navigation["next_hour"] == 1440
+    assert navigation["prev_hour"] == 1380
+
+
+@freeze_time("2026-11-01T04:30:00Z")
+def test_currents_endpoint_shift_into_second_fold_matches_at(
+    test_client: TestClient, mock_data_managers: dict[str, LocationConfig]
+) -> None:
+    """A shift landing in the repeated hour answers as an at for that wall time."""
+    assert isinstance(test_client.app, FastAPI)
+    mock_manager = test_client.app.state.snapshot.managers["nyc"]
+    mock_manager.predict_flow_at_time.return_value = None
+
+    shifted = test_client.get("/api/nyc/currents?shift=120").json()
+    planned = test_client.get("/api/nyc/currents?at=2026-11-01T01:30:00").json()
+
+    assert shifted["timestamp"] == planned["timestamp"] == "2026-11-01T01:30:00"
+    for key in ("shift", "next_hour", "prev_hour"):
+        assert shifted["navigation"][key] == planned["navigation"][key]
+    assert shifted["navigation"]["shift"] == 60
+
+
+@freeze_time("2026-03-08T05:00:00Z")
+def test_currents_endpoint_rejects_skipped_wall_time(
+    test_client: TestClient, mock_data_managers: dict[str, LocationConfig]
+) -> None:
+    """A spring-forward wall time names no instant and answers 400."""
+    response = test_client.get("/api/nyc/currents?at=2026-03-08T02:30:00")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "valid location-local timestamp" in response.json()["detail"]
+
+
 @pytest.mark.parametrize(
     "at",
     [

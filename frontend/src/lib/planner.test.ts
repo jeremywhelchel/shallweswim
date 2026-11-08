@@ -1,11 +1,14 @@
 import {
   closeDetail,
   closePlanner,
+  formatLocationIso,
   nextPlannerPlotState,
   openDetail,
   openPlanner,
   PLANNER_MAX_MINUTES,
+  PLANNER_MAX_OFFSET_MINUTES,
   PLANNER_MIN_MINUTES,
+  PLANNER_STEP_MINUTES,
   type PlannerCapabilities,
   type PlannerPlotState,
   type PlannerState,
@@ -199,7 +202,7 @@ test("an offset from a location time in the browser zone's DST gap", () => {
   });
 });
 
-test("an offset across a browser DST change is wall-clock arithmetic", () => {
+test("an offset across a browser DST change counts the location's minutes", () => {
   // 00:30 in New York; two hours of wall time later crosses London's
   // spring-forward, which must not add an hour.
   const now = new Date("2026-03-29T04:30:00Z");
@@ -211,6 +214,79 @@ test("an offset across a browser DST change is wall-clock arithmetic", () => {
   });
   // The planned time parses back to the same offset.
   expect(parse("at=2026-03-29T02:30:00", ALL, now).time).toEqual(state.time);
+});
+
+test("slider stops across the location's fall-back are its real wall times", () => {
+  // 01:30 EDT, the first pass through New York's repeated hour.
+  const now = new Date("2026-11-01T05:30:00Z");
+  for (
+    let minutes = PLANNER_MIN_MINUTES;
+    minutes <= PLANNER_MAX_MINUTES;
+    minutes += PLANNER_STEP_MINUTES
+  ) {
+    if (minutes === 0) {
+      continue;
+    }
+    const time = setPlannerOffset(parse(""), minutes, ALL.timezone, now).time;
+    if (time.kind !== "planned") {
+      throw new Error(`stop ${minutes} is not planned`);
+    }
+    expect(Math.abs(time.offsetMinutes)).toBeLessThanOrEqual(
+      PLANNER_MAX_OFFSET_MINUTES,
+    );
+    const instant = new Date(now.getTime() + time.offsetMinutes * 60_000);
+    expect(time.at).toBe(formatLocationIso(instant, ALL.timezone));
+    // 06:00Z to 06:59Z is the second, standard-time pass through 01:00-01:59,
+    // whose wall times name the earlier, daylight-time instant.
+    const secondFold =
+      instant >= new Date("2026-11-01T06:00:00Z") &&
+      instant < new Date("2026-11-01T07:00:00Z");
+    expect(parse(`at=${time.at}`, ALL, now).time).toEqual({
+      ...time,
+      offsetMinutes: secondFold ? time.offsetMinutes - 60 : time.offsetMinutes,
+    });
+  }
+});
+
+test("slider stops across the location's spring-forward skip no wall time", () => {
+  // 01:30 EST; 02:00-02:59 does not happen in New York on this day.
+  const now = new Date("2026-03-08T06:30:00Z");
+  for (
+    let minutes = PLANNER_MIN_MINUTES;
+    minutes <= PLANNER_MAX_MINUTES;
+    minutes += PLANNER_STEP_MINUTES
+  ) {
+    if (minutes === 0) {
+      continue;
+    }
+    const time = setPlannerOffset(parse(""), minutes, ALL.timezone, now).time;
+    expect(time).toMatchObject({ kind: "planned" });
+    if (time.kind === "planned") {
+      expect(time.at.slice(0, 13)).not.toBe("2026-03-08T02");
+      // Every stop parses back to the offset it planned.
+      expect(parse(`at=${time.at}`, ALL, now).time).toEqual(time);
+    }
+  }
+});
+
+test("a stop past the backend window is held one minute inside it", () => {
+  const time = setPlannerOffset(parse(""), 1440, ALL.timezone, NOW).time;
+  expect(time).toEqual({
+    kind: "planned",
+    at: "2026-05-14T07:29:00",
+    offsetMinutes: PLANNER_MAX_OFFSET_MINUTES,
+  });
+  expect(plannerSliderMinutes(time)).toBe(PLANNER_MAX_MINUTES);
+});
+
+test("a skipped spring-forward at is now; a repeated fall-back at is its earlier instant", () => {
+  expect(
+    parse("at=2026-03-08T02:30:00", ALL, new Date("2026-03-08T06:30:00Z")).time,
+  ).toEqual({ kind: "now" });
+  // 01:30 EDT is 05:30Z, thirty minutes before 06:00Z (01:00 EST).
+  expect(
+    parse("at=2026-11-01T01:30:00", ALL, new Date("2026-11-01T06:00:00Z")).time,
+  ).toEqual({ kind: "planned", at: "2026-11-01T01:30:00", offsetMinutes: -30 });
 });
 
 describe("planner chart state", () => {

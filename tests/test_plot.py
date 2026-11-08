@@ -722,3 +722,83 @@ def test_tide_current_plot_window_tracks_request_time_drift_smoothly(
 def test_create_current_chart_rejects_out_of_range_magnitude() -> None:
     with pytest.raises(ValueError, match="magnitude_bin must be between"):
         plot.create_current_chart("flood", 101)
+
+
+@pytest.mark.parametrize("rows", [0, 1])
+def test_live_temp_plot_frame_requires_two_rows(rows: int) -> None:
+    """The frame helper refuses data it cannot window."""
+    live_temps = pd.DataFrame(
+        {"water_temp": [55.0] * rows},
+        index=pd.date_range("2025-04-22 10:00", periods=rows, freq="6min"),
+    )
+
+    with pytest.raises(ValueError, match="Insufficient temperature data"):
+        plot.live_temp_plot_frame(live_temps)
+
+
+@pytest.mark.parametrize("cadence_minutes", [6, 30], ids=["six-minute", "half-hourly"])
+def test_live_temp_plot_frame_windows_by_time(cadence_minutes: int) -> None:
+    """The live plot covers 48 hours and a 2-hour trend at any cadence."""
+    index = pd.date_range(
+        "2025-07-01 00:00", "2025-07-04 00:00", freq=f"{cadence_minutes}min"
+    )
+    live_temps = pd.DataFrame(
+        {"water_temp": np.linspace(60.0, 70.0, len(index))}, index=index
+    )
+
+    df = plot.live_temp_plot_frame(live_temps)
+
+    last = index[-1]
+    assert df.index[0] == last - plot.LIVE_TEMP_PLOT_WINDOW
+    assert df.index[-1] == last
+    trend = df["2-hour MA"].dropna()
+    half = plot.LIVE_TEMP_TREND_WINDOW / 2
+    assert trend.index[0] == df.index[0] + half
+    assert trend.index[-1] == last - half
+    # A linear series averages to itself over a window centered on each point,
+    # give or take the half-step a right-closed window leans forward.
+    step = (70.0 - 60.0) / (len(index) - 1)
+    residual = (trend - df.loc[trend.index, "Water Temp"]).abs()
+    assert residual.max() <= step / 2 + 1e-9
+
+
+@pytest.mark.parametrize(
+    "today",
+    [datetime.date(2026, 1, 5), datetime.date(2026, 12, 28)],
+    ids=["early-january", "late-december"],
+)
+def test_historic_monthly_plot_frame_wraps_the_year(today: datetime.date) -> None:
+    """Near the new year the two-month window holds data on both sides of it."""
+    index = pd.date_range("2023-01-01", "2026-12-31 23:00", freq="h")
+    hist_temps = pd.DataFrame(
+        {"water_temp": 55.0 + 5.0 * np.sin(np.arange(len(index)) / 500.0)},
+        index=index,
+    )
+
+    df = plot.historic_monthly_plot_frame(hist_temps, today)
+
+    new_year = pd.Timestamp("2020-01-01" if today.month == 1 else "2021-01-01")
+    before = df.loc[: new_year - pd.Timedelta(days=1)]
+    after = df.loc[new_year:]
+    assert before.notna().any().any()
+    assert after.notna().any().any()
+    ref = pd.Timestamp(today.replace(year=2020))
+    assert df.index[0] >= ref - plot.HISTORIC_MONTHLY_PLOT_HALF_WINDOW
+    assert df.index[-1] <= ref + plot.HISTORIC_MONTHLY_PLOT_HALF_WINDOW
+    # Late in the year the 2025 line runs from December 2025 into January
+    # 2026; early in the year the 2026 line runs from December 2025 into it.
+    line = df[2025] if today.month == 12 else df[2026]
+    assert line.loc[: new_year - pd.Timedelta(days=1)].notna().any()
+    assert line.loc[new_year:].notna().any()
+
+    # A constant series smooths to itself straight across the new year: no
+    # gap and no rolling warm-up at the seam between calendar years.
+    constant = hist_temps.assign(water_temp=58.0)
+    seam = plot.historic_monthly_plot_frame(constant, today)
+    line = seam[2025] if today.month == 12 else seam[2026]
+    around_new_year = line.loc[
+        new_year - pd.Timedelta(days=1) : new_year + pd.Timedelta(hours=23)
+    ]
+    assert len(around_new_year) == 48
+    assert around_new_year.notna().all()
+    assert around_new_year.to_numpy() == pytest.approx(58.0)

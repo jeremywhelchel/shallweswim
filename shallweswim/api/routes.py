@@ -320,7 +320,11 @@ def api_temperature_info(
     cfg: config_lib.LocationConfig,
     data_manager: LocationServing,
 ) -> TemperatureInfo | None:
-    """Build observed temperature data for the conditions endpoint."""
+    """Build observed temperature data for the conditions endpoint.
+
+    A feed whose rows hold no temperature at all is absent, like a feed with
+    no data, so it does not withhold the tides and currents beside it.
+    """
     if not (
         cfg.live_temp_source is not None
         and cfg.live_temp_source.live_enabled
@@ -328,7 +332,10 @@ def api_temperature_info(
     ):
         return None
 
-    temp_reading = data_manager.get_current_temperature()
+    try:
+        temp_reading = data_manager.get_current_temperature()
+    except DataUnavailableError:
+        return None
     water_temp_f = temp_reading.temperature
     water_temp_c = round(util.f_to_c(water_temp_f), 1)
     freshness = api_freshness(temp_reading.freshness)
@@ -388,7 +395,8 @@ def api_conditions_current_info(
     Prediction sources use the requested planner time, and answer only inside
     the window the served frame holds: outside it the condition is absent.
     Observation sources remain latest-observation data, carrying their
-    freshness, until we have forecast/prediction support for that source type.
+    freshness, until we have forecast/prediction support for that source type;
+    one whose rows hold no velocity at all is absent.
     """
     if not (ctx.cfg.currents_source and ctx.data_manager.has_feed_data(FEED_CURRENTS)):
         return None
@@ -398,7 +406,11 @@ def api_conditions_current_info(
         case types.DataSourceType.PREDICTION:
             current_info = ctx.data_manager.predict_flow_at_time(ctx.timestamp)
         case types.DataSourceType.OBSERVATION:
-            current_info = ctx.data_manager.get_current_flow_info()
+            try:
+                current_info = ctx.data_manager.get_current_flow_info()
+            except DataUnavailableError:
+                # No velocity in any row is absent, like a feed with no data.
+                current_info = None
         case _:
             raise ValueError(
                 f"Unknown current source type: {ctx.cfg.currents_source.source_type}"
@@ -594,17 +606,21 @@ def register_routes(app: fastapi.FastAPI) -> None:
             JSON response with tide and temperature information
 
         Raises:
-            HTTPException: If the location is not configured
+            HTTPException: 404 if the location is not configured; 503 if a
+                configured feed's data is unavailable
         """
         ctx = resolve_location_time(app, location, shift=shift, at=at)
 
-        # Return structured response using Pydantic models
-        return LocationConditions(
-            location=api_location_info(location, ctx.cfg),
-            temperature=api_temperature_info(ctx.cfg, ctx.data_manager),
-            tides=api_conditions_tide_info(ctx),
-            current=api_conditions_current_info(ctx),
-        )
+        try:
+            # Return structured response using Pydantic models
+            return LocationConditions(
+                location=api_location_info(location, ctx.cfg),
+                temperature=api_temperature_info(ctx.cfg, ctx.data_manager),
+                tides=api_conditions_tide_info(ctx),
+                current=api_conditions_current_info(ctx),
+            )
+        except DataUnavailableError as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
 
     @app.get("/api/{location}/plots/live_temps")
     async def get_live_temps_plot(location: str) -> fastapi.responses.Response:

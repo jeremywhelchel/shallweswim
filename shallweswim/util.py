@@ -72,34 +72,78 @@ def local_to_utc(
     return aware.astimezone(datetime.UTC).replace(tzinfo=None)
 
 
+def clamp_shift(shift_minutes: int) -> int:
+    """Clamp a relative time shift to the supported prediction window.
+
+    Args:
+        shift_minutes: Requested shift in minutes from the current time.
+
+    Returns:
+        The shift limited to `MIN_SHIFT_LIMIT` through `MAX_SHIFT_LIMIT`.
+    """
+    return max(MIN_SHIFT_LIMIT, min(shift_minutes, MAX_SHIFT_LIMIT))
+
+
 def effective_time(
-    timezone: datetime.tzinfo, shift_minutes: int = 0
+    timezone: datetime.tzinfo,
+    shift_minutes: int = 0,
+    now_utc: datetime.datetime | None = None,
 ) -> datetime.datetime:
     """Calculate the effective time with an optional shift, in the specified timezone.
+
+    The shift counts real minutes: it is added to the UTC instant before the
+    conversion to local time, so a shift across a daylight-saving change lands
+    on the instant that many minutes away rather than an hour off. The shift is
+    applied as given; `effective_time_query` clamps it first.
 
     Args:
         timezone: Timezone to convert the time to (required)
         shift_minutes: Number of minutes to shift from current time
+        now_utc: Optional aware UTC base time, primarily for tests
 
     Returns:
         Naive datetime with the shift applied, in the specified timezone with tzinfo removed
     """
-    # Get current time (as a timezone-aware datetime)
-    now = datetime.datetime.now(datetime.UTC)
+    if now_utc is None:
+        now_utc = datetime.datetime.now(datetime.UTC)
 
-    # Convert to the location's timezone
-    now = now.astimezone(timezone)
+    shifted = now_utc + datetime.timedelta(minutes=shift_minutes)
+    return shifted.astimezone(timezone).replace(tzinfo=None)
 
-    # Apply the time shift to the location's local time
-    if shift_minutes:
-        # Clamp the shift limit
-        shift_minutes = max(MIN_SHIFT_LIMIT, min(shift_minutes, MAX_SHIFT_LIMIT))
 
-        delta = datetime.timedelta(minutes=shift_minutes)
-        now = now + delta
+def resolve_local_time(
+    target: datetime.datetime, timezone: datetime.tzinfo
+) -> datetime.datetime:
+    """Resolve a naive location-local wall time to the instant it names.
 
-    # Remove timezone info to return naive datetime
-    return now.replace(tzinfo=None)
+    A repeated fall-back wall time resolves to its first, daylight occurrence,
+    matching `to_serving_index`: the served frames hold that fold, and the
+    planner cannot avoid producing one.
+
+    Args:
+        target: Naive wall time in the location's timezone.
+        timezone: The location's timezone.
+
+    Returns:
+        The aware instant in UTC.
+
+    Raises:
+        ValueError: If the wall time is skipped by a spring-forward.
+    """
+    localize = getattr(timezone, "localize", None)
+    if callable(localize):
+        try:
+            target_aware = localize(target, is_dst=None)
+        except pytz.exceptions.AmbiguousTimeError:
+            target_aware = localize(target, is_dst=True)
+        except pytz.exceptions.NonExistentTimeError as e:
+            # A skipped spring-forward wall time names no instant.
+            raise ValueError("at must be a valid location-local timestamp") from e
+    else:
+        # Fixed-offset fallback is primarily for tests. Production locations
+        # use pytz timezones so DST gaps and repeated hours are resolved above.
+        target_aware = target.replace(tzinfo=timezone)
+    return target_aware.astimezone(datetime.UTC)
 
 
 def effective_time_query(
@@ -116,6 +160,14 @@ def effective_time_query(
     existing callers and simple relative controls. When both are provided,
     ``at`` wins.
 
+    Both resolve the naive local timestamp through `resolve_local_time`, so a
+    repeated fall-back wall time names its first, daylight-time occurrence, as
+    the serving index does, and the reported shift is the real minutes to that
+    instant. A shift whose instant falls in the second pass through the
+    repeated hour is therefore reported an hour shorter, exactly as an ``at``
+    naming the same wall time. A skipped spring-forward wall time in ``at``
+    names no instant and is rejected.
+
     Args:
         timezone: Location timezone for the returned naive local timestamp.
         shift_minutes: Relative shift in minutes from current time.
@@ -123,11 +175,13 @@ def effective_time_query(
         now_utc: Optional aware UTC base time, primarily for tests.
 
     Returns:
-        EffectiveTimeQuery with a naive local timestamp and equivalent shift.
+        EffectiveTimeQuery with a naive local timestamp and equivalent shift
+        in real minutes; a requested shift is clamped to the window first.
 
     Raises:
-        ValueError: If ``at`` is invalid, includes timezone information, or
-            falls outside the supported prediction window.
+        ValueError: If ``at`` is invalid, includes timezone information, names
+            a skipped local time, or falls outside the supported prediction
+            window.
     """
     if now_utc is None:
         now_utc = datetime.datetime.now(datetime.UTC)
@@ -137,9 +191,13 @@ def effective_time_query(
         now_utc = now_utc.astimezone(datetime.UTC)
 
     if at is None:
+        target = effective_time(
+            timezone, shift_minutes=clamp_shift(shift_minutes), now_utc=now_utc
+        )
+        target_utc = resolve_local_time(target, timezone)
         return EffectiveTimeQuery(
-            timestamp=effective_time(timezone, shift_minutes=shift_minutes),
-            shift_minutes=shift_minutes,
+            timestamp=target,
+            shift_minutes=round((target_utc - now_utc).total_seconds() / 60),
             at=None,
         )
 
@@ -151,20 +209,7 @@ def effective_time_query(
     if target.tzinfo is not None or target.utcoffset() is not None:
         raise ValueError("at must not include a timezone offset")
 
-    localize = getattr(timezone, "localize", None)
-    if callable(localize):
-        try:
-            # Be strict on DST gaps/repeated hours. Ambiguous planner links
-            # should fail loudly instead of guessing which local instant wins.
-            target_aware = localize(target, is_dst=None)
-        except pytz.exceptions.InvalidTimeError as e:
-            raise ValueError("at must be a valid location-local timestamp") from e
-    else:
-        # Fixed-offset fallback is primarily for tests. Production locations
-        # use pytz timezones so DST gaps and repeated hours are validated above.
-        target_aware = target.replace(tzinfo=timezone)
-
-    target_utc = target_aware.astimezone(datetime.UTC)
+    target_utc = resolve_local_time(target, timezone)
     resolved_shift = round((target_utc - now_utc).total_seconds() / 60)
     if not MIN_SHIFT_LIMIT <= resolved_shift <= MAX_SHIFT_LIMIT:
         raise ValueError("at must be within 24 hours of the current time")

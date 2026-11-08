@@ -694,6 +694,50 @@ def live_temp_plot(
     return ax
 
 
+LIVE_TEMP_PLOT_WINDOW = pd.Timedelta(hours=48)
+LIVE_TEMP_TREND_WINDOW = pd.Timedelta(hours=2)
+
+
+def live_temp_plot_frame(live_temps: pd.DataFrame) -> pd.DataFrame:
+    """Window recent water temperatures and their centered rolling average.
+
+    Both windows are spans of time, not row counts, so the plot covers the
+    same hours whatever the station's reporting cadence. The trend is kept
+    only where its whole window lies inside the data, so it does not lean on
+    a half-empty window at either edge.
+
+    Args:
+        live_temps: DataFrame with a DatetimeIndex and a water_temp column
+
+    Returns:
+        DataFrame of the last `LIVE_TEMP_PLOT_WINDOW` with "Water Temp" and
+        "2-hour MA" columns
+
+    Raises:
+        ValueError: If the frame has fewer than two rows
+    """
+    if len(live_temps) < 2:
+        raise ValueError("Insufficient temperature data for plotting")
+
+    raw = live_temps["water_temp"].sort_index()
+    index = cast(pd.DatetimeIndex, raw.index)
+    raw = raw[index >= index[-1] - LIVE_TEMP_PLOT_WINDOW].copy()
+    index = cast(pd.DatetimeIndex, raw.index)
+
+    half_window = LIVE_TEMP_TREND_WINDOW / 2
+    trend = raw.rolling(LIVE_TEMP_TREND_WINDOW, center=True).mean()
+    trend = trend[
+        (index - half_window >= index[0]) & (index + half_window <= index[-1])
+    ].dropna()
+
+    return pd.DataFrame(
+        {
+            "Water Temp": raw,
+            "2-hour MA": trend,
+        }
+    )
+
+
 def create_live_temp_plot(live_temps: pd.DataFrame, station_name: str | None) -> Figure:
     """Create a plot of recent water temperature data.
 
@@ -707,22 +751,7 @@ def create_live_temp_plot(live_temps: pd.DataFrame, station_name: str | None) ->
     Returns:
         Figure object with the plot
     """
-    # Extract water temperature and calculate the rolling average
-    raw = live_temps["water_temp"]
-
-    # Take the last 48 hours (at most)
-    raw = raw.sort_index().iloc[-96:].copy()
-
-    # Calculate 2-hour rolling average
-    trend = raw.rolling(4, center=True).mean().dropna()
-
-    # Create the DataFrame with both raw data and trend line
-    df = pd.DataFrame(
-        {
-            "Water Temp": raw,
-            "2-hour MA": trend,
-        }
-    )
+    df = live_temp_plot_frame(live_temps)
 
     # Create the figure and plot
     fig = create_standard_figure()
@@ -750,9 +779,6 @@ def generate_live_temp_plot(
     Returns:
         bytes: The plot as SVG bytes
     """
-    if len(live_temps) < 2:
-        raise ValueError("Insufficient temperature data for plotting")
-
     logging.info(f"[{location_code}] Generating live temperature plot")
     try:
         live_fig = create_live_temp_plot(live_temps, station_name)
@@ -764,6 +790,58 @@ def generate_live_temp_plot(
         raise
 
 
+HISTORIC_MONTHLY_PLOT_HALF_WINDOW = datetime.timedelta(days=30)
+
+
+def historic_monthly_plot_frame(
+    hist_temps: pd.DataFrame,
+    today: datetime.date,
+    policy: HistoricTempPlotPolicy = DEFAULT_HISTORIC_TEMP_PLOT_POLICY,
+) -> pd.DataFrame:
+    """Prepare the two-month historical window centered on a date.
+
+    Years are pivoted onto the 2020 reference axis (a leap year), so a window
+    near the year's edge runs off it. The previous December is placed before
+    the axis under the following year's label, and the next January after it
+    under the preceding year's label, before smoothing, so each line, the
+    current year's among them, is smoothed as one series across the new
+    year.
+
+    Args:
+        hist_temps: DataFrame with a DatetimeIndex and a water_temp column
+        today: Date the window is centered on
+        policy: Historical plot smoothing and artifact policy
+
+    Returns:
+        DataFrame indexed on the reference axis, one column per year, holding
+        the smoothed temperatures within `HISTORIC_MONTHLY_PLOT_HALF_WINDOW`
+        of `today`
+    """
+    year_df = util.pivot_year(hist_temps)
+    water_temp_by_year = cast(pd.DataFrame, year_df["water_temp"])
+    by_year_index = cast(pd.DatetimeIndex, water_temp_by_year.index)
+
+    # Wrap before smoothing, so each line is smoothed and masked as one series
+    # across the new year rather than as two calendar-year segments.
+    previous_december = water_temp_by_year[by_year_index.month == 12]
+    previous_december = previous_december.set_axis(
+        cast(pd.DatetimeIndex, previous_december.index) - pd.DateOffset(years=1)
+    ).rename(columns=lambda year: year + 1)
+    next_january = water_temp_by_year[by_year_index.month == 1]
+    next_january = next_january.set_axis(
+        cast(pd.DatetimeIndex, next_january.index) + pd.DateOffset(years=1)
+    ).rename(columns=lambda year: year - 1)
+    wrapped = pd.concat(
+        [previous_december, water_temp_by_year, next_january]
+    ).sort_index(axis=1)
+    smoothed = _historic_temperature_plot_frame(wrapped, policy)
+
+    ref_date = today.replace(year=2020)
+    start_date = pd.Timestamp(ref_date - HISTORIC_MONTHLY_PLOT_HALF_WINDOW)
+    end_date = pd.Timestamp(ref_date + HISTORIC_MONTHLY_PLOT_HALF_WINDOW)
+    return smoothed.loc[start_date:end_date].dropna(axis=1, how="all")
+
+
 def create_historic_monthly_plot(
     hist_temps: pd.DataFrame,
     station_name: str | None,
@@ -772,7 +850,8 @@ def create_historic_monthly_plot(
     """Create a plot showing historical temperature data centered around the current date.
 
     Creates a plot showing water temperature data for a 2-month period centered
-    on the current date (±30 days) with a 24-hour rolling mean.
+    on the current date (±30 days, across the new year when it is near) with a
+    24-hour rolling mean.
 
     Args:
         hist_temps: DataFrame containing historical temperature data
@@ -781,23 +860,7 @@ def create_historic_monthly_plot(
     Returns:
         Figure object with the plot
     """
-    # Make sure we have columns for each year
-    # Also ensure the index is by day-of-year (no year component)
-    year_df = util.pivot_year(hist_temps)
-
-    # Get the current date and create a 2-month window centered on today
-    # Using a reference year (2020) to avoid leap year issues
-    ref_date = util.utc_now().date().replace(year=2020)
-    start_date = pd.to_datetime(ref_date - datetime.timedelta(days=30))
-    end_date = pd.to_datetime(ref_date + datetime.timedelta(days=30))
-
-    # Get the water_temp column and apply 24-hour rolling mean.
-    water_temp_by_year = cast(pd.DataFrame, year_df["water_temp"])
-    df = (
-        _historic_temperature_plot_frame(water_temp_by_year, policy)
-        .loc[start_date:end_date]
-        .dropna(axis=1, how="all")
-    )
+    df = historic_monthly_plot_frame(hist_temps, util.utc_now().date(), policy)
 
     # Create the 2-month plot
     fig = create_standard_figure()

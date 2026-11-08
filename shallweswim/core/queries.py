@@ -148,16 +148,28 @@ def frame_covers_time(df: pd.DataFrame, t: datetime.datetime) -> bool:
     return bool(index.min() <= pd.Timestamp(t) <= index.max())
 
 
-def get_latest_row(df: pd.DataFrame) -> pd.Series:
-    """Get the latest row from a DataFrame.
+def get_latest_row(df: pd.DataFrame, column: str) -> pd.Series:
+    """Get the latest row whose value in a column is a real number.
+
+    Providers leave blank (NaN) readings at the tail of an observation series,
+    and the frame schemas allow them, so the latest reading is the last row
+    that has one, not the last row.
 
     Args:
         df: DataFrame with a DatetimeIndex
+        column: Column that must hold a reading
 
     Returns:
-        The latest row as a pandas Series
+        The latest row with a reading in the column, as a pandas Series whose
+        name is that row's timestamp
+
+    Raises:
+        DataUnavailableError: If no row has a reading in the column
     """
-    return df.iloc[-1]
+    latest = df[column].last_valid_index()
+    if latest is None:
+        raise DataUnavailableError(f"No row has a '{column}' reading")
+    return cast(pd.Series, df.loc[latest])
 
 
 def get_row_at_time(df: pd.DataFrame, t: datetime.datetime) -> pd.Series:
@@ -688,8 +700,9 @@ def get_current_temperature(
 ) -> TemperatureReading:
     """Get the most recent water temperature reading.
 
-    Retrieves the latest temperature data from the configured temperature source.
-    The temperature is rounded to 1 decimal place for consistency.
+    Retrieves the latest reading from the configured temperature source,
+    skipping trailing rows with no temperature. The temperature is rounded to
+    1 decimal place for consistency.
 
     Args:
         feeds_dict: Mapping from feed names to served feeds
@@ -703,13 +716,14 @@ def get_current_temperature(
             - freshness: how current the reading is, and its age in seconds
 
     Raises:
-        DataUnavailableError: If no temperature data is available or the feed is not configured
+        DataUnavailableError: If no temperature data is available, no row holds
+            a temperature, or the feed is not configured
     """
     # Get live temperature data from the feed
     live_temps_data = get_feed_data(feeds_dict, FEED_LIVE_TEMPS)
 
     # Get the latest temperature reading
-    latest_row = get_latest_row(live_temps_data)
+    latest_row = get_latest_row(live_temps_data, "water_temp")
     time = latest_row.name
     temp = latest_row["water_temp"]
 
@@ -730,9 +744,10 @@ def get_tide_info_at_time(
 ) -> TideInfo | None:
     """Get the previous tide and upcoming tides relative to a target time.
 
-    Retrieves the most recent tide before the target time and the next two
-    upcoming tides from the tide predictions data. All times are naive datetimes
-    in the location's timezone.
+    Retrieves the most recent tide at or before the target time and the next
+    two tides strictly after it, so a tide at exactly the target time is the
+    last tide and never also the next one. All times are naive datetimes in
+    the location's timezone.
 
     Args:
         feeds_dict: Mapping from feed names to served feeds
@@ -768,9 +783,10 @@ def get_tide_info_at_time(
     if not frame_covers_time(tides_data, t):
         return None
 
-    # Extract past and future tide data
+    # Extract past and future tide data. A tide at exactly the target time is
+    # the last tide only, so the next tides are strictly after it.
     past_tides_df = tides_data[:now_ts].tail(1)
-    next_tides_df = tides_data[now_ts:].head(2)
+    next_tides_df = tides_data[tides_data.index > now_ts].head(2)
 
     # Convert DataFrames to dictionaries for processing
     past_tide_dicts = past_tides_df.reset_index().to_dict(orient="records")
@@ -865,8 +881,9 @@ def get_current_flow_info(
 ) -> ObservedCurrent:
     """Get the latest observed current information.
 
-    Retrieves the most recent current observation from the configured current source.
-    This returns actual observed data, not predictions.
+    Retrieves the most recent current observation from the configured current
+    source, skipping trailing rows with no velocity. This returns actual
+    observed data, not predictions.
 
     Args:
         feeds_dict: Mapping from feed names to served feeds
@@ -878,13 +895,14 @@ def get_current_flow_info(
         the most recent current observation
 
     Raises:
-        DataUnavailableError: If current data is not available or not properly loaded
+        DataUnavailableError: If current data is not available, not properly
+            loaded, or no row holds a velocity
     """
     # Get currents data from the feed
     currents_data = get_feed_data(feeds_dict, FEED_CURRENTS)
 
     # Get the latest current reading
-    latest_reading = get_latest_row(currents_data)
+    latest_reading = get_latest_row(currents_data, "velocity")
     latest_timestamp = latest_reading.name  # Timestamp is in the index
 
     return ObservedCurrent(

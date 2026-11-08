@@ -1716,6 +1716,82 @@ def test_observed_current_carries_freshness(
     assert info.freshness.age_seconds == 3 * 3600
 
 
+def _feed_of(frame: pd.DataFrame) -> MagicMock:
+    """Build a served feed holding `frame`."""
+    feed = MagicMock()
+    feed.has_data = True
+    feed.values = frame
+    return feed
+
+
+@freeze_time("2025-07-01 16:00:00")
+def test_current_temperature_skips_trailing_blank_readings(
+    mock_config: config_lib.LocationConfig,
+) -> None:
+    """The latest reading is the last row with a temperature, not the last row."""
+    index = pd.date_range("2025-07-01 11:00", periods=4, freq="6min")
+    frame = pd.DataFrame(
+        {"water_temp": [60.0, 61.4, float("nan"), float("nan")]}, index=index
+    )
+
+    reading = queries.get_current_temperature(
+        {feeds.FEED_LIVE_TEMPS: _feed_of(frame)}, mock_config
+    )
+
+    assert reading.timestamp == index[1]
+    assert reading.temperature == 61.4
+
+
+def test_current_temperature_all_blank_is_unavailable(
+    mock_config: config_lib.LocationConfig,
+) -> None:
+    """A frame with no temperature at all is unavailable data."""
+    index = pd.date_range("2025-07-01 11:00", periods=3, freq="6min")
+    frame = pd.DataFrame({"water_temp": [float("nan")] * 3}, index=index)
+
+    with pytest.raises(DataUnavailableError):
+        queries.get_current_temperature(
+            {feeds.FEED_LIVE_TEMPS: _feed_of(frame)}, mock_config
+        )
+
+
+@freeze_time("2025-07-01 16:00:00")
+def test_observed_current_skips_trailing_blank_velocity(
+    mock_config: config_lib.LocationConfig,
+) -> None:
+    """An observed current always carries a real magnitude."""
+    index = pd.date_range("2025-07-01 11:00", periods=3, freq="6min")
+    frame = pd.DataFrame({"velocity": [0.4, 0.7, float("nan")]}, index=index)
+
+    info = queries.get_current_flow_info(
+        {feeds.FEED_CURRENTS: _feed_of(frame)}, mock_config
+    )
+
+    assert info.timestamp == index[1]
+    assert info.magnitude == 0.7
+
+
+def test_tide_at_requested_minute_is_last_tide_only(
+    mock_config: config_lib.LocationConfig,
+    mock_tide_data: pd.DataFrame,
+) -> None:
+    """A tide exactly at the requested time is the last tide, never also next."""
+    info = get_tide_info_at_time(
+        {feeds.FEED_TIDES: _feed_of(mock_tide_data.rename_axis("time"))},
+        mock_config,
+        datetime.datetime(2025, 4, 22, 6, 0, 0),
+    )
+
+    assert info is not None
+    assert [entry.time for entry in info.past] == [
+        datetime.datetime(2025, 4, 22, 6, 0, 0)
+    ]
+    assert [entry.time for entry in info.next] == [
+        datetime.datetime(2025, 4, 22, 12, 0, 0),
+        datetime.datetime(2025, 4, 22, 18, 0, 0),
+    ]
+
+
 def test_current_prediction_has_no_freshness(
     mock_config: config_lib.LocationConfig,
     mock_current_data: pd.DataFrame,

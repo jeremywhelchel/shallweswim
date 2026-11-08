@@ -31,7 +31,7 @@ from fastapi import HTTPException, Request, Response, responses, templating
 from starlette.middleware.gzip import GZipMiddleware
 
 # Local imports
-from shallweswim import api, canonical, config
+from shallweswim import api, canonical, config, util
 
 # Local imports
 from shallweswim.archive.store import object_store
@@ -782,6 +782,7 @@ async def legacy_location_currents(
         raise HTTPException(status_code=404, detail=f"Bad location: {location}")
 
     # Calculate the shifted time
+    shift = util.clamp_shift(shift)
     now = datetime.datetime.now(datetime.UTC)
     shifted_time = now + datetime.timedelta(minutes=shift)
 

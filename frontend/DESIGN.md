@@ -1144,8 +1144,10 @@ not a product requirement for this milestone.
 
 - `?at=` is a location-local ISO-8601 timestamp without a timezone
   offset, e.g. `?at=2026-05-18T15:30:00`. The location code supplies the
-  timezone; backend endpoints reject `Z`, explicit offsets, DST-ambiguous
-  local instants, and times outside the ±24h prediction window.
+  timezone; backend endpoints reject `Z`, explicit offsets, wall times a
+  spring-forward skips, and times more than 1440 real minutes from now. A
+  wall time a fall-back repeats names its first, daylight-time instant, as
+  the served frames do; the format cannot name the second.
 - An `?at=` that parses is always a planned time: the label, the conditions
   request, and the detail plot URL use `?at=` itself. Only an `?at=` that does
   not parse is treated as "now" everywhere: label, scrubber, and requests.
@@ -1153,8 +1155,13 @@ not a product requirement for this milestone.
   so it moves as time passes. When that offset lies outside the scrubber's
   range (3 hours back to 24 hours ahead of now), the scrubber sits at its end
   stop without rewriting `?at=`, and the "+/-" text beside it still describes
-  the true offset. Offsets are wall-clock arithmetic on the location's local
-  time, independent of the browser's timezone.
+  the true offset. Offsets are real minutes between instants, independent of
+  the browser's timezone: a slider stop is the location's wall time at now
+  plus its offset, limited to 1439 minutes either way
+  (`PLANNER_MAX_OFFSET_MINUTES`) so it stays inside the backend window when
+  the request arrives, and an `?at=` is measured from the instant it names.
+  A stop is therefore never a skipped wall time, and an `?at=` that is one
+  does not parse.
 - `?planner=open` controls in-card scrubber visibility independently of `?at=`.
 - `?detail=open` controls in-card detail-panel visibility independently of
   `?planner=open` and `?at=`, and only for locations with a detail plot.
@@ -1164,7 +1171,10 @@ not a product requirement for this milestone.
   `/api/{loc}/currents?at=…` and
   `/api/{loc}/plots/current_tide?at=…` or `/api/{loc}/plots/tide?at=…`.
   `?shift=` remains available for simple relative controls and legacy callers;
-  `at` wins if both are present.
+  it counts real minutes from now and is clamped to ±1440. The resulting wall
+  time is resolved as an `?at=` is, so a shift landing in a fall-back's second
+  pass reads as the first, and responses report (`navigation.shift`) the real
+  minutes to the instant served. `at` wins if both are present.
 
 History semantics:
 

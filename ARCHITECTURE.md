@@ -482,7 +482,8 @@ after a successful fetch, they do not refresh automatically.
 
 - **`StationUnavailableError`**: Use ONLY for confirmed "no data" conditions
 
-  - NDBC text files are unavailable or empty for the requested range
+  - NDBC text files are unavailable or empty for the requested range, or no
+    row carries a water temperature (the buoy's water sensor is down)
   - COOPS returns "No data was found"
   - USGS NWIS continuous-values response has no observations for the requested
     site, parameter, and time range
@@ -798,7 +799,11 @@ the feed sorts by timestamp and resamples to hourly rows. Plot generation then
 pivots the data with
 `util.pivot_year()`, which moves the year into columns and normalizes every
 timestamp onto leap-year calendar year 2020 so all years can be compared on one
-month/day axis.
+month/day axis. The two-month plot shows ±30 days around today on that axis;
+near the new year `plot.historic_monthly_plot_frame()` places the previous
+December before the axis under the following year's label and the next January
+after it under the preceding year's, before the smoothing and masks below, so
+each line is smoothed as one series across the new year.
 
 `plot._historic_temperature_plot_frame()` owns the visible yearly and monthly
 trend-line preparation. Treat this output as **visual artifact suppression for

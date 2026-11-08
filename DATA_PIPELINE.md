@@ -482,7 +482,11 @@ tell them apart.
 Observations, the live temperature and the observed currents, carry their
 observation time, as they do now, plus a `freshness` of `fresh`, `stale`, or
 `old`, and their age in seconds. The observation time and the value are
-always present: an old reading is still the last known reading. The age is
+always present: an old reading is still the last known reading. The latest
+reading is the last row that holds a value; providers leave blank rows at
+the tail of a series, and those are skipped. A live temperature feed with
+no value in any row is absent from the conditions response, as a feed with
+no data is, rather than a reading with no number. The age is
 measured from the observation time, not from the fetch, so a source that
 keeps answering with the same last reading ages like one that stopped
 answering. The thresholds are two named constants next to the feed

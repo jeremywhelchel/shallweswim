@@ -1,5 +1,8 @@
 # TODO
 
+In flight: [design/implicit-invariants.md](design/implicit-invariants.md),
+making the assumptions the app relies on enforced or impossible.
+
 ## Product And UX
 
 ### Location Page Experience

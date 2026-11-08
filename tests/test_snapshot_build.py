@@ -32,7 +32,7 @@ def test_builder_captures_every_feed_and_plot() -> None:
         )
     )
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
     assert set(snapshot.feeds) == set(feeds.FeedName)
     assert snapshot.failures == {}
@@ -96,7 +96,7 @@ def test_builder_records_a_failing_feed_without_data_as_a_failure() -> None:
     # A feed that is not configured for the location stays absent entirely.
     manager._feeds[feeds.FeedName.TIDES] = None
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
     assert set(snapshot.feeds) == {
         feeds.FeedName.LIVE_TEMPS,
@@ -120,31 +120,43 @@ def test_builder_records_a_feed_that_was_not_due_as_held() -> None:
     # What restore_schedule leaves behind for a feed that is not yet due.
     live.restore(feed_state.Held(due_at=FETCHED + datetime.timedelta(minutes=5)))
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
-    assert feed_state.is_held(live.state)
-    # The feeds the cycle never reached are held as well.
+    assert feed_state.run_result(live.state, FETCHED) is feed_state.FeedRunResult.HELD
+    # The feeds the cycle never reached are holds too, recorded as unreached.
     assert set(snapshot.holds) == set(feeds.FeedName)
-    assert snapshot.holds[feeds.FeedName.LIVE_TEMPS].source_identity == (
-        live.feed_config.citation_key
-    )
+    hold = snapshot.holds[feeds.FeedName.LIVE_TEMPS]
+    assert hold.source_identity == live.feed_config.citation_key
+    assert hold.result is feed_state.FeedRunResult.HELD
+    assert {
+        name
+        for name, hold in snapshot.holds.items()
+        if hold.result is feed_state.FeedRunResult.UNREACHED
+    } == set(feeds.FeedName) - {feeds.FeedName.LIVE_TEMPS}
     assert feeds.FeedName.LIVE_TEMPS not in snapshot.failures
     assert feeds.FeedName.LIVE_TEMPS not in snapshot.feeds
     assert snapshot.failures == {}
 
 
-def test_builder_records_a_feed_the_cycle_never_reached_as_held() -> None:
+def test_builder_records_a_feed_the_cycle_never_reached_as_unreached() -> None:
     """An unfetched feed was never attempted, so the run learned nothing."""
     manager = fresh_manager()
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
     for feed_name in feeds.FeedName:
         feed = manager._feeds[feed_name]
         assert feed is not None
         assert isinstance(feed.state, feed_state.Unfetched)
-        assert feed_state.is_held(feed.state)
+        assert (
+            feed_state.run_result(feed.state, FETCHED)
+            is feed_state.FeedRunResult.UNREACHED
+        )
     assert set(snapshot.holds) == set(feeds.FeedName)
+    assert all(
+        hold.result is feed_state.FeedRunResult.UNREACHED
+        for hold in snapshot.holds.values()
+    )
     assert snapshot.failures == {}
     assert snapshot.feeds == {}
 
@@ -164,9 +176,9 @@ def test_builder_keeps_a_restored_feed_that_failed_as_a_failure() -> None:
         )
     )
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
-    assert not feed_state.is_held(live.state)
+    assert feed_state.run_result(live.state, FETCHED) is feed_state.FeedRunResult.FAILED
     assert feeds.FeedName.LIVE_TEMPS not in snapshot.holds
     failure = snapshot.failures[feeds.FeedName.LIVE_TEMPS]
     assert failure.consecutive_failures == 1
@@ -189,12 +201,12 @@ def test_builder_holds_a_restored_failing_feed_the_run_did_not_attempt() -> None
         )
     )
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
     assert feeds.FeedName.LIVE_TEMPS not in snapshot.failures
-    assert snapshot.holds[feeds.FeedName.LIVE_TEMPS].source_identity == (
-        live.feed_config.citation_key
-    )
+    hold = snapshot.holds[feeds.FeedName.LIVE_TEMPS]
+    assert hold.source_identity == live.feed_config.citation_key
+    assert hold.result is feed_state.FeedRunResult.HELD
 
 
 def test_builder_reports_a_location_whose_feeds_all_failed() -> None:
@@ -213,7 +225,7 @@ def test_builder_reports_a_location_whose_feeds_all_failed() -> None:
         )
     manager._plot_jobs = {}
 
-    snapshot = build_location_snapshot(manager)
+    snapshot = build_location_snapshot(manager, now=FETCHED)
 
     assert snapshot.feeds == {}
     assert snapshot.plots == {}
@@ -236,13 +248,15 @@ def test_builder_rejects_a_plot_whose_feed_has_no_data() -> None:
     )
 
     with pytest.raises(ValueError, match="plot live_temps but no live_temps data"):
-        build_location_snapshot(manager)
+        build_location_snapshot(manager, now=FETCHED)
 
 
 @pytest.mark.asyncio
 async def test_built_snapshot_publishes_and_loads_equivalently() -> None:
     manager = seeded_manager()
-    snapshot = Snapshot(locations={"nyc": build_location_snapshot(manager)})
+    snapshot = Snapshot(
+        locations={"nyc": build_location_snapshot(manager, now=FETCHED)}
+    )
     store = SnapshotStore(MemoryObjectStore())
 
     result = await publish(

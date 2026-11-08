@@ -786,6 +786,67 @@ def test_a_restored_failing_feed_not_due_is_held(
     assert "4 of 4 feeds published" in summary.getMessage()
 
 
+def test_a_feed_the_cycle_never_reached_is_carried_and_unpublished(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A defect before a due feed leaves it unreached, which is not a hold.
+
+    The run learned nothing about the feed, so its base entry is carried
+    unchanged, failure fields and all; but nothing vouches that the frame is
+    current, so its freshness is `carried` at WARNING and the run counts it
+    unpublished, making the run `partial` rather than `success`.
+    """
+    coops_client, nwis_client, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+
+    assert update.main([]) == 0
+    # Give the live entry a recorded failure the carry must not erase. It is
+    # due now, as is the observed currents feed on the live interval; the daily
+    # feeds are held.
+    _edit_published_feed(
+        store,
+        "obs",
+        feeds.FeedName.LIVE_TEMPS,
+        consecutive_failures=2,
+        last_error="station returned no data",
+        next_fetch_after=utc_now().replace(tzinfo=datetime.UTC)
+        - datetime.timedelta(minutes=1),
+    )
+    base = asyncio.run(load_current(SnapshotStore(store)))
+    assert base is not None
+    calls_after_first = _provider_calls(coops_client, nwis_client)
+
+    async def broken_cycle(self: manager_module.LocationDataManager) -> None:
+        raise RuntimeError("defect before any feed")
+
+    monkeypatch.setattr(manager_module.LocationDataManager, "update_once", broken_cycle)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert update.main([]) == 0
+
+    assert _provider_calls(coops_client, nwis_client) == calls_after_first
+    loaded = asyncio.run(load_current(SnapshotStore(store)))
+    assert loaded is not None
+    for feed_name in feeds.FeedName:
+        assert (
+            loaded.manifest.locations["obs"].feeds[feed_name]
+            == base.manifest.locations["obs"].feeds[feed_name]
+        ), feed_name
+
+    events = {record.feed: record for record in _freshness_records(caplog)}
+    for unreached in (feeds.FeedName.LIVE_TEMPS, feeds.FeedName.CURRENTS):
+        assert events[unreached].outcome == "carried"
+        assert events[unreached].levelno == logging.WARNING
+    for held in (feeds.FeedName.TIDES, feeds.FeedName.HISTORIC_TEMPS):
+        assert events[held].outcome == "held"
+        assert events[held].levelno == logging.INFO
+
+    summary = _summary_record(caplog)
+    assert summary.outcome == "partial"
+    assert "2 of 4 feeds published" in summary.getMessage()
+
+
 def test_a_changed_source_identity_fetches_instead_of_holding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

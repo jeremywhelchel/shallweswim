@@ -921,13 +921,22 @@ The transitions are pure functions that take the clock as a parameter:
   the next run.
 
 `Feed.update()` runs the transitions, and `Feed.restore(state)` is the only
-way code outside the feed sets its state. `is_held(state)` is the one
-classification of a feed the run did not attempt (`Unfetched`, `Held`, or
-`HeldFailing`). The snapshot builder and the run summary both use it, and the
-freshness events read the snapshot it decided, so the three cannot disagree:
-a held feed is a hold, carried byte for byte and counted as published;
-otherwise a frame (`Fetched`, or `Failing` with a `last_good`) is published,
-and a `Failing` without a frame is a failure (DATA_PIPELINE.md,
+way code outside the feed sets its state. `run_result(state, now)` is the
+one classification of what a run did with a feed, a `FeedRunResult`, judged
+at the instant the cycle ended:
+
+| Result | States | Manifest | Run summary | Freshness |
+| --- | --- | --- | --- | --- |
+| `FETCHED` | `Fetched` | its frame | published | `success`, INFO |
+| `HELD` | `Held` or `HeldFailing`, not due | base entry byte for byte | published | `held`, INFO |
+| `UNREACHED` | `Unfetched`, or `Held`/`HeldFailing` due, so a defect stopped the cycle first | base entry byte for byte | unpublished | `carried` or `stale`, WARNING |
+| `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields | published only with a `last_good` | `success` with a frame, else `carried` or `stale`, WARNING |
+
+The snapshot builder and the run summary both match on it with one instant,
+and the builder's hold record (`FeedHold.result`) tells the freshness events
+held from unreached, so the three cannot disagree. Held and unreached share
+the manifest outcome because the run learned nothing about either feed, but
+only a held feed is current by its own schedule (DATA_PIPELINE.md,
 "Carry-forward").
 
 **Feed status properties**, all derived from the state:

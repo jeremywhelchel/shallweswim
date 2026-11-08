@@ -31,6 +31,7 @@ from shallweswim.snapshot.model import (
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.store import SnapshotStore
 from shallweswim.types import FreshnessState, PredictedCurrent
+from shallweswim.util import utc_now
 from tests.conftest import TEST_CONFIG_FULL
 from tests.snapshot_fixtures import FETCHED, FETCHED_AT, seeded_manager, tides_frame
 
@@ -49,7 +50,9 @@ def _serving(serving: LocationServing) -> LocationServing:
 async def _load_manager(manager: LocationDataManager) -> SnapshotLocationManager:
     """Publish the manager's serving state and load it back as a snapshot manager."""
     store = SnapshotStore(MemoryObjectStore())
-    snapshot = Snapshot(locations={"nyc": build_location_snapshot(manager)})
+    snapshot = Snapshot(
+        locations={"nyc": build_location_snapshot(manager, now=utc_now())}
+    )
     result = await publish(store, snapshot, run_id="run-1", now=LOADED_AT)
     assert result.outcome == "success"
     loaded = await load_current(store)

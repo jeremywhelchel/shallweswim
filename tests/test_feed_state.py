@@ -8,6 +8,7 @@ import pytest
 from shallweswim.core.feed_state import (
     FEED_RETRY_INTERVALS,
     Failing,
+    FeedRunResult,
     FeedState,
     Fetched,
     Held,
@@ -16,9 +17,9 @@ from shallweswim.core.feed_state import (
     after_failure,
     after_success,
     is_due,
-    is_held,
     restored_state,
     retry_delay,
+    run_result,
 )
 from shallweswim.snapshot.model import FeedObject
 
@@ -363,32 +364,38 @@ def test_a_restored_failure_climbs_the_ladder_on_the_next_failure() -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "held"),
+    ("state", "result"),
     [
-        (Unfetched(), True),
-        (Held(due_at=NOW + MINUTE), True),
+        # Due but never attempted: only a defect earlier in the cycle does this.
+        (Unfetched(), FeedRunResult.UNREACHED),
+        (Held(due_at=NOW + MINUTE), FeedRunResult.HELD),
         # Restored failing and not attempted: the run learned nothing new.
-        (_failing(2, NOW + DAY), True),
-        (GOOD, False),
-        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE), False),
-        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW + MINUTE), False),
+        (_failing(2, NOW + DAY), FeedRunResult.HELD),
+        # Restored and due, yet not attempted: the cycle never reached it.
+        (_failing(2, NOW), FeedRunResult.UNREACHED),
+        (Held(due_at=NOW), FeedRunResult.UNREACHED),
+        (GOOD, FeedRunResult.FETCHED),
+        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE), FeedRunResult.FAILED),
+        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW + MINUTE), FeedRunResult.FAILED),
     ],
     ids=[
         "unfetched",
         "held",
         "restored-failing",
+        "restored-failing-due",
+        "held-due",
         "fetched",
         "failing",
         "failing-with-frame",
     ],
 )
-def test_is_held_means_not_attempted_in_this_process(
-    state: FeedState, held: bool
+def test_run_result_classifies_each_state(
+    state: FeedState, result: FeedRunResult
 ) -> None:
-    assert is_held(state) is held
+    assert run_result(state, NOW) is result
 
 
 def test_attempting_a_restored_failure_stops_holding_it() -> None:
     after = after_failure(_failing(2, NOW), RuntimeError("still down"), NOW, DAY)
 
-    assert not is_held(after)
+    assert run_result(after, NOW) is FeedRunResult.FAILED

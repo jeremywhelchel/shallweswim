@@ -209,19 +209,27 @@ async def _capture_location(
 
 def _location_counts(
     location_feeds: dict[feeds.FeedName, feeds.Feed | None],
+    *,
+    now: datetime.datetime,
 ) -> tuple[int, int, int, CaptureResult]:
     """Count one location's feeds after its serving cycle ran.
 
-    A feed the run held (`feed_state.is_held`, the classification snapshot
-    building also uses), because it was not due, including a restored failing
-    feed whose retry is not due, or the cycle never reached it, counts as
-    published: the generation carries its entry forward byte for byte, so its
-    frame is still served. The row
-    count covers only the frames this process holds, because a held feed's rows
-    were counted by the run that fetched them.
+    Each feed counts by its `feed_state.run_result`, the classification
+    snapshot building also uses. A held feed, one not due (including a
+    restored failing feed whose retry is not due), counts as published: the
+    generation carries its entry forward byte for byte and its own schedule
+    says the frame is current. An unreached feed, one due that the cycle never
+    attempted because a defect stopped it first, counts as unpublished even
+    though its entry is carried too, so such a run is `partial` rather than
+    `success`. A failed feed counts as published only while it serves a frame
+    fetched earlier in this process. The row count covers only the frames this
+    process holds, because a held feed's rows were counted by the run that
+    fetched them.
 
     Args:
         location_feeds: The feeds a manager holds, None for unconfigured ones.
+        now: Naive UTC instant the cycle ended, the same one snapshot building
+            classifies with.
 
     Returns:
         Tuple of attempted feed count, published feed count, total published row
@@ -236,11 +244,15 @@ def _location_counts(
         if feed is None:
             continue
         attempted += 1
-        if feed.has_data:
-            published += 1
-            record_count += len(feed.values)
-        elif feed_state.is_held(feed.state):
-            published += 1
+        match feed_state.run_result(feed.state, now):
+            case feed_state.FeedRunResult.FETCHED | feed_state.FeedRunResult.FAILED:
+                if feed.has_data:
+                    published += 1
+                    record_count += len(feed.values)
+            case feed_state.FeedRunResult.HELD:
+                published += 1
+            case feed_state.FeedRunResult.UNREACHED:
+                pass
         if feed.last_capture is not None:
             new_count += feed.last_capture.new_count
             revised_count += feed.last_capture.revised_count
@@ -321,7 +333,8 @@ async def serve_location(manager: LocationDataManager) -> None:
     A feed whose update raises has already logged the failure at ERROR and
     scheduled its retry at least a minute out, so re-entering the cycle skips
     it and updates the feeds after it. One entry per feed bounds the re-entry;
-    a feed it never reaches stays unfetched and is published as held.
+    a feed it never reaches stays unfetched: its published entry is carried
+    unchanged, but it counts as unpublished and its freshness warns.
 
     The cycle's own ERROR names the feed whose failure interrupted it, so
     monitoring can tell a feed failure restated from a defect in the cycle
@@ -453,15 +466,18 @@ async def publish_locations(
     await asyncio.gather(
         *(serve_location_and_collect_plots(manager) for manager in managers)
     )
+    # One instant classifies every feed for both the counts and the snapshot,
+    # so a feed falling due between them cannot make the two disagree.
+    cycle_end = utc_now()
     # The feeds themselves carry the capture counts; the manager exposes no
     # other accessor for them.
-    results = [_location_counts(manager._feeds) for manager in managers]
+    results = [_location_counts(manager._feeds, now=cycle_end) for manager in managers]
 
     # The publisher skips the run when the assembled manifest can reference
     # nothing at all, so no location is dropped here.
     snapshot = Snapshot(
         locations={
-            manager.config.code: build_location_snapshot(manager)
+            manager.config.code: build_location_snapshot(manager, now=cycle_end)
             for manager in managers
         }
     )

@@ -10,11 +10,13 @@ serialization on publish and after deserialization on load.
 import dataclasses
 import datetime
 import re
+from typing import Literal
 
 import pandas as pd
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from shallweswim.api_types import HistoricalTempStatus
+from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import FeedName, PlotName
 
 SCHEMA_VERSION = 1
@@ -178,17 +180,19 @@ class FeedFailure:
 class FeedHold:
     """A configured feed the run did not attempt.
 
-    Holding is not failing. Either the run restored the feed's scheduled fetch
-    or retry time from the current generation and found it after the next run
-    starts, which includes a feed restored as failing whose next ladder retry
-    is not due, or the serving cycle never reached the feed. The
-    classification is `feed_state.is_held`. Either way the run never
-    attempted a fetch, so it learned nothing about the feed: the source
-    identity is all this record holds. Manifest assembly copies the base entry
-    unchanged, failure fields included, and the feed's plots follow it.
+    `result` says why, as `feed_state.run_result` classified it. `HELD`: the
+    run restored the feed's scheduled fetch or retry time from the current
+    generation and found it after the next run starts, which includes a feed
+    restored as failing whose next ladder retry is not due. `UNREACHED`: the
+    feed was due but the serving cycle never reached it. Either way the run
+    never attempted a fetch, so it learned nothing about the feed: manifest
+    assembly copies the base entry unchanged, failure fields included, and
+    the feed's plots follow it. Only the freshness event tells the two apart:
+    a held feed is current by its own schedule, an unreached one is carried.
     """
 
     source_identity: str
+    result: Literal[FeedRunResult.HELD, FeedRunResult.UNREACHED]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -196,7 +200,8 @@ class LocationSnapshot:
     """One location's serving state, keyed the way the manager keys it.
 
     Every configured feed appears exactly once: in `feeds` when it holds data,
-    in `holds` when the run did not attempt it, and in `failures` when this
+    in `holds` when the run did not attempt it (held or unreached), and in
+    `failures` when this
     run's attempt failed and it has no frame.
     """
 

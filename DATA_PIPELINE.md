@@ -179,8 +179,10 @@ A failed fetch schedules the next attempt through the shared retry ladder
 consecutive failure count, and never later than the feed's own interval. The
 count is restored from the manifest, so the ladder climbs across runs. Because
 the job cannot act before it starts, the first three steps of that ladder mean
-"next run". A feed the cycle never reaches, because the re-entries ran out,
-stays unfetched and is published as held.
+"next run". A due feed the cycle never reaches, because a defect stopped the
+cycle before it, is **unreached**: its entry is carried unchanged, but it
+counts as unpublished and its freshness warns (see
+[Carry-forward](#carry-forward)).
 
 ### Capture
 
@@ -227,7 +229,9 @@ Each run ends with one structured event, `component=updater`
 `operation=run`, whose `outcome` is `success` when every attempted feed holds
 data afterwards, `partial` when only some do, and `failed` when none do. A
 held feed counts as published, because the generation it was restored from
-keeps serving its frame. The event carries `duration_ms`, `record_count`
+keeps serving its frame and its own schedule says that frame is current. An
+unreached feed counts as unpublished, so a run a defect stopped is `partial`
+or `failed`, never `success`. The event carries `duration_ms`, `record_count`
 (served rows), `new_count` and `revised_count` (archive rows), and `run_id`,
 which is the platform's execution name when it provides one. A publishing run
 names the publish outcome in its message. Exit code is 0 for `success` and
@@ -287,11 +291,18 @@ Every configured feed of every enabled location is reported. Assembly
 resolves each feed against the base generation, the one the publisher
 observed when it started:
 
-- A **held** feed, one the run did not attempt, whether it was not due
-  (including a restored failing feed whose next retry is not due) or the
-  cycle never reached it, keeps the base entry byte for byte, failure fields
-  included. `feed_state.is_held` is the one classification: snapshot building,
-  the run summary, and the freshness events all follow it.
+- A **held** feed, one the run did not attempt because it is not due
+  (including a restored failing feed whose next retry is not due), keeps the
+  base entry byte for byte, failure fields included.
+- An **unreached** feed, one due that the run did not attempt because a
+  defect stopped the cycle before it, also keeps the base entry byte for
+  byte, failure fields included: the run learned nothing about it, so it must
+  not erase a recorded error. Unlike a held feed it counts as unpublished in
+  the run summary and its freshness is `carried` or `stale`.
+- `feed_state.run_result` is the one classification of fetched, held,
+  unreached, and failed, judged at the instant the cycle ended: snapshot
+  building and the run summary match on it, and the freshness events read
+  the hold record (`FeedHold.result`) snapshot building wrote.
 - A **failed** feed, one whose attempt this run failed with no frame in this
   process, keeps the base entry published for the same source: the object,
   its fetch timestamp, and its record count stay, while the failure count,
@@ -311,10 +322,10 @@ repeatedly failing feed publishes a manifest and no object.
 
 After assembly, whether or not the generation is promoted, the job logs one
 `component=snapshot` `operation=freshness` event per location and configured
-feed with `outcome` `success` (fetched), `held` (not attempted, as carry-forward
+feed with `outcome` `success` (fetched), `held` (not due, as carry-forward
 classifies it, so a restored failing feed waiting on its ladder retry is
-`held`), `carried` (attempted and failed), `stale`, or `absent` and the served
-frame's `age_seconds`. A carried feed becomes `stale`
+`held`), `carried` (attempted and failed, or unreached), `stale`, or `absent`
+and the served frame's `age_seconds`. A carried feed becomes `stale`
 once its age passes its own interval plus `HEALTH_CHECK_BUFFER`, the rule
 `/api/status` applies, so the verdict comes from the feed's own interval and
 the one alert policy on it needs no thresholds. Fetched and held are INFO;

@@ -24,6 +24,7 @@ from shallweswim.snapshot.model import Snapshot
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.refresh import SnapshotState
 from shallweswim.snapshot.store import SnapshotStore
+from shallweswim.util import utc_now
 
 
 def seed_feed(feed: Feed, frame: Any, fetched_at: datetime.datetime) -> None:
@@ -185,7 +186,11 @@ async def serve_manager(
     """
     return await load_generation(
         app,
-        Snapshot(locations={manager.config.code: build_location_snapshot(manager)}),
+        Snapshot(
+            locations={
+                manager.config.code: build_location_snapshot(manager, now=utc_now())
+            }
+        ),
         now=now,
     )
 

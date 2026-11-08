@@ -7,6 +7,7 @@ and the columns each Pandera model requires.
 import datetime
 import math
 from concurrent.futures import ProcessPoolExecutor
+from typing import Literal
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -14,6 +15,7 @@ import pandas as pd
 
 from shallweswim.clients.coops import CoopsApi
 from shallweswim.core import derived, feeds, plot_jobs
+from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.snapshot.model import (
@@ -160,9 +162,17 @@ def feed_failure(
     )
 
 
-def feed_hold(feed_name: FeedName, *, source_identity: str | None = None) -> FeedHold:
-    """A configured feed the run did not fetch because it was not due."""
-    return FeedHold(source_identity=source_identity or f"coops:{feed_name}:8518750")
+def feed_hold(
+    feed_name: FeedName,
+    *,
+    source_identity: str | None = None,
+    result: Literal[FeedRunResult.HELD, FeedRunResult.UNREACHED] = FeedRunResult.HELD,
+) -> FeedHold:
+    """A configured feed the run did not fetch: not due, or never reached."""
+    return FeedHold(
+        source_identity=source_identity or f"coops:{feed_name}:8518750",
+        result=result,
+    )
 
 
 def feed_metadata(

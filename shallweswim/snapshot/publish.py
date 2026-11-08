@@ -11,11 +11,13 @@ started, and updates only the failure fields. The manifest then says both when
 the served frame was fetched and that its source is failing now, which the
 per-feed freshness event reports.
 
-A feed the run held, because its restored schedule said it was not due
-(including a restored failing feed whose next retry is not due) or the cycle
-never reached it, keeps its base entry byte for byte, failure fields included, and its plots come with
-it. Holding is the normal state of a feed whose own interval is longer than
-the job cadence, so it is reported at INFO and counts as served.
+A feed the run did not attempt keeps its base entry byte for byte, failure
+fields included, and its plots come with it. One held because its restored
+schedule said it was not due (including a restored failing feed whose next
+retry is not due) is the normal state of a feed whose own interval is longer
+than the job cadence, so its freshness is `held` at INFO. One the cycle never
+reached, because a defect stopped the cycle first, is reported like a failed
+feed: `carried`, or `stale` by the age rule, at WARNING.
 """
 
 import asyncio
@@ -24,6 +26,7 @@ import datetime
 import logging
 import time
 
+from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import HEALTH_CHECK_BUFFER, FeedName, PlotName
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
@@ -41,7 +44,7 @@ from shallweswim.snapshot.store import PromotionConflictError, SnapshotStore, ob
 
 # Bounded outcomes of the per-feed freshness event: the run fetched the feed,
 # the feed was not due so the manifest keeps its entry unchanged, the manifest
-# carries the last published entry of a failed feed forward, or the feed is
+# carries the last published entry of a failed or unreached feed forward, or the feed is
 # configured with nothing to serve.
 FRESHNESS_SUCCESS = "success"
 FRESHNESS_HELD = "held"
@@ -124,7 +127,7 @@ def _carry_forward(
 ) -> LocationManifest:
     """Fill one location's gaps from the base generation.
 
-    A held feed, one the run did not attempt, keeps the base entry exactly as
+    A feed the run did not attempt, held or unreached, keeps the base entry exactly as
     published: the run learned nothing about it, so nothing about it changes.
     A failed feed keeps the entry the base generation published for the same
     source, with the feed's own failure count, error, and scheduled retry
@@ -184,7 +187,10 @@ def _log_freshness(
     promoted, so a feed stuck on carried-forward data shows a growing age even
     while nothing else about the snapshot changes. A held feed is serving the
     frame its own interval says is still current, so it is INFO like a fetched
-    one; only a failed or absent feed warns. A carried feed whose age has
+    one. A failed feed, an unreached one (due, but the cycle never attempted
+    it), and an absent one warn: an unreached feed's entry is carried
+    unchanged like a held one's, but nothing vouches that its frame is
+    current, so it is `carried` like a failed feed. A carried feed whose age has
     passed its own interval plus the health buffer is `stale`: the served
     frame is older than the feed's rule allows, whatever the cause, and that
     verdict is what pages.
@@ -199,9 +205,10 @@ def _log_freshness(
         built = snapshot.locations[code]
         for feed_name, feed_object in location.feeds.items():
             age_seconds = int((now - feed_object.fetch_timestamp).total_seconds())
+            hold = built.holds.get(feed_name)
             if feed_name in built.feeds:
                 outcome = FRESHNESS_SUCCESS
-            elif feed_name in built.holds:
+            elif hold is not None and hold.result is FeedRunResult.HELD:
                 outcome = FRESHNESS_HELD
             elif (
                 feed_object.expiration_seconds is not None

@@ -22,23 +22,29 @@ def _as_utc(timestamp: datetime.datetime) -> datetime.datetime:
     return timestamp.replace(tzinfo=datetime.UTC)
 
 
-def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
+def build_location_snapshot(
+    manager: LocationDataManager, *, now: datetime.datetime
+) -> LocationSnapshot:
     """Capture the serving state a manager currently holds.
 
     Every feed configured for the location is reported exactly once, by its
-    state after the cycle: one the run did not attempt (`feed_state.is_held`),
-    whether not due, restored failing and not due, or never reached, as a hold;
-    one that holds a frame (fetched, or failing with a frame fetched earlier in
-    this process) with its served frame and status metadata; and one whose
-    attempt this run failed with no frame as a failure carrying its own failure
-    count, error, and retry time, so manifest assembly can carry the last
-    published entry forward in either case. Feeds that are not configured for
+    `feed_state.run_result`: one the run did not attempt, whether held (not
+    due, including restored failing and not due) or unreached (due but never
+    reached by the cycle), as a hold recording which; one that holds a frame
+    (fetched, or failing with a frame fetched earlier in this process) with
+    its served frame and status metadata; and one whose attempt this run
+    failed with no frame as a failure carrying its own failure count, error,
+    and retry time, so manifest assembly can carry the last published entry
+    forward in either case. Feeds that are not configured for
     the location are absent. Every generated plot is published with the fetch
     timestamp of the feed frame it was actually drawn from, which is older than
     the published frame when the feed refreshed after the plot was submitted.
 
     Args:
         manager: The location's data manager.
+        now: Naive UTC instant the cycle ended, which `feed_state.run_result`
+            judges a restored feed's due time against; the run summary
+            classifies with the same instant.
 
     Returns:
         The location's feeds, failures, and plots ready for serialization.
@@ -63,11 +69,16 @@ def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
             continue
         feed_status = status.feeds[feed_name]
         state = feed.state
-        if feed_state.is_held(state):
-            snapshot_holds[feed_name] = FeedHold(
-                source_identity=feed.feed_config.citation_key
-            )
-            continue
+        match feed_state.run_result(state, now):
+            case (
+                feed_state.FeedRunResult.HELD | feed_state.FeedRunResult.UNREACHED
+            ) as result:
+                snapshot_holds[feed_name] = FeedHold(
+                    source_identity=feed.feed_config.citation_key, result=result
+                )
+                continue
+            case feed_state.FeedRunResult.FETCHED | feed_state.FeedRunResult.FAILED:
+                pass
         if isinstance(state, feed_state.Failing) and state.last_good is None:
             snapshot_failures[feed_name] = FeedFailure(
                 source_identity=feed.feed_config.citation_key,

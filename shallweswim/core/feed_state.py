@@ -13,9 +13,11 @@ A feed is always in exactly one of five states:
   last good frame when this process fetched one, and retries on the shared
   ladder.
 
-`is_held` is the one classification of whether a run left a feed on the
-generation it was restored from; snapshot building and the run summary both
-use it, and the freshness events read what snapshot building decided.
+`run_result` is the one classification of what a run did with a feed:
+fetched it, held it because it was not due, never reached it, or failed it.
+Snapshot building, the run summary, and (through the hold record snapshot
+building writes) the freshness events all match on it, so a feed's manifest
+entry, its count, and its freshness outcome cannot disagree.
 
 Transitions take the clock as a parameter and never read it, so the table is
 testable without patching time. See ARCHITECTURE.md section 6, "Feed
@@ -24,6 +26,7 @@ Lifecycle", and DATA_PIPELINE.md, "Schedule restoration".
 
 import dataclasses
 import datetime
+import enum
 from typing import Protocol, assert_never
 
 import pandas as pd
@@ -244,28 +247,59 @@ def is_due(state: FeedState, now: datetime.datetime) -> bool:
             assert_never(state)
 
 
-def is_held(state: FeedState) -> bool:
-    """Whether a run left a feed in `state` on the generation it restored from.
+class FeedRunResult(enum.StrEnum):
+    """What one run did with a feed, judged from its state after the cycle.
 
-    A feed this process never attempted is held: one restored and not yet due
-    (`Held`), one restored from a failing entry (`HeldFailing`), and one the
-    cycle never reached (`Unfetched`). The run learned nothing about it, so
-    the published entry is carried byte for byte, and the run counts it as
-    published because that generation keeps serving its frame. Snapshot
-    building and the run summary both classify with this, so a feed's
-    manifest entry, its freshness outcome, and its count cannot disagree.
+    Members:
+        FETCHED: The run's last attempt succeeded.
+        HELD: The run restored the feed from the published generation and it
+            is still not due, whether restored successful (`Held`) or failing
+            (`HeldFailing`). The published frame is current by the feed's own
+            schedule, so it counts as published.
+        UNREACHED: The feed is due but the run never attempted it: never
+            attempted at all (`Unfetched`), or restored and due (`Held` or
+            `HeldFailing` whose due time has arrived). Within one run only a
+            defect raised before it in the cycle causes this. The run learned
+            nothing about the feed, so its published entry is carried
+            unchanged, but nothing vouches that the frame is current, so it
+            counts as unpublished and its freshness warns.
+        FAILED: The run's last attempt failed (`Failing`); a frame fetched
+            earlier in this process may still be served.
+    """
+
+    FETCHED = "fetched"
+    HELD = "held"
+    UNREACHED = "unreached"
+    FAILED = "failed"
+
+
+def run_result(state: FeedState, now: datetime.datetime) -> FeedRunResult:
+    """Classify what a run did with a feed left in `state` after its cycle.
+
+    A restored feed (`Held`, `HeldFailing`) is held while it is not due and
+    unreached once it is: restoration makes a failing entry due before the
+    next run `HeldFailing` due now, so the state alone cannot say whether the
+    cycle skipped it legitimately. The caller passes one instant for every
+    consumer of a run, so they all classify alike.
 
     Args:
         state: The feed's state after the run's serving cycle.
+        now: Naive UTC instant the cycle ended.
 
     Returns:
-        True if this process did not attempt the feed.
+        The feed's result for this run.
     """
     match state:
-        case Unfetched() | Held() | HeldFailing():
-            return True
-        case Fetched() | Failing():
-            return False
+        case Fetched():
+            return FeedRunResult.FETCHED
+        case Held() | HeldFailing():
+            if is_due(state, now):
+                return FeedRunResult.UNREACHED
+            return FeedRunResult.HELD
+        case Unfetched():
+            return FeedRunResult.UNREACHED
+        case Failing():
+            return FeedRunResult.FAILED
         case _:
             assert_never(state)
 

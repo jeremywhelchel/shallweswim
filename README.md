@@ -639,9 +639,11 @@ load fails, answering 503 from `/api/healthy` until one is loaded. One request
 a minute is elected to check for a new generation and load it; `/api/status`
 reports the served `generation_id`, `published_at`, and `loaded_at`. The load
 rules, the swap, and the load event are in
-[DATA_PIPELINE.md](DATA_PIPELINE.md#the-web-servers). To roll back a deploy,
-route traffic to the previous revision; the store needs no change, and the job
-keeps publishing throughout.
+[DATA_PIPELINE.md](DATA_PIPELINE.md#the-web-servers). To roll back a deploy
+that keeps the manifest schema version, route traffic to the previous
+revision; the store needs no change, and the job keeps publishing throughout.
+A schema version change deploys and rolls back by
+[infra/README.md](infra/README.md#deploying-a-manifest-schema-change).
 
 ##### Comparing The Published Bundle With A Local Fetch
 

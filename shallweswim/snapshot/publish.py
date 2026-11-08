@@ -360,7 +360,6 @@ async def publish(
 
         if (
             current_manifest is not None
-            and current_manifest.schema_version == manifest.schema_version
             and current_manifest.locations == manifest.locations
         ):
             result = PublishResult(

@@ -319,12 +319,12 @@ def restore_schedule(
 async def _current_manifest(store: SnapshotStore) -> Manifest | None:
     """Return the manifest of the generation that is current right now.
 
-    Args:
-        store: The snapshot store the run publishes into.
-
     A manifest an older schema version wrote is superseded: the run treats
     it as no generation, logged at WARNING, so every feed starts unfetched
     and fetches, exactly as on an empty store.
+
+    Args:
+        store: The snapshot store the run publishes into.
 
     Returns:
         The current manifest, or None when no generation is published, the

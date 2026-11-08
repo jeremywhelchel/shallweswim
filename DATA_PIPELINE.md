@@ -317,13 +317,17 @@ reads its entries.
   nothing loaded it has nothing to serve, at the severity of a missing
   pointer, and over a loaded generation it keeps serving that one.
 - The sweep collects it by the same age rule as any generation, and it
-  protects none of its objects (see "Garbage collection and retention").
+  protects none of its objects, except that while the current pointer names
+  it the sweep deletes no object at all (see "Garbage collection and
+  retention").
 
 A manifest a newer version wrote, or one that does not parse at all, is an
 error for every reader: the job's run fails, a web load fails, and the sweep
 blocks. A deployed build of an older version therefore cannot read what a
 newer one publishes; the cutover is one-way, and the first run of the new
-build replaces the current generation.
+build replaces the current generation. The reference deployment's order for
+it, and what rollback then requires, are in
+[infra/README.md](infra/README.md#deploying-a-manifest-schema-change).
 
 ### Carry-forward
 
@@ -677,12 +681,17 @@ publication and whatever publication's outcome:
   references them, including a current-version generation that reuses one,
   so only objects nothing but superseded generations references become
   collectable.
+- While the current pointer names a superseded manifest, which is the state
+  after a new version's first run fails to publish, the previous build may
+  still be serving it, so the sweep deletes expired manifests as usual but no
+  object at all. It reports outcome `deferred` and logs at WARNING naming the
+  manifest; the first run of the new version that promotes ends it.
 - The sweep deletes nothing it did not list in the same run and never touches
   `archive/`.
 
 It logs one `component=snapshot` `operation=gc` event with `outcome`
-`success`, `blocked`, or `failed` and the objects deleted as `record_count`,
-and returns rather than raising. The local entry point's cycle sweeps too, so a store directory does
+`success`, `blocked`, `deferred`, or `failed` and the objects deleted as
+`record_count`, and returns rather than raising. The local entry point's cycle sweeps too, so a store directory does
 not grow without bound.
 
 The archive itself is never deleted or rewritten by anything in the pipeline.
@@ -722,8 +731,10 @@ how soon a due feed is noticed, not how often a feed is fetched.
 - Overlapping job executions are safe: conditional promotion and the base
   generation observed at start mean a later publisher cannot move the pointer
   backward, and merges are conditional writes.
-- Rollback of a bad deploy is routing traffic to the previous revision. The
-  store needs no change, and the job keeps publishing throughout.
+- Rollback of a bad deploy that keeps the schema version is routing traffic
+  to the previous revision. The store needs no change, and the job keeps
+  publishing throughout. Rollback across a schema version change needs the
+  store repaired ([infra/README.md](infra/README.md#deploying-a-manifest-schema-change)).
 
 ## Deep history
 
@@ -831,8 +842,10 @@ variables from the environment. What the suite pins:
   manager and opens no client session.
 - The sweep never deletes the current generation, a retained one, an object
   a retained manifest references, an old object a manifest written between
-  its two listings reuses, or anything inside the safety window, and keeps
-  every object, reporting `blocked` at ERROR, when a manifest will not parse.
+  its two listings reuses, or anything inside the safety window; keeps
+  every object, reporting `blocked` at ERROR, when a manifest will not parse;
+  and deletes no object, reporting `deferred` at WARNING, while the current
+  pointer names a superseded manifest.
 - Archive contract tests pin the columns, dtypes, units, and UTC semantics;
   every read uses the normalizing reader, and an object written before the
   product column reads back with null products; a fall-back hour archives as

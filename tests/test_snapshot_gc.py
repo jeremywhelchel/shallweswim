@@ -422,23 +422,40 @@ async def test_a_superseded_manifest_is_collected_by_age_and_protects_nothing() 
 
 
 @pytest.mark.asyncio
-async def test_a_current_superseded_manifest_is_kept_but_protects_nothing() -> None:
-    """The pointer still names it until the job publishes this version."""
+async def test_a_current_superseded_manifest_defers_every_object_deletion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The previous build may still serve it, so no object is swept.
+
+    Expired manifests are still deleted by age, and the event says why
+    object deletion did not run.
+    """
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
-    served = _object_key("served")
-    await _write_object(store, memory, served, created_at=SWEEPABLE)
+    served, orphan = _object_key("served"), _object_key("orphan")
+    for key in (served, orphan):
+        await _write_object(store, memory, key, created_at=SWEEPABLE)
+    expired = await _write_v1_generation(memory, "gen-v1-old", LONG_AGO, [orphan])
     stale_current = await _write_v1_generation(memory, "gen-v1", LONG_AGO, [served])
     await store.promote(
         CurrentPointer(manifest_key=stale_current, generation_id="gen-v1"), None
     )
 
-    result = await collect_generations(store, now=NOW)
+    with caplog.at_level(logging.INFO):
+        result = await collect_generations(store, now=NOW)
 
-    assert result.outcome == "success"
-    assert result.manifests_deleted == 0
+    assert result.outcome == "deferred"
+    assert result.reason is not None and stale_current in result.reason
+    assert result.manifests_deleted == 1
+    assert result.objects_deleted == 0
+    assert expired not in memory._objects
     assert stale_current in memory._objects
-    assert served not in memory._objects
+    assert _keys(memory, OBJECTS_PREFIX) == sorted([served, orphan])
+    (event,) = _gc_events(caplog)
+    assert event.levelno == logging.WARNING
+    assert event.outcome == "deferred"
+    assert event.record_count == 0
+    assert stale_current in event.getMessage()
 
 
 @pytest.mark.asyncio

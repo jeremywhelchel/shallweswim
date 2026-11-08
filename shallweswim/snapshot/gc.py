@@ -40,6 +40,15 @@ references them, which includes a generation of this version that reuses one,
 so only objects that nothing but superseded generations references become
 collectable.
 
+That holds only once this version has promoted a generation. While the
+current pointer still names a superseded manifest, the previous build's web
+servers may be serving it and must be able to cold-start from it, and routing
+traffic back to that build must still work, so the sweep deletes expired
+manifests by age as usual but deletes no object at all. It returns outcome
+`deferred` and logs its event at WARNING naming the manifest. This is the
+state after a new schema version's first run fails to publish; the next run
+that promotes ends it.
+
 The sweep deletes nothing it did not list in the same run, so a manifest or an
 object written while it works is out of reach until the next one. It runs
 inside the publishing cycle, after publication, and isolates its own failures:
@@ -69,9 +78,10 @@ class GcResult:
     """What one sweep examined and deleted.
 
     `outcome` is `success`, `blocked` (an unparsable manifest kept every
-    object), or `failed`. `manifests_examined` and `objects_examined` are the
-    sizes of the first manifest listing and the object listing; `reason`
-    explains a failed or blocked outcome.
+    object), `deferred` (the current pointer names a superseded manifest, so
+    no object was examined or deleted), or `failed`. `manifests_examined` and
+    `objects_examined` are the sizes of the first manifest listing and the
+    object listing; `reason` explains a failed, blocked, or deferred outcome.
     """
 
     outcome: str
@@ -136,9 +146,12 @@ async def collect_generations(
 
     Returns:
         The sweep's outcome and counts. An unparsable manifest returns a
-        `blocked` result after logging it at ERROR. A store failure or a broken
-        invariant returns a `failed` result after logging it at ERROR; the sweep never
-        raises, because its caller's outcome is the capture cycle's.
+        `blocked` result after logging it at ERROR. A current pointer naming
+        a superseded manifest returns a `deferred` result, after deleting
+        expired manifests but no object, and logs it at WARNING. A store
+        failure or a broken invariant returns a `failed` result after logging
+        it at ERROR; the sweep never raises, because its caller's outcome is
+        the capture cycle's.
     """
     started_at = time.monotonic()
     manifests_examined = 0
@@ -150,6 +163,7 @@ async def collect_generations(
         current_manifest_key = None if current is None else current[0].manifest_key
 
         referenced: set[str] = set()
+        current_superseded_key: str | None = None
         expired_keys: list[str] = []
         unparsable: list[str] = []
         listed_manifests = await store.list_manifests()
@@ -167,6 +181,10 @@ async def collect_generations(
                 if isinstance(manifest, SupersededManifest)
                 else manifest.published_at
             )
+            if listed.key == current_manifest_key and isinstance(
+                manifest, SupersededManifest
+            ):
+                current_superseded_key = listed.key
             if (
                 listed.key == current_manifest_key
                 or now - published_at <= RETAINED_GENERATION_AGE
@@ -181,6 +199,31 @@ async def collect_generations(
         for key in expired_keys:
             await store.delete(key)
             manifests_deleted += 1
+
+        # The previous build may still be serving the generation the pointer
+        # names, and its references are unknown here, so no object is swept
+        # until this version has promoted one. An unparsable manifest reports
+        # as blocked instead.
+        if current_superseded_key is not None and not unparsable:
+            result = GcResult(
+                "deferred",
+                manifests_examined,
+                manifests_deleted,
+                objects_examined,
+                objects_deleted,
+                _duration_ms(started_at),
+                reason=f"current generation is superseded: {current_superseded_key}",
+            )
+            logging.warning(
+                f"[snapshot] Collection deleted {manifests_deleted} of "
+                f"{manifests_examined} manifests and deferred object deletion: "
+                f"the current pointer names {current_superseded_key}, which an "
+                f"older schema version wrote and a previous build may still "
+                f"serve, so its objects stay until this version promotes a "
+                f"generation",
+                extra=_event_fields(result),
+            )
+            return result
 
         listed_objects = await store.list_objects()
         objects_examined = len(listed_objects)

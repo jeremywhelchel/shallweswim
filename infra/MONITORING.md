@@ -55,7 +55,7 @@ pipeline event means; this table is the map from event to metric.
 | `updater` / `backfill` | the backfill walk's summary (`update.py`) | `success`, `partial`, `failed` | as `run` | none, deliberately: a hand-run walk must not look like a scheduled run |
 | `snapshot` / `publish` | each publish attempt (`snapshot/publish.py`) | `success`, `unchanged`, `skipped`, `failed` | `generation_id`, `duration_ms`, `record_count` as objects written, `run_id` | `snapshot_publishes`, `snapshot_publish_duration_ms` |
 | `snapshot` / `freshness` | one per location and configured feed per publish | `success`, `held`, `carried`, `stale` (carried past the feed's own interval plus the health buffer), `absent` | `location`, `feed`, `age_seconds` (none when absent) | `snapshot_feed_age_seconds` |
-| `snapshot` / `gc` | the sweep after each publish (`snapshot/gc.py`) | `success`, `blocked` (an unparsable manifest, including one a newer schema version wrote, kept every object; logged at ERROR naming it, and it repeats every run until the manifest is removed; an older schema version's manifest never blocks), `failed` | `duration_ms`, `record_count` as objects deleted | `snapshot_gcs` |
+| `snapshot` / `gc` | the sweep after each publish (`snapshot/gc.py`) | `success`, `blocked` (an unparsable manifest, including one a newer schema version wrote, kept every object; logged at ERROR naming it, and it repeats every run until the manifest is removed; an older schema version's manifest never blocks), `deferred` (the current pointer names an older schema version's manifest, which a previous build may still serve, so no object was deleted; logged at WARNING, and it lasts until the new version promotes a generation), `failed` | `duration_ms`, `record_count` as objects deleted | `snapshot_gcs` |
 | `snapshot` / `load` | each web server load that does work (`snapshot/refresh.py`) | `success`, `failed` | `generation_id` (on failure, the generation being loaded, or the one still served if the pointer read failed), `duration_ms`, `record_count` as objects read, `age_seconds` as publication-to-load lag | `snapshot_loads`, `snapshot_load_duration_ms`, `snapshot_load_lag_seconds` |
 
 `/api/status` reports per-feed health for a person reading it and is not a
@@ -100,7 +100,8 @@ backfilled. And a label's description is immutable: changing it replaces the
 metric and erases its history, which is why `snapshot_feed_age_seconds`
 still describes its outcome label as "success or carried" although the
 outcome set gained `held`, and `snapshot_gcs` still describes its outcome
-label as "success or failed" although the outcome set gained `blocked`.
+label as "success or failed" although the outcome set gained `blocked` and
+`deferred`.
 
 ## Alert policies
 

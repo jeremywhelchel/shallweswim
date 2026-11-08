@@ -41,6 +41,7 @@ from shallweswim.config import (
 from shallweswim.core import backfill, feed_state, feeds
 from shallweswim.core import manager as manager_module
 from shallweswim.core.manager import build_feeds
+from shallweswim.snapshot.gc import OBJECT_SAFETY_AGE, RETAINED_GENERATION_AGE
 from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
@@ -51,11 +52,16 @@ from shallweswim.snapshot.model import (
     LocationManifest,
     Manifest,
 )
-from shallweswim.snapshot.store import CURRENT_KEY, SnapshotStore
+from shallweswim.snapshot.store import (
+    CURRENT_KEY,
+    OBJECTS_PREFIX,
+    SnapshotStore,
+    manifest_key,
+)
 from shallweswim.types import TIDE_TYPE_CATEGORIES
 from shallweswim.util import utc_now
 from tests.conftest import TEST_CONFIG_FULL, TEST_CONFIG_OBSERVATION_CURRENTS
-from tests.snapshot_fixtures import fresh_manager
+from tests.snapshot_fixtures import fresh_manager, schema_v1_manifest
 
 # Fixed observation timestamps keep archived partition keys deterministic
 # regardless of when the suite runs, and avoid daylight-saving transitions.
@@ -1156,6 +1162,55 @@ def test_sweep_failure_leaves_the_run_outcome_and_the_generation_unchanged(
     assert gc_event.levelno == logging.ERROR
     assert gc_event.outcome == "failed"
     assert [r for r in caplog.records if r.levelno == logging.ERROR] == [gc_event]
+
+
+def test_a_failed_first_publish_of_a_new_schema_keeps_the_served_objects(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Until this version promotes, the previous build may still be serving.
+
+    The current pointer names an expired schema version 1 generation whose
+    objects are past the safety age. This run's publish fails, so the sweep
+    keeps that generation and every object, and the previous build can still
+    cold-start from it.
+    """
+    _, _, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    now = datetime.datetime.now(datetime.UTC)
+    published_at = now - RETAINED_GENERATION_AGE - datetime.timedelta(hours=1)
+    object_keys = [f"{OBJECTS_PREFIX}/sha256-v1-{index}.parquet" for index in range(2)]
+    for key in object_keys:
+        store._objects[key] = b"frame"
+        store._created[key] = now - OBJECT_SAFETY_AGE - datetime.timedelta(hours=1)
+    v1_key = manifest_key("gen-v1")
+    store._objects[v1_key] = schema_v1_manifest("gen-v1", published_at, object_keys)
+    store._created[v1_key] = published_at
+    asyncio.run(
+        SnapshotStore(store).promote(
+            CurrentPointer(manifest_key=v1_key, generation_id="gen-v1"), None
+        )
+    )
+
+    async def failing_compare_and_swap(key: str, **kwargs: object) -> str:
+        if key.startswith("published/"):
+            raise RuntimeError("bucket write refused")
+        return await original_compare_and_swap(key, **kwargs)
+
+    original_compare_and_swap = store.compare_and_swap
+    monkeypatch.setattr(store, "compare_and_swap", failing_compare_and_swap)
+
+    with caplog.at_level(logging.INFO):
+        assert update.main([]) == 0
+
+    (publish_event,) = _publish_records(caplog)
+    assert publish_event.outcome == "failed"
+    (gc_event,) = _gc_records(caplog)
+    assert gc_event.outcome == "deferred"
+    assert gc_event.levelno == logging.WARNING
+    assert gc_event.record_count == 0
+    assert _published_keys(store, "published/manifests/") == [v1_key]
+    assert _published_keys(store, f"{OBJECTS_PREFIX}/") == sorted(object_keys)
 
 
 def test_publish_run_with_one_failing_feed_is_partial_and_still_publishes(

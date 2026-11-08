@@ -242,7 +242,9 @@ and `CLOUDSDK_RUN_REGION` are set, and each deploy step fails if the bucket or
 region substitution reaches Cloud Build empty. The build runs as
 `shallweswim-ci`, passed with `--service-account`; the project, region, and
 bucket reach the manifests as substitutions, and the image tag is the build
-id.
+id. A build that changes the manifest schema version deploys by the procedure
+in [Deploying a manifest schema change](#deploying-a-manifest-schema-change)
+instead.
 
 The manifests set the application's variables. The job manifest sets three:
 
@@ -467,3 +469,103 @@ gcloud scheduler jobs resume shallweswim-capture-hourly \
 
 Never delete the bucket or its objects to stop capture, and do not add a
 lifecycle rule to it; observations are retained indefinitely.
+
+## Deploying a manifest schema change
+
+A build that raises `SCHEMA_VERSION` ([DATA_PIPELINE.md](../DATA_PIPELINE.md)
+"What a manifest carries") cannot go out through `build_and_deploy.sh` alone.
+Cloud Build deploys the service first, and a new revision reads the current
+generation as superseded, loads nothing, and fails its
+`/api/healthy?startup` probe; the build stops there, the job keeps its old
+image, and nothing ever publishes the new version. The job therefore goes
+first, by hand:
+
+1. Record what rollback would need: the job's current image and the service's
+   serving revision, and pause the schedule.
+
+   ```bash
+   gcloud run jobs describe shallweswim-capture --region="$CLOUDSDK_RUN_REGION" \
+     --format='value(spec.template.spec.template.spec.containers[0].image)'
+   gcloud run services describe shallweswim \
+     --region="$CLOUDSDK_RUN_REGION" \
+     --format='yaml(status.url,status.conditions,status.traffic,status.latestReadyRevisionName,status.latestCreatedRevisionName)'
+   gcloud scheduler jobs pause shallweswim-capture-hourly \
+     --project="$CLOUDSDK_CORE_PROJECT" --location="$CLOUDSDK_RUN_REGION"
+   ```
+
+2. Build and push the image without deploying anything. With the bucket
+   substitution empty, both deploy steps refuse before touching the service
+   or the job, so the build reports failure after the image is pushed. The
+   image tag is the build id `gcloud builds submit` prints.
+
+   ```bash
+   gcloud builds submit --config infra/cloudbuild.yaml \
+     --project="$CLOUDSDK_CORE_PROJECT" \
+     --service-account="projects/$CLOUDSDK_CORE_PROJECT/serviceAccounts/shallweswim-ci@$CLOUDSDK_CORE_PROJECT.iam.gserviceaccount.com" \
+     --substitutions=_ARCHIVE_BUCKET="",_REGION="$CLOUDSDK_RUN_REGION"
+   IMAGE="$CLOUDSDK_RUN_REGION-docker.pkg.dev/$CLOUDSDK_CORE_PROJECT/gcr/shallweswim:BUILD_ID"
+   ```
+
+3. Point the job at the new image and run it once.
+
+   ```bash
+   gcloud run jobs update shallweswim-capture --region="$CLOUDSDK_RUN_REGION" \
+     --image="$IMAGE"
+   gcloud run jobs execute shallweswim-capture --region="$CLOUDSDK_RUN_REGION" --wait
+   ```
+
+   Check it with the queries in [Validation](#validation): a WARNING that the
+   current generation has a superseded schema version; publish `success`;
+   `published/current.json` naming a manifest whose `schema_version` is the
+   new one; gc `success`; which feeds are `absent`; and a run duration well
+   under the 1200-second task timeout, since this run fetches every feed. If
+   the publish did not succeed, the pointer still names the old generation,
+   the sweep reports `deferred` and keeps every object, and the old revision
+   keeps serving; fix the cause and run the job again.
+
+4. Deploy the service on the same image at once. From promotion until the new
+   revision is ready, the old revision cannot load the new generation, so its
+   cold starts fail; keep this gap short.
+
+   ```bash
+   gcloud run services update shallweswim --region="$CLOUDSDK_RUN_REGION" \
+     --image="$IMAGE"
+   ```
+
+   Confirm `/api/healthy` answers 200 at the service URL and `/api/status`
+   reports the new `generation_id`.
+
+5. Run `./infra/build_and_deploy.sh`, which now succeeds, so the deployed
+   service and job match the manifests exactly as after any deploy. Resume the
+   schedule and watch the next scheduled run.
+
+Expected alerts: "Snapshot load failures" from old warm instances whose
+refresh fails until the new revision takes traffic; "Homepage uptime failure"
+and "Application error" if the old revision scaled to zero and cold-started in
+the gap; and the live feed and plot latency policies, because the first run
+fetches every feed and draws every plot. That run also carries nothing
+forward, so a feed whose upstream fails in it is `absent` until a later run
+fetches it.
+
+Once a generation of the new version is promoted, rollback is not a traffic
+change: an older build cannot parse the new manifests, and the sweep that
+followed the promotion deleted objects that only older generations referenced
+once they were past the safety age, so repointing `published/current.json` at
+the previous manifest can name missing objects. Rolling back requires, with
+the schedule paused: the job back on the recorded image (`gcloud run jobs
+update --image`); `published/current.json` and every manifest under
+`published/manifests/` deleted, since the older build's sweep blocks on a
+manifest it cannot parse and `archive/` is untouched by this; one job
+execution, which publishes from an empty store; and then traffic routed to
+the recorded revision.
+
+```bash
+gcloud storage rm "gs://$SHALLWESWIM_ARCHIVE_BUCKET/published/current.json" \
+  "gs://$SHALLWESWIM_ARCHIVE_BUCKET/published/manifests/**"
+gcloud run services update-traffic shallweswim --region="$CLOUDSDK_RUN_REGION" \
+  --to-revisions=REVISION_NAME=100
+```
+
+If the new version never promoted, the pointer still names the old generation
+and its objects are intact, so routing traffic back and restoring the job's
+image is enough.

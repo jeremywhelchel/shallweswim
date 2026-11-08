@@ -416,7 +416,8 @@ async def test_failed_feed_carries_the_base_entry_forward(caplog) -> None:
 
 
 @pytest.mark.asyncio
-async def test_repeated_failures_accumulate_on_the_carried_entry() -> None:
+async def test_the_carried_entry_takes_the_feeds_own_failure_count() -> None:
+    """The count is authoritative: restored from the base, advanced by the run."""
     store = SnapshotStore(MemoryObjectStore())
     await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
     await publish(
@@ -452,10 +453,33 @@ async def test_repeated_failures_accumulate_on_the_carried_entry() -> None:
     manifest = await store.read_manifest(manifest_key(result.generation_id))
     assert manifest is not None
     carried = manifest.locations["nyc"].feeds[FeedName.LIVE_TEMPS]
-    assert carried.consecutive_failures == 5
+    assert carried.consecutive_failures == 3
     assert carried.last_error == "still failing"
     assert carried.next_fetch_after is None
     assert carried.fetch_timestamp == FETCHED_AT
+
+
+@pytest.mark.asyncio
+async def test_a_restored_failure_that_was_not_due_reproduces_the_base() -> None:
+    """A failing feed the run did not attempt reports the base's own state."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    failure = {
+        FeedName.LIVE_TEMPS: feed_failure(FeedName.LIVE_TEMPS, consecutive_failures=2)
+    }
+    first = await publish(
+        store, sample_snapshot(failures=failure), run_id="run-2", now=LATER
+    )
+
+    result = await publish(
+        store,
+        sample_snapshot(failures=failure),
+        run_id="run-3",
+        now=LATER + datetime.timedelta(minutes=10),
+    )
+
+    assert first.outcome == "success"
+    assert result.outcome == "unchanged"
 
 
 @pytest.mark.asyncio

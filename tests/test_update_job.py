@@ -37,7 +37,7 @@ from shallweswim.config import (
     LocationConfig,
     NwisTempFeedConfig,
 )
-from shallweswim.core import backfill, feeds
+from shallweswim.core import backfill, feed_state, feeds
 from shallweswim.core import manager as manager_module
 from shallweswim.core.manager import build_feeds
 from shallweswim.snapshot.load import load_current
@@ -813,7 +813,7 @@ def test_restore_schedule_only_restores_matching_entries() -> None:
             feeds={
                 # Restored: the entry names the feed's configured source.
                 feeds.FeedName.TIDES: _manifest_entry(tides, next_fetch_after=due),
-                # A never-refreshing feed keeps its None.
+                # No due time, but the feed's interval still sets one.
                 feeds.FeedName.LIVE_TEMPS: _manifest_entry(live, next_fetch_after=None),
                 # Published from another source, so it is not this feed's state.
                 feeds.FeedName.CURRENTS: _manifest_entry(
@@ -824,11 +824,12 @@ def test_restore_schedule_only_restores_matching_entries() -> None:
         ),
     )
 
-    assert tides._next_fetch_after == due.replace(tzinfo=None)
-    assert live._next_fetch_after is None
-    assert currents._next_fetch_after is None
+    assert tides.state == feed_state.Held(due_at=due.replace(tzinfo=None))
+    # Its fetch time plus its ten-minute interval is long past, so it is due.
+    assert live.state == feed_state.Unfetched()
+    assert currents.state == feed_state.Unfetched()
     # A feed the manifest does not describe keeps its fresh-feed state.
-    assert historic._next_fetch_after is None
+    assert historic.state == feed_state.Unfetched()
     assert all(feed.is_expired for feed in (live, currents, historic))
 
 
@@ -860,10 +861,10 @@ def test_restore_schedule_fetches_a_feed_due_before_the_next_run() -> None:
     )
 
     # Due before the next run: left in its fresh, always-due state.
-    assert live._next_fetch_after is None
+    assert live.state == feed_state.Unfetched()
     assert live.is_expired
     # Not due until after the next run: restored and held.
-    assert tides._next_fetch_after == later.replace(tzinfo=None)
+    assert tides.state == feed_state.Held(due_at=later.replace(tzinfo=None))
     assert not tides.is_expired
 
 
@@ -874,7 +875,7 @@ def test_restore_schedule_without_a_manifest_leaves_every_feed_due() -> None:
 
     for feed in manager._feeds.values():
         assert feed is not None
-        assert feed._next_fetch_after is None
+        assert feed.state == feed_state.Unfetched()
         assert feed.is_expired
 
 

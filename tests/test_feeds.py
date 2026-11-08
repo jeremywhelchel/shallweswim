@@ -4,6 +4,7 @@
 
 # Standard library imports
 import asyncio
+import dataclasses
 import datetime
 import logging
 from collections.abc import Iterator
@@ -42,9 +43,9 @@ from shallweswim.clients.irish_lights import IrishLightsApi
 from shallweswim.clients.marine_institute import MarineInstituteApi
 from shallweswim.clients.ndbc import NdbcApi
 from shallweswim.clients.nwis import NwisApi
-from shallweswim.core import queries
+from shallweswim.core import feed_state, queries
+from shallweswim.core.feed_state import FEED_RETRY_INTERVALS
 from shallweswim.core.feeds import (
-    FEED_RETRY_INTERVALS,
     CompositeFeed,
     CoopsCurrentsFeed,
     CoopsTempFeed,
@@ -53,6 +54,7 @@ from shallweswim.core.feeds import (
     Feed,
     FeedName,
     HistoricalTempsFeed,
+    HydrationResult,
     IrishLightsTempFeed,
     LocalHarmonicTidesFeed,
     MarineInstituteTidesFeed,
@@ -66,7 +68,7 @@ from shallweswim.core.feeds import (
 from shallweswim.dataframe_models import (
     CurrentDataModel,
 )
-from tests.helpers import assert_json_serializable
+from tests.helpers import assert_json_serializable, seed_feed
 
 # The historical temperature feed serves history from the archive, so its tests
 # point both store variables at the one in-process store.
@@ -241,13 +243,6 @@ def concrete_feed(location_config: config_lib.LocationConfig) -> Feed:
             """Return the Pandera model associated with this test feed."""
             return TestDataModel
 
-        @property
-        def values(self) -> pd.DataFrame:
-            """Return the data for testing."""
-            if self._data is None:
-                raise ValueError("Data not yet fetched")
-            return self._data
-
     return ConcreteFeed(
         location_config=location_config,
         expiration_interval=datetime.timedelta(minutes=10),
@@ -338,8 +333,9 @@ class TestFeedBase:
     async def test_is_expired_with_no_next_fetch_after(
         self, concrete_feed: Feed
     ) -> None:
-        """Test that a feed with no _next_fetch_after is considered expired."""
-        assert concrete_feed._next_fetch_after is None
+        """A feed never attempted is unfetched and due."""
+        assert isinstance(concrete_feed.state, feed_state.Unfetched)
+        assert concrete_feed.next_fetch_after is None
         assert concrete_feed.is_expired is True
 
     @pytest.mark.asyncio
@@ -347,8 +343,14 @@ class TestFeedBase:
         self, concrete_feed: Feed
     ) -> None:
         """Never-expiring feeds still honor scheduled retries after failures."""
-        concrete_feed._next_fetch_after = util.utc_now() + datetime.timedelta(
-            minutes=10
+        concrete_feed.restore(
+            feed_state.Failing(
+                last_good=None,
+                failures=1,
+                error="failed",
+                exception=None,
+                due_at=util.utc_now() + datetime.timedelta(minutes=10),
+            )
         )
         concrete_feed.expiration_interval = None
         assert concrete_feed.is_expired is False
@@ -359,9 +361,8 @@ class TestFeedBase:
     ) -> None:
         """A never-expiring feed stops refreshing after it has data."""
         concrete_feed.expiration_interval = None
-        concrete_feed._data = valid_temp_dataframe
-        concrete_feed._fetch_timestamp = util.utc_now()
-        concrete_feed._next_fetch_after = None
+        seed_feed(concrete_feed, valid_temp_dataframe, util.utc_now())
+        assert concrete_feed.next_fetch_after is None
 
         assert concrete_feed.is_expired is False
 
@@ -371,7 +372,9 @@ class TestFeedBase:
     ) -> None:
         """Test that a feed with future _next_fetch_after is not expired."""
         # Set next fetch to 5 minutes in the future
-        concrete_feed._next_fetch_after = util.utc_now() + datetime.timedelta(minutes=5)
+        concrete_feed.restore(
+            feed_state.Held(due_at=util.utc_now() + datetime.timedelta(minutes=5))
+        )
         concrete_feed.expiration_interval = datetime.timedelta(minutes=10)
         assert concrete_feed.is_expired is False
 
@@ -381,7 +384,9 @@ class TestFeedBase:
     ) -> None:
         """Test that a feed with past _next_fetch_after is expired."""
         # Set next fetch to 1 minute in the past
-        concrete_feed._next_fetch_after = util.utc_now() - datetime.timedelta(minutes=1)
+        concrete_feed.restore(
+            feed_state.Held(due_at=util.utc_now() - datetime.timedelta(minutes=1))
+        )
         concrete_feed.expiration_interval = datetime.timedelta(minutes=10)
         assert concrete_feed.is_expired is True
 
@@ -393,7 +398,7 @@ class TestFeedBase:
     @pytest.mark.asyncio
     async def test_is_healthy_with_no_interval(self, concrete_feed: Feed) -> None:
         """Test that a feed with no expiration interval is always healthy."""
-        concrete_feed._fetch_timestamp = util.utc_now()
+        seed_feed(concrete_feed, pd.DataFrame(), util.utc_now())
         concrete_feed.expiration_interval = None
         assert concrete_feed.is_healthy is True
 
@@ -402,7 +407,11 @@ class TestFeedBase:
         """Test that a feed with a timestamp within the health buffer is healthy."""
         # Set a timestamp within the health buffer
         # Interval 10 min, Buffer 15 min -> Healthy up to 25 min old
-        concrete_feed._fetch_timestamp = util.utc_now() - datetime.timedelta(minutes=20)
+        seed_feed(
+            concrete_feed,
+            pd.DataFrame(),
+            util.utc_now() - datetime.timedelta(minutes=20),
+        )
         concrete_feed.expiration_interval = datetime.timedelta(minutes=10)
         assert concrete_feed.is_healthy is True
 
@@ -411,15 +420,18 @@ class TestFeedBase:
         """Test that a feed with a timestamp outside the health buffer is not healthy."""
         # Set an old timestamp (older than interval + buffer)
         # Interval 10 min, Buffer 15 min -> Unhealthy if > 25 min old
-        concrete_feed._fetch_timestamp = util.utc_now() - datetime.timedelta(minutes=30)
+        seed_feed(
+            concrete_feed,
+            pd.DataFrame(),
+            util.utc_now() - datetime.timedelta(minutes=30),
+        )
         concrete_feed.expiration_interval = datetime.timedelta(minutes=10)
         assert concrete_feed.is_healthy is False
 
     @pytest.mark.asyncio
     async def test_values_property_with_no_data(self, concrete_feed: Feed) -> None:
         """Test that values property raises an error when no data is available."""
-        # Ensure data is None
-        concrete_feed._data = None
+        assert not concrete_feed.has_data
         with pytest.raises(ValueError, match="Data not yet fetched"):
             _ = concrete_feed.values
 
@@ -428,7 +440,7 @@ class TestFeedBase:
         self, concrete_feed: Feed, valid_temp_dataframe: pd.DataFrame
     ) -> None:
         """Test that values property returns data when available."""
-        concrete_feed._data = valid_temp_dataframe
+        seed_feed(concrete_feed, valid_temp_dataframe, util.utc_now())
         assert concrete_feed.values is valid_temp_dataframe
 
     @pytest.mark.asyncio
@@ -452,12 +464,14 @@ class TestFeedBase:
 
             # Check that _fetch was called and data was updated
             assert fetch_called is True
-            assert concrete_feed._data is not None
-            assert concrete_feed._fetch_timestamp is not None
-            # Scheduling: _next_fetch_after should also be set
-            assert concrete_feed._next_fetch_after is not None
-            assert concrete_feed._last_error is None
-            assert concrete_feed._consecutive_failures == 0
+            assert isinstance(concrete_feed.state, feed_state.Fetched)
+            assert concrete_feed.has_data
+            assert concrete_feed.fetch_timestamp is not None
+            assert concrete_feed.next_fetch_after == (
+                concrete_feed.fetch_timestamp + datetime.timedelta(minutes=10)
+            )
+            assert concrete_feed.last_error is None
+            assert concrete_feed.consecutive_failures == 0
 
     @pytest.mark.asyncio
     async def test_successful_update_emits_one_structured_completion_event(
@@ -551,16 +565,15 @@ class TestFeedBase:
             # Should NOT raise - StationUnavailableError is handled gracefully
             await concrete_feed.update(clients=mock_clients)
 
-        # _next_fetch_after should be set (scheduling next attempt)
-        assert concrete_feed._next_fetch_after is not None
-        retry_delay = concrete_feed._next_fetch_after - util.utc_now()
+        assert isinstance(concrete_feed.state, feed_state.Failing)
+        assert concrete_feed.next_fetch_after is not None
+        retry_delay = concrete_feed.next_fetch_after - util.utc_now()
         assert 55 <= retry_delay.total_seconds() <= 60
-        # _fetch_timestamp should NOT be set (no data was fetched)
-        assert concrete_feed._fetch_timestamp is None
-        # _last_error should capture the error
-        assert concrete_feed._last_error is not None
-        assert isinstance(concrete_feed._last_error, StationUnavailableError)
-        assert concrete_feed._consecutive_failures == 1
+        # No data was fetched, so there is no fetch time.
+        assert concrete_feed.fetch_timestamp is None
+        assert isinstance(concrete_feed.last_exception, StationUnavailableError)
+        assert concrete_feed.last_error == "Station has no data"
+        assert concrete_feed.consecutive_failures == 1
 
     @pytest.mark.asyncio
     async def test_unexpected_error_schedules_first_retry_and_propagates(
@@ -576,13 +589,12 @@ class TestFeedBase:
             with pytest.raises(ValueError):
                 await concrete_feed.update(clients=mock_clients)
 
-        # _next_fetch_after should still be set (scheduling next attempt)
-        assert concrete_feed._next_fetch_after is not None
-        retry_delay = concrete_feed._next_fetch_after - util.utc_now()
+        assert concrete_feed.next_fetch_after is not None
+        retry_delay = concrete_feed.next_fetch_after - util.utc_now()
         assert 55 <= retry_delay.total_seconds() <= 60
-        # _fetch_timestamp should NOT be set (no data was fetched)
-        assert concrete_feed._fetch_timestamp is None
-        assert concrete_feed._consecutive_failures == 1
+        # No data was fetched, so there is no fetch time.
+        assert concrete_feed.fetch_timestamp is None
+        assert concrete_feed.consecutive_failures == 1
 
     @pytest.mark.asyncio
     async def test_repeated_failures_follow_shared_retry_sequence(
@@ -595,16 +607,19 @@ class TestFeedBase:
 
         with patch.object(concrete_feed, "_fetch", mock_fetch_error):
             for expected_delay in FEED_RETRY_INTERVALS[:4]:
-                concrete_feed._next_fetch_after = None
                 with pytest.raises(ValueError):
                     await concrete_feed.update(clients=mock_clients)
 
-                assert concrete_feed._next_fetch_after is not None
-                retry_delay = concrete_feed._next_fetch_after - util.utc_now()
+                assert concrete_feed.next_fetch_after is not None
+                retry_delay = concrete_feed.next_fetch_after - util.utc_now()
                 assert expected_delay.total_seconds() - 5 <= retry_delay.total_seconds()
                 assert retry_delay.total_seconds() <= expected_delay.total_seconds()
+                # Make the retry due without resetting the failure count.
+                state = concrete_feed.state
+                assert isinstance(state, feed_state.Failing)
+                concrete_feed.restore(dataclasses.replace(state, due_at=util.utc_now()))
 
-        assert concrete_feed._consecutive_failures == 4
+        assert concrete_feed.consecutive_failures == 4
 
     @pytest.mark.asyncio
     async def test_retry_delay_caps_at_expiration_interval(
@@ -617,13 +632,18 @@ class TestFeedBase:
             raise ValueError("retry me")
 
         with patch.object(concrete_feed, "_fetch", mock_fetch_error):
-            for _ in range(4):
-                concrete_feed._next_fetch_after = None
+            for attempt in range(4):
+                if attempt:
+                    state = concrete_feed.state
+                    assert isinstance(state, feed_state.Failing)
+                    concrete_feed.restore(
+                        dataclasses.replace(state, due_at=util.utc_now())
+                    )
                 with pytest.raises(ValueError):
                     await concrete_feed.update(clients=mock_clients)
 
-        assert concrete_feed._next_fetch_after is not None
-        retry_delay = concrete_feed._next_fetch_after - util.utc_now()
+        assert concrete_feed.next_fetch_after is not None
+        retry_delay = concrete_feed.next_fetch_after - util.utc_now()
         assert 175 <= retry_delay.total_seconds() <= 180
 
     @pytest.mark.asyncio
@@ -640,12 +660,18 @@ class TestFeedBase:
             with pytest.raises(ValueError):
                 await concrete_feed.update(clients=mock_clients)
 
-        assert concrete_feed._next_fetch_after is not None
-        retry_delay = concrete_feed._next_fetch_after - util.utc_now()
+        assert concrete_feed.next_fetch_after is not None
+        retry_delay = concrete_feed.next_fetch_after - util.utc_now()
         assert 55 <= retry_delay.total_seconds() <= 60
         assert concrete_feed.is_expired is False
 
-        concrete_feed._next_fetch_after = util.utc_now() - datetime.timedelta(seconds=1)
+        state = concrete_feed.state
+        assert isinstance(state, feed_state.Failing)
+        concrete_feed.restore(
+            dataclasses.replace(
+                state, due_at=util.utc_now() - datetime.timedelta(seconds=1)
+            )
+        )
 
         async def mock_fetch_success(clients: dict[str, BaseApiClient]) -> pd.DataFrame:
             index = pd.date_range(start="2023-01-01", periods=3, freq="h", name="time")
@@ -654,9 +680,9 @@ class TestFeedBase:
         with patch.object(concrete_feed, "_fetch", mock_fetch_success):
             await concrete_feed.update(clients=mock_clients)
 
-        assert concrete_feed._fetch_timestamp is not None
-        assert concrete_feed._next_fetch_after is None
-        assert concrete_feed._consecutive_failures == 0
+        assert concrete_feed.fetch_timestamp is not None
+        assert concrete_feed.next_fetch_after is None
+        assert concrete_feed.consecutive_failures == 0
         assert concrete_feed.is_expired is False
 
     def test_validate_frame_with_valid_dataframe(self, concrete_feed: Feed) -> None:
@@ -781,8 +807,7 @@ class TestFeedBase:
 
     def test_age_with_no_timestamp(self, concrete_feed: Feed) -> None:
         """Test that age returns None when no timestamp is available."""
-        # Ensure the feed has no timestamp
-        concrete_feed._fetch_timestamp = None
+        assert isinstance(concrete_feed.state, feed_state.Unfetched)
 
         # Check that age returns None
         assert concrete_feed.age is None
@@ -791,7 +816,7 @@ class TestFeedBase:
         """Test that age returns the correct age as a timedelta."""
         # Set a timestamp 10 seconds in the past (using naive datetime)
         now = util.utc_now()
-        concrete_feed._fetch_timestamp = now - datetime.timedelta(seconds=10)
+        seed_feed(concrete_feed, pd.DataFrame(), now - datetime.timedelta(seconds=10))
 
         # Check that age returns approximately 10 seconds as a timedelta
         age = concrete_feed.age
@@ -800,9 +825,7 @@ class TestFeedBase:
 
     def test_status_property_with_no_data(self, concrete_feed: Feed) -> None:
         """Test that status property returns correct information when no data is available."""
-        # Ensure the feed has no data or timestamp
-        concrete_feed._data = None
-        concrete_feed._fetch_timestamp = None
+        assert isinstance(concrete_feed.state, feed_state.Unfetched)
 
         # Get the status dictionary
         status = concrete_feed.status
@@ -825,10 +848,8 @@ class TestFeedBase:
     ) -> None:
         """Test that status property returns correct information when data is available."""
         # Set data and timestamp (using naive datetime)
-        concrete_feed._data = valid_temp_dataframe
-        concrete_feed._fetch_timestamp = util.utc_now()
-        # Set next fetch to future so is_expired is False
-        concrete_feed._next_fetch_after = util.utc_now() + datetime.timedelta(hours=1)
+        # Fetched just now, so the next fetch is in the future and not expired.
+        seed_feed(concrete_feed, valid_temp_dataframe, util.utc_now())
 
         # Get the status dictionary
         status = concrete_feed.status
@@ -862,8 +883,7 @@ class TestFeedBase:
     ) -> None:
         """Test that status property returns a JSON serializable dictionary."""
         # Set data and timestamp
-        concrete_feed._data = valid_temp_dataframe
-        concrete_feed._fetch_timestamp = util.utc_now()
+        seed_feed(concrete_feed, valid_temp_dataframe, util.utc_now())
 
         # Get the status object
         status = concrete_feed.status
@@ -2561,8 +2581,17 @@ class TestHistoricalTempsFeed:
     ) -> None:
         """An unservable refresh leaves the published dataset untouched."""
         previous_data = self._year_temp_dataframe(historical_temps_feed.start_year)
-        historical_temps_feed._data = previous_data
-        historical_temps_feed._fetch_timestamp = util.utc_now()
+        seed_feed(historical_temps_feed, previous_data, util.utc_now())
+        # Make it due without discarding the frame.
+        fetched = historical_temps_feed.state
+        assert isinstance(fetched, feed_state.Fetched)
+        historical_temps_feed.restore(
+            feed_state.Fetched(
+                frame=fetched.frame,
+                fetched_at=fetched.fetched_at,
+                due_at=fetched.fetched_at,
+            )
+        )
 
         async def unavailable(clients: dict[str, BaseApiClient]) -> pd.DataFrame:
             raise StationUnavailableError(
@@ -2572,9 +2601,9 @@ class TestHistoricalTempsFeed:
         with patch.object(historical_temps_feed, "_fetch", unavailable):
             await historical_temps_feed.update(clients=mock_clients)
 
-        assert historical_temps_feed._data is previous_data
-        assert historical_temps_feed._next_fetch_after is not None
-        assert isinstance(historical_temps_feed._last_error, StationUnavailableError)
+        assert historical_temps_feed.values is previous_data
+        assert historical_temps_feed.next_fetch_after is not None
+        assert isinstance(historical_temps_feed.last_exception, StationUnavailableError)
 
     @pytest.mark.asyncio
     async def test_unset_read_locator_leaves_the_feed_without_history(
@@ -2607,3 +2636,41 @@ class TestHistoricalTempsFeed:
             "SHALLWESWIM_ARCHIVE_READ_BUCKET is unset" in record.getMessage()
             for record in caplog.records
         )
+
+    @pytest.mark.asyncio
+    async def test_failed_refresh_replaces_the_cached_years_with_its_result(
+        self,
+        historical_temps_feed: HistoricalTempsFeed,
+        mock_clients: dict[str, BaseApiClient],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Status never shows an earlier refresh's years beside this one's."""
+        monkeypatch.delenv("SHALLWESWIM_ARCHIVE_READ_BUCKET", raising=False)
+        monkeypatch.delenv("SHALLWESWIM_ARCHIVE_BUCKET", raising=False)
+        year = historical_temps_feed.start_year
+        frame = self._year_temp_dataframe(year)
+        historical_temps_feed.restore_hydration(
+            HydrationResult(
+                required_years=(year,),
+                fetched_years=(year,),
+                available_years=(year,),
+                failed_years={},
+                frames={year: frame},
+            )
+        )
+
+        with (
+            patch.object(
+                CoopsTempFeed,
+                "_fetch",
+                AsyncMock(side_effect=StationUnavailableError("no data")),
+            ),
+            pytest.raises(StationUnavailableError, match="holds none of"),
+        ):
+            await historical_temps_feed._fetch(clients=mock_clients)
+
+        status = historical_temps_feed.status.historical_temp_status
+        assert status is not None
+        assert status.available_years == []
+        assert status.cached_years == []
+        assert status.fetched_years == []

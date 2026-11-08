@@ -27,6 +27,7 @@ shallweswim/
 │   ├── queries.py       # Query functions (temp, tide, current info)
 │   ├── serving.py       # FeedData and LocationServing Protocols the routes and queries read through
 │   ├── updater.py       # Serving cycle helpers
+│   ├── feed_state.py    # Feed lifecycle states and their pure transitions
 │   └── feeds.py         # Feed classes with caching/expiration
 ├── clients/             # External API clients
 │   ├── __init__.py      # create_api_clients() provider client-set factory
@@ -89,7 +90,7 @@ kinds, the three environment variables, and which process sets which are in
 - **Core Manager (`core/manager.py`)**: `LocationDataManager` is the facade for all data operations per location. It coordinates multiple `Feed`s and runs one serving cycle per call to `update_once()`, which the capture job drives.
 - **Core Queries (`core/queries.py`)**: Standalone functions for querying feed data (temperature, tide info, current predictions).
 - **Core Updater (`core/updater.py`)**: `update_dataset()`, which updates one feed during the serving cycle.
-- **Feeds (`core/feeds.py`)**: Encapsulates data fetching, caching, and validation. Each data source type (e.g., `CoopsTidesFeed`) is a separate class inheriting from `Feed`.
+- **Feeds (`core/feeds.py`)**: Encapsulates data fetching, caching, and validation. Each data source type (e.g., `CoopsTidesFeed`) is a separate class inheriting from `Feed`. A feed's lifecycle is the explicit state in `core/feed_state.py` (section 6, "Feed Lifecycle").
 - **Config (`config/locations.py`)**: Location configurations, station IDs, and feed settings using Pydantic models.
 - **Clients (`clients/`)**: Pure API clients. They handle HTTP requests, retries, and raw data parsing, but know nothing about the application's business logic (caching, expiration).
 
@@ -445,23 +446,11 @@ External data sources (NOAA CO-OPS, NOAA NDBC, USGS NWIS, CSPF, Marine Institute
 
 ### Feed Scheduling
 
-Feeds track two timestamps:
-
-- `_fetch_timestamp`: When data was successfully fetched (for `age` monitoring)
-- `_next_fetch_after`: When to attempt next fetch (for scheduling)
-
-Feed scheduling is a small state machine:
-
-| State | `_fetch_timestamp` | `_next_fetch_after` | Behavior |
-| --- | --- | --- | --- |
-| Never attempted | `None` | `None` | Fetch immediately |
-| Success, refreshable feed | Updated to success time | Success time + `expiration_interval` | Refresh on normal cadence |
-| Success, never-expiring feed | Updated to success time | `None` | Do not refresh automatically |
-| Failure before first success | `None` | Failure time + retry delay | Retry after backoff |
-| Failure after prior success | Unchanged | Failure time + retry delay | Serve stale data and retry after backoff |
-
-Failure retries use a shared feed-level sequence: **1 minute, 2 minutes,
-5 minutes, 10 minutes, 20 minutes, 30 minutes**. If a feed has an
+A failed fetch moves the feed to its failing state (section 6, "Feed
+Lifecycle"), which keeps any frame it already served and schedules a retry.
+Failure retries use a shared feed-level sequence (`FEED_RETRY_INTERVALS`):
+**1 minute, 2 minutes, 5 minutes, 10 minutes, 20 minutes, 30 minutes**,
+indexed by the consecutive failure count. If a feed has an
 `expiration_interval`, the retry delay is capped at that interval so retries
 never become less frequent than the feed's ordinary refresh cadence. Feeds with
 `expiration_interval=None` still retry failed attempts using the same sequence;
@@ -859,20 +848,53 @@ Each feed has an **expiration interval** that determines how often it refreshes:
 | Live Temperature       | 10 minutes       | Real-time observations |
 | Historical Temperature | 3 hours          | Slower-changing data   |
 
-**Feed status properties**:
+A feed's lifecycle is one explicit value, `Feed.state`, a union of four
+frozen dataclasses in `core/feed_state.py`:
+
+| State | Carries | Due |
+| --- | --- | --- |
+| `Unfetched` | nothing | always: never attempted in this process |
+| `Held` | `due_at`, or None | at `due_at`; never when None |
+| `Fetched` | `frame`, `fetched_at`, `due_at` or None | at `due_at`; never when None |
+| `Failing` | `last_good` (a `Fetched` or None), `failures`, `error`, `exception`, `due_at` | at `due_at` |
+
+The transitions are pure functions that take the clock as a parameter:
+
+- `after_success(state, frame, now, interval)`: from any state to `Fetched`,
+  due one interval later (never, for a feed without an interval).
+- `after_failure(state, error, now, interval)`: to `Failing`, keeping the
+  frame of a `Fetched` or earlier `Failing` state as `last_good`, with
+  `failures` one more than the previous state's and the next attempt one
+  ladder step out (section 5, "Feed Scheduling").
+- `is_due(state, now)`: whether `update()` attempts a fetch.
+- `restored_state(entry, ...)`: the state a fresh feed adopts from its
+  published manifest entry before a bounded run (DATA_PIPELINE.md, "Schedule
+  restoration"). A failing entry restores as `Failing` with its count and
+  error but no frame, whose frame stays in the store; a successful entry
+  restores as `Held` until it is due, or `Unfetched` when it is due before
+  the next run.
+
+`Feed.update()` runs the transitions, and `Feed.restore(state)` is the only
+way code outside the feed sets its state. The snapshot builder classifies each
+feed by its state after the cycle: a frame (`Fetched`, or `Failing` with a
+`last_good`) is published; `Held` or `Unfetched`, a feed the run did not
+attempt, is a hold; `Failing` without a frame is a failure
+(DATA_PIPELINE.md, "Carry-forward").
+
+**Feed status properties**, all derived from the state:
 
 - `has_data`: Any data exists (used by API endpoints - serve stale over 503)
+- `fetch_timestamp`, `age`: When the served frame was fetched, and how long ago
 - `is_expired`: Feed is due for a scheduled refresh or retry attempt
 - `is_healthy`: Data within interval + 15-minute buffer (for monitoring display)
 - `next_fetch_after`: Next scheduled refresh or retry attempt
 - `seconds_until_next_fetch`: Countdown to the next scheduled attempt
-- `consecutive_failures`: Failed attempts since the last successful update
+- `consecutive_failures`, `last_error`: The failing state's count, restored
+  ones included, and the last failure's message
 - `historical_temp_status`: Optional diagnostics for the `historic_temps` feed,
   exposing year-cache progress without changing the public swimming data API.
-
-Each serving cycle checks every feed. Successful fetches schedule the next
-normal refresh; failed fetches leave the feed stale (serving old data) and
-schedule a bounded retry.
+  One refresh's years and frames are one value (`HydrationResult`), replaced
+  whole, so its cached years always agree with its available years.
 
 ### React condition embeds
 

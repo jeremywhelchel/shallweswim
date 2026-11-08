@@ -44,7 +44,7 @@ from tests.conftest import (
     TEST_CONFIG_OBSERVATION_CURRENTS,
     TEST_CONFIG_PREDICTION_NO_CHARTS,
 )
-from tests.helpers import create_test_app, serve_manager
+from tests.helpers import create_test_app, make_due, serve_manager
 
 TEST_CONFIGS = MappingProxyType(
     {
@@ -644,8 +644,7 @@ async def test_all_feeds_expired_but_have_stale_data(
     ) - datetime.timedelta(days=1)
     for feed in manager._feeds.values():
         if feed is not None:
-            feed._fetch_timestamp = old_time
-            feed._next_fetch_after = old_time  # Used by is_expired
+            make_due(feed, old_time)
 
     # Verify feeds are now expired
     for feed in manager._feeds.values():
@@ -842,15 +841,14 @@ async def test_feed_update_fails_during_refresh(
     ) - datetime.timedelta(days=1)
     for feed in manager._feeds.values():
         if feed is not None:
-            feed._fetch_timestamp = old_time
-            feed._next_fetch_after = old_time
+            make_due(feed, old_time)
 
     # The next cycle's refresh fails; nothing new is published, so the
     # served generation is untouched.
     tides_calls = mock_coops.call_count_tides
     await serve_location(manager)
     assert mock_coops.call_count_tides > tides_calls
-    assert manager._feeds[feeds.FEED_TIDES]._last_error is not None  # type: ignore[union-attr]
+    assert manager._feeds[feeds.FEED_TIDES].last_error is not None  # type: ignore[union-attr]
 
     # Old data should still be served
     response = client.get("/api/nyc/conditions")

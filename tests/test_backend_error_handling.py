@@ -69,7 +69,7 @@ class TestHasFeedData:
     def test_returns_true_when_data_exists(self) -> None:
         """Feed exists and has data → True."""
         mock_feed = MagicMock()
-        mock_feed._data = "some_data"  # Has data
+        mock_feed.has_data = True
 
         manager = create_manager_with_feeds({FEED_TIDES: mock_feed})
 
@@ -79,10 +79,10 @@ class TestHasFeedData:
         """Feed exists but no data yet → False.
 
         This is the exact scenario from the 500 bug: feed object exists
-        but _data is None because fetch hasn't completed yet.
+        but holds no data because fetch hasn't completed yet.
         """
         mock_feed = MagicMock()
-        mock_feed._data = None  # No data yet
+        mock_feed.has_data = False  # No data yet
 
         manager = create_manager_with_feeds({FEED_TIDES: mock_feed})
 
@@ -293,7 +293,7 @@ class TestRunawayRetryPrevention:
 
         # Initially expired (never fetched)
         assert feed.is_expired is True
-        assert feed._next_fetch_after is None
+        assert feed.next_fetch_after is None
 
         # Mock _fetch to raise StationUnavailableError
         async def mock_fetch_unavailable(
@@ -313,9 +313,9 @@ class TestRunawayRetryPrevention:
         )
 
         # Verify scheduling state
-        assert feed._next_fetch_after is not None, "Should schedule next attempt"
-        assert feed._fetch_timestamp is None, "No data fetched, timestamp not set"
-        assert isinstance(feed._last_error, StationUnavailableError)
+        assert feed.next_fetch_after is not None, "Should schedule next attempt"
+        assert feed.fetch_timestamp is None, "No data fetched, timestamp not set"
+        assert isinstance(feed.last_exception, StationUnavailableError)
 
     @pytest.mark.asyncio
     async def test_other_error_prevents_immediate_retry_but_propagates(self) -> None:
@@ -344,12 +344,12 @@ class TestRunawayRetryPrevention:
         )
 
         # Verify scheduling state
-        assert feed._next_fetch_after is not None, "Should schedule next attempt"
-        assert feed._fetch_timestamp is None, "No data fetched, timestamp not set"
+        assert feed.next_fetch_after is not None, "Should schedule next attempt"
+        assert feed.fetch_timestamp is None, "No data fetched, timestamp not set"
 
     @pytest.mark.asyncio
     async def test_success_sets_both_timestamps(self) -> None:
-        """Successful fetch → both _fetch_timestamp and _next_fetch_after set.
+        """Successful fetch → both fetch_timestamp and next_fetch_after set.
 
         On success, we track when data was fetched (for age monitoring) AND
         when to try again (for scheduling).
@@ -368,10 +368,10 @@ class TestRunawayRetryPrevention:
         await feed.update(clients={})
 
         # Both timestamps should be set
-        assert feed._fetch_timestamp is not None, "Should track when data was fetched"
-        assert feed._next_fetch_after is not None, "Should schedule next fetch"
+        assert feed.fetch_timestamp is not None, "Should track when data was fetched"
+        assert feed.next_fetch_after is not None, "Should schedule next fetch"
         assert feed.is_expired is False, "Should not be expired immediately"
-        assert feed._data is not None, "Should have data"
+        assert feed.has_data, "Should have data"
 
     @pytest.mark.asyncio
     async def test_error_does_not_affect_existing_data(self) -> None:
@@ -385,16 +385,21 @@ class TestRunawayRetryPrevention:
         import pandas as pd
 
         from shallweswim import util
+        from shallweswim.core import feed_state
 
         feed = create_test_feed()
 
         # Set up existing data
         index = pd.date_range(start="2023-01-01", periods=3, freq="h")
         existing_data = pd.DataFrame({"value": [1.0, 2.0, 3.0]}, index=index)
-        feed._data = existing_data
-        feed._fetch_timestamp = util.utc_now()
-        # Set _next_fetch_after to past to make feed expired
-        feed._next_fetch_after = util.utc_now() - datetime.timedelta(hours=1)
+        # Fetched earlier, and due an hour ago, so the feed is expired.
+        feed.restore(
+            feed_state.Fetched(
+                frame=existing_data,
+                fetched_at=util.utc_now(),
+                due_at=util.utc_now() - datetime.timedelta(hours=1),
+            )
+        )
 
         assert feed.is_expired is True  # Ready for refresh
 
@@ -407,7 +412,7 @@ class TestRunawayRetryPrevention:
         await feed.update(clients={})
 
         # Data should still be present (stale data preserved)
-        assert feed._data is not None, "Existing data should be preserved"
-        assert len(feed._data) == 3, "Data should not be modified"
+        assert feed.values is existing_data, "Existing data should be preserved"
+        assert len(feed.values) == 3, "Data should not be modified"
         # is_expired should be False (next attempt scheduled)
         assert feed.is_expired is False

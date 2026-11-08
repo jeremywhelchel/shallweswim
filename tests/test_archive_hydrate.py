@@ -477,7 +477,7 @@ async def test_unset_read_bucket_leaves_nothing_to_serve(monkeypatch, caplog) ->
     # The top-up still captured, but nothing can be read back to serve.
     assert fetch.await_count == 1
     assert not feed.has_data
-    assert isinstance(feed._last_error, feeds.StationUnavailableError)
+    assert isinstance(feed.last_exception, feeds.StationUnavailableError)
     assert _hydrate_events(caplog) == []
     assert any(
         "SHALLWESWIM_ARCHIVE_READ_BUCKET is unset" in record.getMessage()

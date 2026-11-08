@@ -158,11 +158,13 @@ class PlotSnapshot:
 
 @dataclasses.dataclass(frozen=True)
 class FeedFailure:
-    """A configured feed that held no data when the snapshot was built.
+    """A configured feed failing with no frame when the snapshot was built.
 
-    It records only what this run learned about the feed. Manifest assembly
-    resolves everything else against the base generation, requiring the base
-    entry's `source_identity` to match before carrying it forward.
+    It records the feed's failure state: its failure count, restored from the
+    base generation and advanced by any failure this run, its last error, and
+    its next retry. Manifest assembly resolves everything else against the
+    base generation, requiring the base entry's `source_identity` to match
+    before carrying it forward.
     """
 
     source_identity: str
@@ -173,13 +175,14 @@ class FeedFailure:
 
 @dataclasses.dataclass(frozen=True)
 class FeedHold:
-    """A configured feed the run did not fetch because it was not due.
+    """A configured feed the run did not attempt.
 
-    Holding is not failing. The run restored the feed's scheduled fetch time
-    from the current generation, found it in the future, and never attempted a
-    fetch, so it learned nothing about the feed: the source identity is all
-    this record holds. Manifest assembly copies the base entry unchanged,
-    failure fields included, and the feed's plots follow it.
+    Holding is not failing. Either the run restored the feed's scheduled fetch
+    time from the current generation and found it after the next run starts,
+    or the serving cycle never reached the feed. Either way the run never
+    attempted a fetch, so it learned nothing about the feed: the source
+    identity is all this record holds. Manifest assembly copies the base entry
+    unchanged, failure fields included, and the feed's plots follow it.
     """
 
     source_identity: str
@@ -190,8 +193,8 @@ class LocationSnapshot:
     """One location's serving state, keyed the way the manager keys it.
 
     Every configured feed appears exactly once: in `feeds` when it holds data,
-    in `holds` when the run did not fetch it because it was not due, and in
-    `failures` when it was due and produced nothing.
+    in `holds` when the run did not attempt it, and in `failures` when it is
+    failing with no frame.
     """
 
     feeds: dict[FeedName, FeedSnapshot]

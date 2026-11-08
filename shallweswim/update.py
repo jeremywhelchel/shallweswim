@@ -55,7 +55,7 @@ from shallweswim.archive.capture import CaptureResult
 from shallweswim.archive.store import object_store
 from shallweswim.clients import create_api_clients
 from shallweswim.clients.base import BaseApiClient
-from shallweswim.core import backfill, feeds
+from shallweswim.core import backfill, feed_state, feeds
 from shallweswim.core.manager import (
     PLOT_HARD_TIMEOUT,
     LocationDataManager,
@@ -212,7 +212,8 @@ def _location_counts(
 ) -> tuple[int, int, int, CaptureResult]:
     """Count one location's feeds after its serving cycle ran.
 
-    A feed the run held because it was not due counts as published: the
+    A feed the run held, because it was not due or the cycle never reached
+    it, counts as published: the
     generation carries its entry forward, so its frame is still served. The row
     count covers only the frames this process holds, because a held feed's rows
     were counted by the run that fetched them.
@@ -258,13 +259,15 @@ def restore_schedule(
     *,
     cadence: datetime.timedelta = JOB_CADENCE,
 ) -> None:
-    """Restore each feed's next fetch time from the current generation.
+    """Restore each feed's lifecycle state from the current generation.
 
     The published manifest is the job's persisted feed schedule. A fresh feed
     is always due, so without this a bounded run refetches everything on every
     execution; with it, each feed keeps its own expiration interval whatever
-    the job cadence is. A feed the manifest does not describe, or describes
-    from a different source, keeps its fresh-feed state and fetches.
+    the job cadence is, and a failing feed keeps its failure count, so its
+    retries climb the ladder across runs. `feed_state.restored_state` owns the
+    rules; a feed the manifest does not describe, or describes from a
+    different source, stays unfetched and fetches.
 
     Args:
         manager: The location's freshly built data manager.
@@ -276,34 +279,21 @@ def restore_schedule(
     """
     if location_manifest is None:
         return
-    next_run = utc_now() + cadence
+    now = utc_now()
+    next_run = now + cadence
     for feed_name, feed in manager._feeds.items():
-        # The manager exposes no accessor for the feed objects themselves, and
-        # scheduling is deliberately private to the feed.
+        # The manager exposes no accessor for the feed objects themselves.
         if feed is None:
             continue
-        entry = location_manifest.feeds.get(feed_name)
-        if entry is None or entry.source_identity != feed.feed_config.citation_key:
-            continue
-        if entry.next_fetch_after is None:
-            feed._next_fetch_after = None
-            continue
-        # Feeds keep naive UTC; the manifest states the same instant.
-        due_at = entry.next_fetch_after.astimezone(datetime.UTC).replace(tzinfo=None)
-        # The feed's own interval is the ceiling: a due time the last run
-        # wrote under a longer interval would otherwise hold the feed until
-        # that old interval elapsed, so a changed interval took a day to take
-        # effect. Failed feeds are unaffected, their retry delay never exceeds
-        # the interval.
-        if feed.expiration_interval is not None and entry.fetch_timestamp is not None:
-            fetched_at = entry.fetch_timestamp.astimezone(datetime.UTC).replace(
-                tzinfo=None
+        feed.restore(
+            feed_state.restored_state(
+                location_manifest.feeds.get(feed_name),
+                source_identity=feed.feed_config.citation_key,
+                interval=feed.expiration_interval,
+                now=now,
+                next_run=next_run,
             )
-            due_at = min(due_at, fetched_at + feed.expiration_interval)
-        if due_at <= next_run:
-            # Due before the next run starts: fetch now (a fresh feed is due).
-            continue
-        feed._next_fetch_after = due_at
+        )
 
 
 async def _current_manifest(store: SnapshotStore) -> Manifest | None:
@@ -327,8 +317,9 @@ async def serve_location(manager: LocationDataManager) -> None:
     """Run one location's serving cycle to completion.
 
     A feed whose update raises has already logged the failure at ERROR and
-    scheduled its retry a minute out, so re-entering the cycle skips it and
-    updates the feeds after it. One entry per feed bounds the re-entry.
+    scheduled its retry at least a minute out, so re-entering the cycle skips
+    it and updates the feeds after it. One entry per feed bounds the re-entry;
+    a feed it never reaches stays unfetched and is published as held.
 
     The cycle's own ERROR names the feed whose failure interrupted it, so
     monitoring can tell a feed failure restated from a defect in the cycle
@@ -347,7 +338,7 @@ async def serve_location(manager: LocationDataManager) -> None:
                 (
                     name
                     for name, feed in manager._feeds.items()
-                    if feed is not None and feed._last_error is error
+                    if feed is not None and feed.last_exception is error
                 ),
                 None,
             )

@@ -27,6 +27,7 @@ from shallweswim.snapshot.model import (
 )
 from shallweswim.types import TIDE_TYPE_CATEGORIES
 from tests.conftest import TEST_CONFIG_FULL
+from tests.helpers import seed_feed
 
 FETCHED_AT = datetime.datetime(2026, 6, 1, 12, 0, 5, tzinfo=datetime.UTC)
 # The same instant as the naive UTC clock the feeds keep.
@@ -104,16 +105,19 @@ def seeded_manager() -> LocationDataManager:
     for feed_name, build in FRAMES.items():
         feed = manager._feeds[feed_name]
         assert feed is not None
-        feed._data = build()
-        feed._fetch_timestamp = FETCHED
-        feed._schedule_after_success(FETCHED)
+        seed_feed(feed, build(), FETCHED)
     historic = manager._feeds[feeds.FeedName.HISTORIC_TEMPS]
     assert isinstance(historic, feeds.HistoricalTempsFeed)
-    historic._last_required_years = (2025, 2026)
     # The archive held both years this refresh, and the top-up captured this one.
-    historic._year_cache = {2025: historic.values, 2026: historic.values}
-    historic._last_available_years = (2025, 2026)
-    historic._last_fetched_years = (2026,)
+    historic.restore_hydration(
+        feeds.HydrationResult(
+            required_years=(2025, 2026),
+            fetched_years=(2026,),
+            available_years=(2025, 2026),
+            failed_years={},
+            frames={2025: historic.values, 2026: historic.values},
+        )
+    )
     manager._plots = {
         feeds.PlotName.LIVE_TEMPS: b"<svg>live</svg>",
         feeds.PlotName.HISTORIC_TEMPS_2MO: b"<svg>2mo</svg>",

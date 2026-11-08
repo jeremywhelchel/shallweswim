@@ -308,7 +308,7 @@ class LocationDataManager:
             True if the feed exists and has data, False otherwise
         """
         feed = self._feeds.get(feed_name)
-        return feed is not None and feed._data is not None
+        return feed is not None and feed.has_data
 
     def has_feed(self, feed_name: feeds.FeedName | str) -> bool:
         """Check if a feed name is known for this manager.
@@ -348,7 +348,7 @@ class LocationDataManager:
             raise KeyError(feed_name)
 
         feed = self._feeds[normalized_feed_name]
-        if feed is None or feed._data is None:
+        if feed is None or not feed.has_data:
             raise queries.DataUnavailableError(
                 f"Feed '{normalized_feed_name}' data not available"
             )
@@ -426,10 +426,11 @@ class LocationDataManager:
 
         # Regenerate if feed data is newer than the plot
         feed = self._feeds.get(feed_name)
-        if feed is None or feed._fetch_timestamp is None:
+        fetched_at = None if feed is None else feed.fetch_timestamp
+        if fetched_at is None:
             return False
         generated_at = self._plot_generated_at.get(feed_name)
-        return generated_at is None or feed._fetch_timestamp > generated_at
+        return generated_at is None or fetched_at > generated_at
 
     def _generate_plots(self, loop: asyncio.AbstractEventLoop) -> None:
         """Submit and collect plot generation tasks (non-blocking).
@@ -576,11 +577,11 @@ class LocationDataManager:
             return
 
         feed = self._feeds.get(feeds.FEED_CURRENTS)
-        if feed is None or feed._data is None:
+        if feed is None or not feed.has_data:
             return
 
-        source_timestamp = feed._fetch_timestamp
-        source_data_id = id(feed._data)
+        source_timestamp = feed.fetch_timestamp
+        source_data_id = id(feed.values)
         if (
             self._current_prediction_frame is not None
             and self._current_prediction_source_timestamp == source_timestamp
@@ -601,11 +602,11 @@ class LocationDataManager:
             return
 
         feed = self._feeds.get(feeds.FEED_TIDES)
-        if feed is None or feed._data is None:
+        if feed is None or not feed.has_data:
             return
 
-        source_timestamp = feed._fetch_timestamp
-        source_data_id = id(feed._data)
+        source_timestamp = feed.fetch_timestamp
+        source_data_id = id(feed.values)
         if (
             self._tide_prediction_source_timestamp == source_timestamp
             and self._tide_prediction_source_data_id == source_data_id
@@ -728,7 +729,7 @@ class LocationDataManager:
             return None
 
         feed = self._feeds.get(feeds.FEED_TIDES)
-        if feed is None or feed._data is None:
+        if feed is None or not feed.has_data:
             return None
 
         self._precompute_tide_predictions()

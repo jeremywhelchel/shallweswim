@@ -346,9 +346,9 @@ async def test_current_prediction_reuses_precomputed_frame(
     current_feed = mock_data_with_currents._feeds["currents"]
     assert current_feed is not None
     current_feed_mock = cast(Any, current_feed)
-    current_feed_mock._data = mock_current_data
+    current_feed_mock.has_data = True
     current_feed_mock.values = mock_current_data
-    current_feed_mock._fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
+    current_feed_mock.fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
 
     prepare_spy = mocker.patch(
         "shallweswim.core.manager.queries.prepare_current_prediction_frame",
@@ -363,9 +363,9 @@ async def test_current_prediction_reuses_precomputed_frame(
     assert prepare_spy.call_count == 1
 
     updated_data = mock_current_data.copy()
-    current_feed_mock._data = updated_data
+    current_feed_mock.has_data = True
     current_feed_mock.values = updated_data
-    current_feed_mock._fetch_timestamp = datetime.datetime(2025, 4, 22, 1, 0, 0)
+    current_feed_mock.fetch_timestamp = datetime.datetime(2025, 4, 22, 1, 0, 0)
 
     mock_data_with_currents.predict_flow_at_time(t)
     assert prepare_spy.call_count == 2
@@ -780,7 +780,7 @@ def test_get_chart_info_absent_outside_tide_window(
 ) -> None:
     """The legacy chart describes a tide prediction, so it stops at the window."""
     tide_feed = MagicMock()
-    tide_feed._data = mock_tide_data
+    tide_feed.has_data = True
     tide_feed.values = mock_tide_data
 
     assert (
@@ -840,9 +840,9 @@ async def test_tide_prediction_reuses_precomputed_frame(
         process_pool=process_pool,
     )
     tide_feed = MagicMock()
-    tide_feed._data = mock_tide_data
+    tide_feed.has_data = True
     tide_feed.values = mock_tide_data
-    tide_feed._fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
+    tide_feed.fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
     prepare_spy = mocker.patch(
@@ -857,9 +857,9 @@ async def test_tide_prediction_reuses_precomputed_frame(
     assert data._tide_prediction_frame is not None
 
     updated_data = mock_tide_data.copy()
-    tide_feed._data = updated_data
+    tide_feed.has_data = True
     tide_feed.values = updated_data
-    tide_feed._fetch_timestamp = datetime.datetime(2025, 4, 22, 1, 0, 0)
+    tide_feed.fetch_timestamp = datetime.datetime(2025, 4, 22, 1, 0, 0)
 
     data._precompute_tide_predictions()
     assert prepare_spy.call_count == 2
@@ -880,9 +880,9 @@ async def test_predict_tide_at_time_reuses_precomputed_frame(
         process_pool=process_pool,
     )
     tide_feed = MagicMock()
-    tide_feed._data = mock_tide_data
+    tide_feed.has_data = True
     tide_feed.values = mock_tide_data
-    tide_feed._fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
+    tide_feed.fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
     prepare_spy = mocker.patch(
@@ -916,7 +916,7 @@ async def test_tide_prediction_precompute_skips_missing_tide_source(
         process_pool=process_pool,
     )
     tide_feed = MagicMock()
-    tide_feed._data = mock_tide_data
+    tide_feed.has_data = True
     tide_feed.values = mock_tide_data
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
@@ -962,7 +962,7 @@ async def test_tide_prediction_precompute_skips_missing_feed_data(
         process_pool=process_pool,
     )
     tide_feed = MagicMock()
-    tide_feed._data = None
+    tide_feed.has_data = False
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
     prepare_spy = mocker.patch(
@@ -989,7 +989,7 @@ async def test_predict_tide_at_time_returns_none_without_feed_data(
         process_pool=process_pool,
     )
     tide_feed = MagicMock()
-    tide_feed._data = None
+    tide_feed.has_data = False
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
     assert data.predict_tide_at_time(datetime.datetime(2025, 4, 22, 3, 0, 0)) is None
@@ -1016,9 +1016,9 @@ async def test_tide_prediction_precompute_keeps_unavailable_frame_optional(
         index=pd.DatetimeIndex([datetime.datetime(2025, 4, 22, 0, 0, 0)]),
     )
     tide_feed = MagicMock()
-    tide_feed._data = sparse_tides
+    tide_feed.has_data = True
     tide_feed.values = sparse_tides
-    tide_feed._fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
+    tide_feed.fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
     prepare_spy = mocker.patch(
@@ -1053,9 +1053,9 @@ async def test_predict_tide_at_time_returns_none_when_derived_frame_unavailable(
         index=pd.DatetimeIndex([datetime.datetime(2025, 4, 22, 0, 0, 0)]),
     )
     tide_feed = MagicMock()
-    tide_feed._data = sparse_tides
+    tide_feed.has_data = True
     tide_feed.values = sparse_tides
-    tide_feed._fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
+    tide_feed.fetch_timestamp = datetime.datetime(2025, 4, 22, 0, 0, 0)
     data._feeds[feeds.FEED_TIDES] = tide_feed
 
     assert data.predict_tide_at_time(datetime.datetime(2025, 4, 22, 3, 0, 0)) is None
@@ -1221,7 +1221,7 @@ async def test_current_prediction_rejects_timezone_aware_feed_data(
 ) -> None:
     """Current prediction data must use naive local datetimes."""
     mock_currents_feed = MagicMock()
-    mock_currents_feed._data = mock_current_data
+    mock_currents_feed.has_data = True
     mock_currents_feed.values = mock_current_data.tz_localize("UTC")
     mock_currents_feed.is_expired = False
     mock_data_with_currents._feeds["currents"] = mock_currents_feed
@@ -1250,7 +1250,7 @@ def test_tide_info_rejects_timezone_aware_feed_data(
         ),
     )
     mock_tides_feed = MagicMock()
-    mock_tides_feed._data = tides_df
+    mock_tides_feed.has_data = True
     mock_tides_feed.values = tides_df
 
     with pytest.raises(
@@ -1605,7 +1605,6 @@ def _live_temps_feed(timestamp: datetime.datetime, temperature: float) -> MagicM
     )
     feed = MagicMock()
     feed.has_data = True
-    feed._data = frame
     feed.values = frame
     return feed
 
@@ -1674,7 +1673,6 @@ def test_observed_current_carries_freshness(
     )
     feed = MagicMock()
     feed.has_data = True
-    feed._data = frame
     feed.values = frame
 
     info = queries.get_current_flow_info({feeds.FEED_CURRENTS: feed}, mock_config)

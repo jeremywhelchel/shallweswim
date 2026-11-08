@@ -127,16 +127,26 @@ every ten minutes (`JOB_CADENCE`) with `SHALLWESWIM_SNAPSHOT_PUBLISH=1`.
 ### Schedule restoration
 
 The current generation's manifest is the job's persisted feed schedule. Before
-a location's cycle, `restore_schedule` sets each feed's next fetch time from
-the manifest entry that names the same `source_identity`. A feed whose next
-fetch time falls before the next run starts (now plus the cadence) is due now;
-a feed due later is **held**: it is not fetched, and the new manifest keeps its
-entry and its plots exactly as published. A feed the manifest does not
-describe, or describes from a different source, fetches as a fresh feed does.
-A restored due time is never later than the frame's fetch time plus the
-feed's current interval, so a changed interval takes effect on the next run
-rather than after the old one elapses. `--full-history` skips restoration,
-so every feed fetches.
+a location's cycle, `restore_schedule` gives each feed the lifecycle state
+(ARCHITECTURE.md section 6, "Feed Lifecycle") that `feed_state.restored_state`
+derives from the manifest entry naming the same `source_identity`:
+
+- A feed the manifest does not describe, or describes from a different
+  source, stays unfetched and fetches as a fresh feed does.
+- A successful entry (no failures) is due at its next fetch time, but never
+  later than the frame's fetch time plus the feed's current interval, so a
+  changed interval takes effect on the next run rather than after the old one
+  elapses. Due before the next run starts (now plus the cadence), it stays
+  unfetched and fetches now; due later, it is **held**: it is not fetched, and
+  the new manifest keeps its entry and its plots exactly as published. An
+  entry with no next fetch time from a feed with no interval is held for good.
+- A failing entry restores as failing, with its failure count and last error,
+  so its next failure climbs the retry ladder rather than restarting it. Its
+  due time has no interval ceiling, because the ladder already caps it. Due
+  before the next run starts, it fetches now; due later, the run does not
+  attempt it, and the new manifest reproduces its entry.
+
+`--full-history` skips restoration, so every feed fetches.
 
 Why: a fresh feed is always due, so without restoration a bounded run would
 refetch everything every ten minutes. With it each feed keeps its own
@@ -163,9 +173,12 @@ the failure at ERROR and scheduled its retry; the cycle re-enters and updates
 the feeds after it, one re-entry per feed at most.
 
 A failed fetch schedules the next attempt through the shared retry ladder
-(`FEED_RETRY_INTERVALS`: 1, 2, 5, 10, 20, 30 minutes) and never later than the
-feed's own interval. Because the job cannot act before it starts, the first
-three steps of that ladder mean "next run".
+(`FEED_RETRY_INTERVALS`: 1, 2, 5, 10, 20, 30 minutes), indexed by the feed's
+consecutive failure count, and never later than the feed's own interval. The
+count is restored from the manifest, so the ladder climbs across runs. Because
+the job cannot act before it starts, the first three steps of that ladder mean
+"next run". A feed the cycle never reaches, because the re-entries ran out,
+stays unfetched and is published as held.
 
 ### Capture
 
@@ -269,11 +282,15 @@ Every configured feed of every enabled location is reported. Assembly
 resolves each feed against the base generation, the one the publisher
 observed when it started:
 
-- A **held** feed keeps the base entry byte for byte, failure fields included.
-- A **failed** feed, one that was due and fetched nothing, keeps the base
+- A **held** feed, one the run did not attempt, whether it was not due or the
+  cycle never reached it, keeps the base entry byte for byte, failure fields
+  included.
+- A **failed** feed, one failing with no frame in this process, keeps the base
   entry published for the same source: the object, its fetch timestamp, and
-  its record count stay, while the failure count accumulates and the last
-  error and next retry become this run's. A transient provider failure never
+  its record count stay, while the failure count, last error, and next retry
+  become the feed's own. The count is authoritative, restored from the base
+  entry and advanced by any failure this run, so a restored failing feed that
+  was not due reproduces the base entry. A transient provider failure never
   drops last-known-good data from a generation.
 - A **plot** this run did not produce keeps the base generation's, but only
   while the feed it was drawn from is still in the assembled manifest.
@@ -734,8 +751,8 @@ variables from the environment. What the suite pins:
 - Publication writes objects, then the manifest, then the pointer; a
   no-change run writes nothing; concurrent publishers cannot move the pointer
   backward; generation ids stay unique in the same second.
-- Carry-forward: a failed feed keeps the base entry with accumulated failures,
-  a held feed keeps it unchanged, a plot outlives nothing, and nothing is
+- Carry-forward: a failed feed keeps the base entry with its own failure
+  count, a held feed keeps it unchanged, a plot outlives nothing, and nothing is
   carried across a source change or for an unconfigured feed. One freshness
   event per configured feed per run.
 - Loading is incremental, a failed check waits a full interval, concurrent
@@ -758,8 +775,9 @@ variables from the environment. What the suite pins:
   failure, and fails only when the archive holds nothing in the range; a
   capture-only run names the read locator itself.
 - Schedule restoration fetches a feed due before the next run and holds one
-  due later; the local entry point floors the historical range and the job
-  does not.
+  due later, and restores a failing feed's count so its retries climb the
+  ladder across runs (`tests/test_feed_state.py` holds the transition table);
+  the local entry point floors the historical range and the job does not.
 - The backfill walks newest first, stops after five empty years, fetches both
   CO-OPS products, waits out a `403`, paces requests, runs locations in
   order, publishes nothing, and names its own operation.

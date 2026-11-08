@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from shallweswim.clients.coops import CoopsApi
-from shallweswim.core import feeds
+from shallweswim.core import feed_state, feeds
 from shallweswim.core import manager as manager_module
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.update import serve_location, serve_location_and_collect_plots
@@ -216,7 +216,11 @@ async def test_serving_cycle_error_names_the_feed_whose_failure_it_restates(
     error = RuntimeError("tides boom")
     tides = manager._feeds[feeds.FEED_TIDES]
     assert tides is not None
-    tides._last_error = error
+    tides.restore(
+        feed_state.after_failure(
+            tides.state, error, utc_now(), tides.expiration_interval
+        )
+    )
     manager.update_once = AsyncMock(side_effect=[error, None])  # type: ignore[method-assign]
 
     with caplog.at_level(logging.ERROR):

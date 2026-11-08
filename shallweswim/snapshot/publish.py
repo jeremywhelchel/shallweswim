@@ -123,11 +123,13 @@ def _carry_forward(
 ) -> LocationManifest:
     """Fill one location's gaps from the base generation.
 
-    A held feed keeps the base entry exactly as published: the run learned
-    nothing about it, so nothing about it changes. A failed feed keeps the
-    entry the base generation published for the same source, with this run's
-    failure count added to the base entry's and this run's error and scheduled
-    retry replacing it. A plot this run did not produce keeps the base
+    A held feed, one the run did not attempt, keeps the base entry exactly as
+    published: the run learned nothing about it, so nothing about it changes.
+    A failed feed keeps the entry the base generation published for the same
+    source, with the feed's own failure count, error, and scheduled retry
+    replacing the base entry's. The count is authoritative: the feed restored
+    it from the base entry and advanced it by any failure this run, so a
+    restored failing feed that was not due reproduces the base entry. A plot this run did not produce keeps the base
     generation's, whose `feed_fetch_timestamp` states which feed state it
     shows, but only while the feed it was drawn from is still in the assembled
     manifest; a plot never outlives its feed. Nothing is carried for a feed the
@@ -158,9 +160,7 @@ def _carry_forward(
             continue
         feed_objects[feed_name] = base_feed.model_copy(
             update={
-                "consecutive_failures": (
-                    base_feed.consecutive_failures + failure.consecutive_failures
-                ),
+                "consecutive_failures": failure.consecutive_failures,
                 "last_error": failure.last_error,
                 "next_fetch_after": failure.next_fetch_after,
             }

@@ -1,6 +1,7 @@
 """Utility functions for tests."""
 
 import contextlib
+import dataclasses
 import datetime
 import json
 import uuid
@@ -13,6 +14,8 @@ from fastapi import FastAPI
 
 from shallweswim.archive.store import MemoryObjectStore
 from shallweswim.clients.base import RetryableClientError
+from shallweswim.core import feed_state
+from shallweswim.core.feeds import Feed
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.core.serving import LocationServing
 from shallweswim.snapshot.build import build_location_snapshot
@@ -21,6 +24,44 @@ from shallweswim.snapshot.model import Snapshot
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.refresh import SnapshotState
 from shallweswim.snapshot.store import SnapshotStore
+
+
+def seed_feed(feed: Feed, frame: Any, fetched_at: datetime.datetime) -> None:
+    """Put `feed` in the fetched state, as if it had fetched `frame` then.
+
+    Args:
+        feed: The feed to seed.
+        frame: The frame it serves.
+        fetched_at: Naive UTC instant of the pretended fetch.
+    """
+    feed.restore(
+        feed_state.after_success(
+            feed.state, frame, fetched_at, feed.expiration_interval
+        )
+    )
+
+
+def make_due(feed: Feed, due_at: datetime.datetime) -> None:
+    """Move `feed`'s next attempt to `due_at`, keeping the rest of its state.
+
+    A fetched feed also takes `due_at` as its fetch time, so it reads as old.
+
+    Args:
+        feed: The feed to reschedule.
+        due_at: Naive UTC instant the feed falls due.
+    """
+    state = feed.state
+    match state:
+        case feed_state.Fetched():
+            feed.restore(
+                feed_state.Fetched(frame=state.frame, fetched_at=due_at, due_at=due_at)
+            )
+        case feed_state.Failing():
+            feed.restore(dataclasses.replace(state, due_at=due_at))
+        case feed_state.Held():
+            feed.restore(feed_state.Held(due_at=due_at))
+        case feed_state.Unfetched():
+            pass
 
 
 @contextlib.contextmanager

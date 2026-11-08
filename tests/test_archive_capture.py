@@ -1,5 +1,6 @@
 """Serving isolation and observation capture through real feed updates."""
 
+import dataclasses
 import datetime
 import logging
 from collections.abc import Iterator
@@ -27,7 +28,7 @@ from shallweswim.archive.observations import (
 )
 from shallweswim.archive.store import MemoryObjectStore
 from shallweswim.clients.base import StationUnavailableError
-from shallweswim.core import feeds
+from shallweswim.core import feed_state, feeds
 from shallweswim.types import TIDE_TYPE_CATEGORIES
 
 
@@ -113,15 +114,15 @@ async def test_update_archives_by_utc_year_and_preserves_serving(monkeypatch) ->
         "2025-12-31 18:00",
         "2025-12-31 19:00",
     ]
-    assert feed._fetch_timestamp is not None
-    assert feed._next_fetch_after == feed._fetch_timestamp + feed.expiration_interval
+    assert feed.fetch_timestamp is not None
+    assert feed.next_fetch_after == feed.fetch_timestamp + feed.expiration_interval
     for year in (2025, 2026):
         stored = await store.read(f"archive/temperature/coops/8518750/{year}.parquet")
         assert stored is not None
         rows = read_observations(BytesIO(stored.data), expected_unit="F")
         assert len(rows) == 1
         assert rows["retrieved_at"].iloc[0] == pd.Timestamp(
-            feed._fetch_timestamp, tz="UTC"
+            feed.fetch_timestamp, tz="UTC"
         )
 
 
@@ -179,7 +180,13 @@ async def test_last_capture_reports_counts_only_when_capture_ran(monkeypatch) ->
 
     # Update resets the counts, so a second update of the same feed reports
     # only its own captures - here a re-fetch of readings already archived.
-    captured._next_fetch_after = feeds.utc_now() - datetime.timedelta(seconds=1)
+    fetched = captured.state
+    assert isinstance(fetched, feed_state.Fetched)
+    captured.restore(
+        dataclasses.replace(
+            fetched, due_at=feeds.utc_now() - datetime.timedelta(seconds=1)
+        )
+    )
     await captured.update({})
     assert captured.last_capture == capture.CaptureResult(0, 0)
 
@@ -218,10 +225,10 @@ async def test_archive_failure_keeps_success_state(
     feed = _feed()
     with caplog.at_level(logging.INFO):
         await feed.update({})
-    assert feed._last_error is None
-    assert feed._consecutive_failures == 0
-    assert feed._fetch_timestamp is not None
-    assert feed._next_fetch_after == feed._fetch_timestamp + feed.expiration_interval
+    assert feed.last_error is None
+    assert feed.consecutive_failures == 0
+    assert feed.fetch_timestamp is not None
+    assert feed.next_fetch_after == feed.fetch_timestamp + feed.expiration_interval
     # A naive frame passes through the serving step; a UTC frame is converted.
     expected = (
         frame if failure == "naive_index" else _served(frame, feed.location_config)
@@ -484,7 +491,7 @@ async def test_a_failed_top_up_capture_leaves_the_archive_serving(monkeypatch) -
     # archive already holds still serves.
     assert history.last_available_years == (CURRENT_YEAR - 1,)
     assert history.has_data
-    assert history._last_error is None
+    assert history.last_error is None
 
 
 def test_source_paths_preserve_station_parameter_identity() -> None:
@@ -521,7 +528,7 @@ async def test_prediction_feed_does_not_capture(monkeypatch) -> None:
     )
     await tide.update({})
     archive.assert_not_awaited()
-    assert tide._fetch_timestamp is not None
+    assert tide.fetch_timestamp is not None
 
 
 def _currents_feed() -> feeds.NwisCurrentFeed:
@@ -588,8 +595,8 @@ async def test_observational_currents_update_archives_by_utc_year(monkeypatch) -
     feed = _currents_feed()
     await feed.update({})
     pd.testing.assert_frame_equal(feed.values, _served(frame, feed.location_config))
-    assert feed._fetch_timestamp is not None
-    assert feed._next_fetch_after == feed._fetch_timestamp + feed.expiration_interval
+    assert feed.fetch_timestamp is not None
+    assert feed.next_fetch_after == feed.fetch_timestamp + feed.expiration_interval
     for year in (2025, 2026):
         stored = await store.read(
             f"archive/currents/nwis/03292494%3A72255/{year}.parquet"
@@ -599,7 +606,7 @@ async def test_observational_currents_update_archives_by_utc_year(monkeypatch) -
         assert len(rows) == 1
         assert rows["value"].iloc[0] == 1.5
         assert rows["retrieved_at"].iloc[0] == pd.Timestamp(
-            feed._fetch_timestamp, tz="UTC"
+            feed.fetch_timestamp, tz="UTC"
         )
 
 
@@ -616,9 +623,9 @@ async def test_currents_archive_failure_keeps_success_state(
     feed = _currents_feed()
     with caplog.at_level(logging.INFO):
         await feed.update({})
-    assert feed._last_error is None
-    assert feed._consecutive_failures == 0
-    assert feed._next_fetch_after == feed._fetch_timestamp + feed.expiration_interval
+    assert feed.last_error is None
+    assert feed.consecutive_failures == 0
+    assert feed.next_fetch_after == feed.fetch_timestamp + feed.expiration_interval
     pd.testing.assert_frame_equal(feed.values, _served(frame, feed.location_config))
     failures = [r for r in caplog.records if getattr(r, "operation", None) == "merge"]
     assert len(failures) == 1
@@ -645,4 +652,4 @@ async def test_prediction_currents_feed_does_not_capture(monkeypatch) -> None:
     )
     await currents.update({})
     archive.assert_not_awaited()
-    assert currents._fetch_timestamp is not None
+    assert currents.fetch_timestamp is not None

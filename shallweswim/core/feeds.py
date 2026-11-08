@@ -7,12 +7,13 @@ including temperature, tides, and currents from various sources like NOAA.
 # Standard library imports
 import abc
 import asyncio
+import dataclasses
 import datetime
 import logging
 import os
 import time
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 # Third-party imports
 import pandas as pd
@@ -53,6 +54,16 @@ from shallweswim.clients.cspf import CspfApi
 from shallweswim.clients.irish_lights import IrishLightsApi
 from shallweswim.clients.marine_institute import MarineInstituteApi
 from shallweswim.clients.nwis import NwisApi
+from shallweswim.core.feed_state import (
+    Failing,
+    FeedState,
+    Fetched,
+    Held,
+    Unfetched,
+    after_failure,
+    after_success,
+    is_due,
+)
 from shallweswim.types import DataSourceType
 from shallweswim.util import fps_to_knots, summarize_dataframe, utc_now
 
@@ -112,15 +123,6 @@ OBSERVATION_STALE_FOR = datetime.timedelta(hours=24)
 # concurrent reads so a long configured history does not open a read per year.
 ARCHIVE_HYDRATION_CONCURRENCY = 8
 
-FEED_RETRY_INTERVALS = (
-    datetime.timedelta(minutes=1),
-    datetime.timedelta(minutes=2),
-    datetime.timedelta(minutes=5),
-    datetime.timedelta(minutes=10),
-    datetime.timedelta(minutes=20),
-    datetime.timedelta(minutes=30),
-)
-
 
 def to_serving_index(frame: pd.DataFrame, timezone: datetime.tzinfo) -> pd.DataFrame:
     """Derive a feed's naive local serving index from a client frame.
@@ -165,12 +167,11 @@ class Feed(BaseModel, abc.ABC):
     processed, and cached. Feeds handle their own expiration logic and
     can be configured to refresh at different intervals.
 
-    Scheduling uses two timestamps with separate meanings:
-    _fetch_timestamp records the last successful data publish for age/health
-    checks, while _next_fetch_after gates the next refresh or retry attempt.
-    Successful updates schedule the normal refresh cadence, or stop refreshing
-    when expiration_interval is None. Failed attempts preserve existing data and
-    schedule retry backoff through _next_fetch_after.
+    The feed's lifecycle is one explicit value, `state` (see
+    `core/feed_state.py`): unfetched, held, fetched, or failing. `update()`
+    advances it through the pure transitions there, and `restore()` is the
+    only way code outside the class sets it. Every other property is derived
+    from it.
     """
 
     # Configuration for the location this feed is associated with
@@ -184,14 +185,8 @@ class Feed(BaseModel, abc.ABC):
     # not refresh automatically.
     expiration_interval: datetime.timedelta | None
 
-    # Private fields - not included in serialization but still validated
-    _fetch_timestamp: datetime.datetime | None = None  # When data was fetched (for age)
-    _next_fetch_after: datetime.datetime | None = (
-        None  # When to try again (for scheduling)
-    )
-    _data: pd.DataFrame | None = None
-    _last_error: Exception | None = None
-    _consecutive_failures: int = 0
+    # The feed's lifecycle; see core/feed_state.py.
+    _state: FeedState = Unfetched()
     # Archive rows this update's capture added and revised, or None when this
     # feed has not captured (no archive bucket, or no capture attempted this
     # update).
@@ -208,76 +203,119 @@ class Feed(BaseModel, abc.ABC):
     )
 
     @property
+    def state(self) -> FeedState:
+        """The feed's lifecycle state."""
+        return self._state
+
+    def restore(self, state: FeedState) -> None:
+        """Adopt a state decided outside the feed.
+
+        Schedule restoration (`update.restore_schedule`) adopts the state the
+        published manifest implies; tests use it to place a feed in a state.
+
+        Args:
+            state: The state to adopt.
+        """
+        self._state = state
+
+    @property
+    def _last_good(self) -> Fetched | None:
+        """The successful fetch whose frame this feed serves, if any."""
+        match self._state:
+            case Fetched():
+                return self._state
+            case Failing(last_good=last_good):
+                return last_good
+            case Unfetched() | Held():
+                return None
+            case _:
+                assert_never(self._state)
+
+    @property
+    def fetch_timestamp(self) -> datetime.datetime | None:
+        """Naive UTC instant of the served frame's fetch, if this feed has one."""
+        last_good = self._last_good
+        return None if last_good is None else last_good.fetched_at
+
+    @property
+    def next_fetch_after(self) -> datetime.datetime | None:
+        """Naive UTC instant of the next scheduled attempt, if one is scheduled.
+
+        None for a feed never attempted (it is due now) and for one that never
+        refreshes.
+        """
+        match self._state:
+            case Unfetched():
+                return None
+            case Held(due_at=due_at) | Fetched(due_at=due_at):
+                return due_at
+            case Failing(due_at=due_at):
+                return due_at
+            case _:
+                assert_never(self._state)
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Failed attempts since the last success, including restored ones."""
+        match self._state:
+            case Failing(failures=failures):
+                return failures
+            case Unfetched() | Held() | Fetched():
+                return 0
+            case _:
+                assert_never(self._state)
+
+    @property
+    def last_error(self) -> str | None:
+        """Message of the last failed attempt while the feed is failing."""
+        match self._state:
+            case Failing(error=error):
+                return error
+            case Unfetched() | Held() | Fetched():
+                return None
+            case _:
+                assert_never(self._state)
+
+    @property
+    def last_exception(self) -> Exception | None:
+        """The live exception of the last failure in this process, if any."""
+        match self._state:
+            case Failing(exception=exception):
+                return exception
+            case Unfetched() | Held() | Fetched():
+                return None
+            case _:
+                assert_never(self._state)
+
+    @property
     def age(self) -> datetime.timedelta | None:
         """Calculate the age of the data as a timedelta.
 
         Returns:
             Age as a timedelta, or None if data has not been fetched yet
         """
-        if not self._fetch_timestamp:
+        fetched_at = self.fetch_timestamp
+        if fetched_at is None:
             return None
-
         # All datetimes should be naive
-        now = utc_now()
-        return now - self._fetch_timestamp
+        return utc_now() - fetched_at
 
     @property
     def is_expired(self) -> bool:
-        """Check if the feed should attempt a new fetch.
-
-        Uses _next_fetch_after for scheduling. Feeds with expiration_interval=None
-        never refresh after a successful fetch, but failed attempts still schedule
-        retries via _next_fetch_after until the first successful fetch.
+        """Whether the feed is due for a fetch attempt now.
 
         Returns:
             True if we should attempt to fetch, False otherwise
         """
-        if self._next_fetch_after is not None:
-            return utc_now() > self._next_fetch_after
-        has_successful_never_expiring_data = (
-            self._fetch_timestamp is not None
-            and self._data is not None
-            and self.expiration_interval is None
-        )
-        return not has_successful_never_expiring_data
+        return is_due(self._state, utc_now())
 
     @property
     def seconds_until_next_fetch(self) -> float | None:
         """Seconds until the next scheduled fetch attempt."""
-        if self._next_fetch_after is None:
+        due_at = self.next_fetch_after
+        if due_at is None:
             return None
-        return max(0.0, (self._next_fetch_after - utc_now()).total_seconds())
-
-    def _failure_retry_delay(self) -> datetime.timedelta:
-        """Return retry delay for the current consecutive failure count.
-
-        The shared feed retry sequence starts quickly for transient upstream
-        failures, then backs off. If a feed has a normal refresh interval, the
-        retry delay never exceeds that interval; retries should not become less
-        frequent than the feed's ordinary refresh cadence.
-        """
-        retry_index = min(
-            self._consecutive_failures - 1,
-            len(FEED_RETRY_INTERVALS) - 1,
-        )
-        retry_delay = FEED_RETRY_INTERVALS[retry_index]
-        if self.expiration_interval is not None:
-            retry_delay = min(retry_delay, self.expiration_interval)
-        return retry_delay
-
-    def _schedule_after_success(self, now: datetime.datetime) -> None:
-        """Schedule the next fetch after a successful data publish."""
-        self._last_error = None
-        self._consecutive_failures = 0
-        if self.expiration_interval is None:
-            self._next_fetch_after = None
-        else:
-            self._next_fetch_after = now + self.expiration_interval
-
-    def _schedule_after_failure(self, now: datetime.datetime) -> None:
-        """Schedule the next fetch after a failed attempt."""
-        self._consecutive_failures += 1
-        self._next_fetch_after = now + self._failure_retry_delay()
+        return max(0.0, (due_at - utc_now()).total_seconds())
 
     @property
     def is_healthy(self) -> bool:
@@ -290,7 +328,7 @@ class Feed(BaseModel, abc.ABC):
             bool: True if the data is considered healthy, False otherwise.
         """
         # No data yet, definitely not healthy
-        if self._fetch_timestamp is None:
+        if self.fetch_timestamp is None:
             return False
 
         # No interval means it's always considered healthy (as it doesn't expire)
@@ -310,7 +348,7 @@ class Feed(BaseModel, abc.ABC):
         Returns:
             True if data has been published at least once, False otherwise
         """
-        return self._data is not None
+        return self._last_good is not None
 
     @property
     def archive_product(self) -> str:
@@ -345,9 +383,10 @@ class Feed(BaseModel, abc.ABC):
         Raises:
             ValueError: If data is not available
         """
-        if self._data is None:
+        last_good = self._last_good
+        if last_good is None:
             raise ValueError("Data not yet fetched")
-        return self._data
+        return last_good.frame
 
     def log(
         self,
@@ -390,8 +429,9 @@ class Feed(BaseModel, abc.ABC):
             A FeedStatus object containing information about the feed's status
         """
         data_summary: DataFrameSummary | None = None
-        if self._data is not None:
-            data_summary = summarize_dataframe(self._data)
+        last_good = self._last_good
+        if last_good is not None:
+            data_summary = summarize_dataframe(last_good.frame)
 
         # Get age as timedelta
         age_td = self.age
@@ -410,16 +450,16 @@ class Feed(BaseModel, abc.ABC):
         status_obj = FeedStatus(
             name=self.__class__.__name__,
             location=self.location_config.code,
-            fetch_timestamp=self._fetch_timestamp,  # Pass datetime object directly
-            next_fetch_after=self._next_fetch_after,
+            fetch_timestamp=self.fetch_timestamp,
+            next_fetch_after=self.next_fetch_after,
             age_seconds=age_sec,
             seconds_until_next_fetch=self.seconds_until_next_fetch,
-            consecutive_failures=self._consecutive_failures,
+            consecutive_failures=self.consecutive_failures,
             is_expired=self.is_expired,
             is_healthy=self.is_healthy,
             expiration_seconds=expiration_sec,
             data_summary=data_summary,  # Pass the summary object directly
-            error=str(self._last_error) if self._last_error else None,
+            error=self.last_error,
         )
 
         return status_obj
@@ -431,10 +471,10 @@ class Feed(BaseModel, abc.ABC):
     ) -> None:
         """Update the data from this feed if it is expired.
 
-        On success, publish the new data, reset failure state, update
-        _fetch_timestamp for age tracking, and schedule the normal refresh
-        cadence. On failure, keep any existing data, increment consecutive
-        failure state, and schedule a bounded retry through _next_fetch_after.
+        On success the feed becomes fetched with the new frame, due again one
+        interval later. On failure it becomes failing: it keeps any frame this
+        process fetched, its failure count climbs from the previous state's,
+        and its next attempt falls due one step up the retry ladder.
 
         StationUnavailableError is handled gracefully - the feed schedules its next
         attempt and doesn't propagate the error. Other errors are re-raised.
@@ -444,7 +484,7 @@ class Feed(BaseModel, abc.ABC):
             feed_name: Semantic feed key for structured events. Direct diagnostic
                 callers may omit it and receive the concrete class name instead.
         """
-        if not self.is_expired:
+        if not is_due(self._state, utc_now()):
             self.log(
                 f"Skipping update for non-expired {self.__class__.__name__}",
                 logging.DEBUG,
@@ -469,10 +509,8 @@ class Feed(BaseModel, abc.ABC):
 
             df = self._remove_outliers(df)
 
-            self._data = df
             now = utc_now()
-            self._fetch_timestamp = now  # Track when data was fetched (for age)
-            self._schedule_after_success(now)
+            self._state = after_success(self._state, df, now, self.expiration_interval)
             fields = self._update_event_fields(feed_name, "success", started_at)
             fields["record_count"] = len(df)
             self.log(
@@ -511,8 +549,9 @@ class Feed(BaseModel, abc.ABC):
                 logging.WARNING,
                 extra=self._update_event_fields(feed_name, "unavailable", started_at),
             )
-            self._last_error = e
-            self._schedule_after_failure(utc_now())
+            self._state = after_failure(
+                self._state, e, utc_now(), self.expiration_interval
+            )
             # Don't raise - scheduled retry preserves existing data.
         except Exception as e:
             # Unexpected error - log at ERROR (triggers GCP alerts)
@@ -521,8 +560,9 @@ class Feed(BaseModel, abc.ABC):
                 logging.ERROR,
                 extra=self._update_event_fields(feed_name, "failed", started_at),
             )
-            self._last_error = e
-            self._schedule_after_failure(utc_now())
+            self._state = after_failure(
+                self._state, e, utc_now(), self.expiration_interval
+            )
             raise
 
     async def _capture_observations(
@@ -1658,6 +1698,25 @@ class NwisCurrentFeed(CurrentsFeed):
         # --- End Processing --- #
 
 
+@dataclasses.dataclass(frozen=True)
+class HydrationResult:
+    """What one historical temperature refresh found, replaced whole each time.
+
+    Attributes:
+        required_years: The configured year range the refresh served.
+        fetched_years: Years the top-up capture fetched from the provider.
+        available_years: Required years the archive held, in order.
+        failed_years: Year-to-error map from the top-up capture.
+        frames: The served frame of each available year.
+    """
+
+    required_years: tuple[int, ...]
+    fetched_years: tuple[int, ...]
+    available_years: tuple[int, ...]
+    failed_years: dict[int, str]
+    frames: dict[int, pd.DataFrame]
+
+
 class HistoricalTempsFeed(CompositeFeed):
     """Feed for historical temperature data across multiple years.
 
@@ -1673,13 +1732,10 @@ class HistoricalTempsFeed(CompositeFeed):
     end_year: int
     interval: Literal["h", "6-min"] = "h"
     clients: dict[str, BaseApiClient] = {}  # Add clients dict parameter
-    _last_required_years: tuple[int, ...] = ()
-    _last_fetched_years: tuple[int, ...] = ()
-    _last_available_years: tuple[int, ...] = ()
-    _last_failed_years: dict[int, str] = {}
-    # The years the published frame was built from. Every refresh hydrates the
-    # whole range, so this is replaced whole rather than accumulated.
-    _year_cache: dict[int, pd.DataFrame] = {}
+    # The last refresh's year diagnostics and frames, or None before the first.
+    # Every refresh hydrates the whole range, so it is replaced whole rather
+    # than accumulated, and its years always agree with its frames.
+    _hydration: HydrationResult | None = None
 
     @property
     def data_model(self) -> type[DataFrameModel]:
@@ -1687,44 +1743,60 @@ class HistoricalTempsFeed(CompositeFeed):
         return df_models.WaterTempDataModel  # type: ignore[return-value]
 
     @property
+    def hydration(self) -> HydrationResult | None:
+        """The last refresh's result, or None before the first refresh."""
+        return self._hydration
+
+    def restore_hydration(self, hydration: HydrationResult | None) -> None:
+        """Adopt a refresh result decided outside the feed, as tests do.
+
+        Args:
+            hydration: The result to adopt.
+        """
+        self._hydration = hydration
+
+    @property
     def last_required_years(self) -> tuple[int, ...]:
         """Years the last historical temperature refresh required."""
-        return self._last_required_years
+        return () if self._hydration is None else self._hydration.required_years
 
     @property
     def last_successful_years(self) -> tuple[int, ...]:
         """Years the archive held on the last refresh; kept for compatibility."""
-        return self._last_available_years
+        return self.last_available_years
 
     @property
     def last_fetched_years(self) -> tuple[int, ...]:
         """Years the last refresh's top-up capture fetched from the provider."""
-        return self._last_fetched_years
+        return () if self._hydration is None else self._hydration.fetched_years
 
     @property
     def last_available_years(self) -> tuple[int, ...]:
         """Required years the archive held on the last refresh."""
-        return self._last_available_years
+        return () if self._hydration is None else self._hydration.available_years
 
     @property
     def last_failed_years(self) -> dict[int, str]:
         """Year-to-error map from the last refresh's top-up capture."""
-        return dict(self._last_failed_years)
+        return {} if self._hydration is None else dict(self._hydration.failed_years)
 
     @property
     def status(self) -> FeedStatus:
         """Get feed status with year-level historical temperature diagnostics."""
-        required_years = self._last_required_years or self._required_years()
-        available_years = self._last_available_years
+        hydration = self._hydration
+        required_years = (
+            self._required_years() if hydration is None else hydration.required_years
+        )
+        available_years = self.last_available_years
         missing_years = tuple(
             year for year in required_years if year not in available_years
         )
         historical_temp_status = HistoricalTempStatus(
             required_years=list(required_years),
             available_years=list(available_years),
-            cached_years=sorted(self._year_cache),
+            cached_years=[] if hydration is None else sorted(hydration.frames),
             missing_years=list(missing_years),
-            fetched_years=list(self._last_fetched_years),
+            fetched_years=list(self.last_fetched_years),
             failed_years=self.last_failed_years,
         )
         return super().status.model_copy(
@@ -1797,27 +1869,29 @@ class HistoricalTempsFeed(CompositeFeed):
                 configured range, which is this feed's only failure.
         """
         required_years = self._required_years()
-        self._last_required_years = required_years
-        self._last_fetched_years = ()
-        self._last_available_years = ()
-        self._last_failed_years = {}
-
-        await self._top_up_current_year(clients, required_years)
+        fetched_years, failed_years = await self._top_up_current_year(
+            clients, required_years
+        )
         hydrated = await self._hydrate_from_archive(required_years)
 
-        self._last_available_years = tuple(sorted(hydrated))
+        self._hydration = HydrationResult(
+            required_years=required_years,
+            fetched_years=fetched_years,
+            available_years=tuple(sorted(hydrated)),
+            failed_years=failed_years,
+            frames=hydrated,
+        )
         if not hydrated:
             raise StationUnavailableError(
                 "Historical temperature archive holds none of the required "
                 f"years: {list(required_years)}"
             )
 
-        self._year_cache = hydrated
         return self._combine_feeds([hydrated[year] for year in sorted(hydrated)])
 
     async def _top_up_current_year(
         self, clients: dict[str, BaseApiClient], required_years: tuple[int, ...]
-    ) -> None:
+    ) -> tuple[tuple[int, ...], dict[int, str]]:
         """Fetch the current year from the provider and merge it into the archive.
 
         This is a capture only, so its failure is isolated exactly as any
@@ -1837,37 +1911,38 @@ class HistoricalTempsFeed(CompositeFeed):
             clients: Provider API clients keyed by provider name.
             required_years: The complete configured historical year range; a
                 range that ended before this year has nothing to top up.
+
+        Returns:
+            The years fetched from the provider, and a year-to-error map of
+            the fetch that failed.
         """
         year = self._current_historical_year()
         if year not in required_years:
-            return
+            return (), {}
         feed = self._year_feed(year, clients)
         try:
             frame = await feed._fetch(clients=clients)
         except StationUnavailableError as error:
-            self._last_failed_years = {year: f"{error.__class__.__name__}: {error}"}
             self.log(
                 f"Historical temperature top-up found no data for {year}: {error}",
                 logging.WARNING,
             )
-            return
+            return (), {year: f"{error.__class__.__name__}: {error}"}
         except RetryableClientError as error:
             # A provider outage after the client's retries. The client has
             # already logged the exhausted request at ERROR, and the next
             # top-up refetches the whole year, so a missed one loses nothing.
-            self._last_failed_years = {year: f"{error.__class__.__name__}: {error}"}
             self.log(
                 f"Historical temperature top-up failed for {year}: {error}",
                 logging.WARNING,
             )
-            return
+            return (), {year: f"{error.__class__.__name__}: {error}"}
         except Exception as error:
-            self._last_failed_years = {year: f"{error.__class__.__name__}: {error}"}
             self.log(
                 f"Historical temperature top-up failed for {year}: {error}",
                 logging.ERROR,
             )
-            return
+            return (), {year: f"{error.__class__.__name__}: {error}"}
 
         await self._capture_observations(
             frame,
@@ -1877,7 +1952,7 @@ class HistoricalTempsFeed(CompositeFeed):
             unit=TEMPERATURE_UNIT,
             product=feed.archive_product,
         )
-        self._last_fetched_years = (year,)
+        return (year,), {}
 
     async def _hydrate_from_archive(
         self, required_years: tuple[int, ...]

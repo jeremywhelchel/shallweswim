@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from shallweswim.archive.store import MemoryObjectStore
+from shallweswim.core import feed_state
 from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.scripts.compare_snapshot import (
@@ -42,6 +43,7 @@ from shallweswim.types import (
 )
 from tests.conftest import TEST_CONFIG_FULL
 from tests.snapshot_fixtures import (
+    FETCHED,
     feed_failure,
     feed_metadata,
     live_temps_frame,
@@ -91,7 +93,15 @@ def _clear_feed(manager: LocationDataManager, feed_name: FeedName) -> None:
     """Make a seeded manager look like a location whose fetch failed."""
     feed = manager._feeds[feed_name]
     assert feed is not None
-    feed._data = None
+    feed.restore(
+        feed_state.Failing(
+            last_good=None,
+            failures=1,
+            error="station returned no data",
+            exception=None,
+            due_at=FETCHED + datetime.timedelta(minutes=1),
+        )
+    )
 
 
 def _outcomes(comparison: LocationComparison) -> dict[FeedName, FeedOutcome]:

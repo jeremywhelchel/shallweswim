@@ -105,9 +105,9 @@ def _make_live_temps(now: datetime.datetime) -> pd.DataFrame:
 def _loaded_feed(data: pd.DataFrame) -> MagicMock:
     """Create a minimal loaded feed object for LocationDataManager tests."""
     feed = MagicMock()
-    feed._data = data
+    feed.has_data = True
     feed.values = data
-    feed._fetch_timestamp = utc_now()
+    feed.fetch_timestamp = utc_now()
     feed.is_expired = False
     return feed
 

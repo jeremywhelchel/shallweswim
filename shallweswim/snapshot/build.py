@@ -1,8 +1,9 @@
 """Build a location's in-memory snapshot from its data manager."""
 
 import datetime
+from typing import assert_never
 
-from shallweswim.core import feeds
+from shallweswim.core import feed_state, feeds
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.snapshot.model import (
     FeedFailure,
@@ -29,39 +30,39 @@ def _as_utc(timestamp: datetime.datetime) -> datetime.datetime:
 def is_held(feed: feeds.Feed) -> bool:
     """Whether the run left this feed on the generation it was restored from.
 
-    A held feed holds no data in this process, carries a scheduled fetch time,
-    and has recorded no failure. In a bounded run that is exactly a feed whose
-    schedule `capture.restore_schedule` restored and whose `update()` then did
-    nothing because the feed was not yet due: a feed that has never attempted a
-    fetch in this process can only have a scheduled time from restoration, a
-    successful attempt leaves data, and a failed one leaves a failure count.
-    The run summary counts a held feed as published, because the generation it
-    was restored from keeps serving its frame.
+    A feed the run did not attempt is held: one restored as not yet due
+    (`Held`), and one the cycle never reached (`Unfetched`). Either way the run
+    learned nothing about it, so the base entry is carried unchanged. The run
+    summary counts a held feed as published, because the generation it was
+    restored from keeps serving its frame.
 
     Args:
         feed: A configured feed after the run's serving cycle.
 
     Returns:
-        True if the feed was not due and was never attempted this run.
+        True if the run did not attempt the feed.
     """
-    return (
-        not feed.has_data
-        and feed._next_fetch_after is not None
-        and feed._fetch_timestamp is None
-        and feed._consecutive_failures == 0
-    )
+    match feed.state:
+        case feed_state.Unfetched() | feed_state.Held():
+            return True
+        case feed_state.Fetched() | feed_state.Failing():
+            return False
+        case _:
+            assert_never(feed.state)
 
 
 def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
     """Capture the serving state a manager currently holds.
 
-    Every feed configured for the location is reported exactly once: one that
-    holds data with its served frame and status metadata, one the run did not
-    fetch because it was not due as a hold, and one that was due and produced
-    nothing with only what this run learned about the failure, so manifest
-    assembly can carry the last published entry forward in either case. Feeds
-    that are not configured for the location are absent. Every generated plot
-    is published with the fetch timestamp of the feed it was drawn from.
+    Every feed configured for the location is reported exactly once, by its
+    state after the cycle: one that holds a frame (fetched, or failing with a
+    frame fetched earlier in this process) with its served frame and status
+    metadata; one the run did not attempt, whether not due or never reached, as
+    a hold; and one failing with no frame as a failure carrying its own failure
+    count, error, and retry time, so manifest assembly can carry the last
+    published entry forward in either case. Feeds that are not configured for
+    the location are absent. Every generated plot is published with the fetch
+    timestamp of the feed it was drawn from.
 
     Args:
         manager: The location's data manager.
@@ -88,23 +89,24 @@ def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
         if feed is None:
             continue
         feed_status = status.feeds[feed_name]
-        if not manager.has_feed_data(feed_name):
-            if is_held(feed):
+        match feed.state:
+            case feed_state.Unfetched() | feed_state.Held():
                 snapshot_holds[feed_name] = FeedHold(
                     source_identity=feed.feed_config.citation_key
                 )
                 continue
-            snapshot_failures[feed_name] = FeedFailure(
-                source_identity=feed.feed_config.citation_key,
-                consecutive_failures=feed_status.consecutive_failures,
-                last_error=feed_status.error,
-                next_fetch_after=(
-                    None
-                    if feed_status.next_fetch_after is None
-                    else _as_utc(feed_status.next_fetch_after)
-                ),
-            )
-            continue
+            case feed_state.Failing(last_good=None) as failing:
+                snapshot_failures[feed_name] = FeedFailure(
+                    source_identity=feed.feed_config.citation_key,
+                    consecutive_failures=failing.failures,
+                    last_error=failing.error,
+                    next_fetch_after=_as_utc(failing.due_at),
+                )
+                continue
+            case feed_state.Fetched() | feed_state.Failing():
+                pass
+            case _:
+                assert_never(feed.state)
         assert feed_status.fetch_timestamp is not None
         frame = manager.get_feed_values(feed_name)
         snapshot_feeds[feed_name] = FeedSnapshot(

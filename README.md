@@ -855,6 +855,8 @@ GitHub Actions workflows automatically verify the following on every push:
   freshness, and frontend Playwright browser tests pass
 - **Browser Tests**: Python Playwright browser tests pass against the Jinja
   frontend and the built React/FastAPI stack
+- **Terraform**: the monitoring module is formatted and valid, and its
+  mock-provider test passes (infra/monitoring/README.md)
 
 Additionally, a separate integration test workflow runs daily to ensure compatibility with external APIs.
 

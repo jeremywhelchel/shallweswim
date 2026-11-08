@@ -11,6 +11,12 @@
     "title": "Capture job has stopped running",
     "action": "Check the job's executions and whether its scheduler job is paused, then run the job by hand to see the failure."
   },
+  "snapshot_publish_heartbeat": {
+    "policy": "Snapshot publish heartbeat",
+    "urgency": "Act now",
+    "title": "No snapshot published",
+    "action": "Read the latest run summaries and their publish events; a failed publish names its error. If the capture job heartbeat is open too, the job is not running; follow that policy instead."
+  },
   "request_5xx": {
     "policy": "Request 5xx",
     "urgency": "Act today",

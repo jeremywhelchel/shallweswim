@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import assert_never
 
 from shallweswim import config as config_lib
+from shallweswim import events
 from shallweswim.snapshot.load import LoadedSnapshot, load_generation, read_pointer
 from shallweswim.snapshot.manager import SnapshotLocationManager
 from shallweswim.snapshot.model import CurrentPointer, SupersededManifest
@@ -273,7 +274,7 @@ class SnapshotState:
             f"[snapshot] loaded generation {manifest.generation_id}"
             f" ({objects_read} objects, {age_seconds}s behind)",
             extra=_event(
-                "success",
+                events.OUTCOME_SUCCESS,
                 started,
                 generation_id=manifest.generation_id,
                 age_seconds=age_seconds,
@@ -370,7 +371,7 @@ def _log_failure(
         severity,
         message,
         extra=_event(
-            "failed",
+            events.OUTCOME_FAILED,
             started,
             generation_id=generation_id,
             age_seconds=None,
@@ -397,8 +398,8 @@ def _event(
     freshness event does for a feed that is absent.
     """
     fields: dict[str, object] = {
-        "component": "snapshot",
-        "operation": "load",
+        "component": events.COMPONENT_SNAPSHOT,
+        "operation": events.OPERATION_LOAD,
         "outcome": outcome,
         "generation_id": generation_id,
         "duration_ms": max(0, round((time.monotonic() - started) * 1000)),

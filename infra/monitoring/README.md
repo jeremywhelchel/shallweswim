@@ -97,15 +97,25 @@ mock Google provider to execute a plan without credentials, state, or GCP:
 terraform -chdir=infra/monitoring test
 ```
 
+The `Terraform` workflow (`.github/workflows/terraform.yml`) runs `fmt -check`,
+`init -backend=false`, `validate`, and this test on every push and pull
+request, with no credentials.
+
 This test pins service and job scoping, bounded label counts, numeric
-extractors, the capture job policies' resource scope and heartbeat window, the
-snapshot load lag policy's resource scope and threshold, the dashboard
-ownership marker, the per-feed snapshot freshness thresholds, and the
-dashboard's fifteen tiles, including the two MQL `sum_from` data sets. It
-cannot emulate Cloud Logging ingestion.
+extractors, the slow live feed metric and its latency policy, the repeated
+feed failures window and grouping, the capture job policies' resource scope
+and heartbeat window, the feed and plot policies' and tiles' job scope, the
+snapshot load lag and load failure policies' scope and thresholds, the live
+plot latency threshold, the promoted policies' channels, subjects, and paging
+label, the shadow publish heartbeat's empty channels, shadow label, window,
+and outcomes, the freshness, application error, request 5xx, uptime, and
+archive read gap filters, the dashboard ownership marker, and the
+dashboard's fifteen tiles, including the two MQL `sum_from` data sets. It cannot emulate Cloud Logging ingestion. The
+names it cannot see, the `jsonPayload` fields and values the filters match,
+are held to the application by `tests/test_log_event_contract.py`.
 
 Review the plan before every apply. The module owns the nineteen log-based
-metrics, the dashboard, and the twelve alert policies listed in
+metrics, the dashboard, the uptime check, and the alert policies listed in
 MONITORING.md; it does not change pre-Terraform monitoring.
 
 An apply that creates a log-based metric and, in the same run, alert policies
@@ -133,9 +143,11 @@ command line from `SHALLWESWIM_ALERT_NOTIFICATION_CHANNELS` in `.env` and
 never committed. The value is a JSON list of channel resource names on one
 line, and every plan and apply adds
 `-var="notification_channel_ids=$SHALLWESWIM_ALERT_NOTIFICATION_CHANNELS"`.
-List the channels with `gcloud beta monitoring channels list`. With the
-variable empty, a plan shows every promoted policy losing its channels: do
-not apply such a plan.
+List the channels with `gcloud beta monitoring channels list`.
+`notification_channel_ids` is required and its validation demands at least
+one channel, so a plan with the environment variable unset or holding an
+empty list is refused, and no apply can strip every promoted policy of its
+channels.
 
 ## Apply and integration-test
 
@@ -154,7 +166,8 @@ the proposed API operations. The GCP integration test is a controlled apply:
 3. Verify the nineteen metrics appear with bounded labels and the dashboard
    charts populate after several minutes.
 4. Compare metric counts with a Cloud Logging query over the same interval.
-5. Confirm the policies have no notification channels before applying them.
+5. Confirm that only promoted policies have notification channels before
+   applying them.
 
 Use `terraform plan` afterward to verify an empty plan and detect drift. Remove
 test resources only with an explicitly reviewed `terraform destroy` plan.

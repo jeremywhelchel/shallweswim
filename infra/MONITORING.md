@@ -105,13 +105,15 @@ label as "success or failed" although the outcome set gained `blocked` and
 
 ## Alert policies
 
-Thirteen policies concern the application, all Terraform's, in
-`monitoring/alert_policies.tf` and `monitoring/uptime.tf`, and all thirteen
-notify the project's channels (`mode=paging`).
+The policies below concern the application, all Terraform's, in
+`monitoring/alert_policies.tf` and `monitoring/uptime.tf`. Every one
+notifies the project's channels (`mode=paging`) except a policy still in
+shadow, which the table marks: it opens incidents and notifies nobody
+(`mode=shadow`, `[Shadow]` in its display name).
 
-Why they all page: each threshold was first run for forty hours of the
-ten-minute cadence with no channel attached, and none fired except the load
-lag policy at the cutover itself, which was a real gap. A page that turns out
+Why the promoted ones page: each threshold was first run for forty hours of
+the ten-minute cadence with no channel attached, and none fired except the
+load lag policy at the cutover itself, which was a real gap. A page that turns out
 to be an operator's own deploy is acceptable, because it is easy to
 attribute; a policy that pages nobody catches nothing. A new policy starts
 without channels and is promoted the same way (monitoring/README.md).
@@ -124,6 +126,7 @@ operator's environment, so no address is in the repository.
 | Policy | Resource | Condition | Severity |
 | --- | --- | --- | --- |
 | Capture job heartbeat | job | no `updater_runs` sample with outcome `success` or `partial` for 30 minutes, three missed runs; a partial run still proves the job ran | CRITICAL |
+| Snapshot publish heartbeat (shadow) | job | no `snapshot_publishes` sample with outcome `success` or `unchanged` for 30 minutes, three runs; the heartbeat's window, so one failed publish that the next run recovers opens nothing. It catches a job that runs but publishes nothing, which the run heartbeat cannot see, since a run whose publish fails still reports success or partial | CRITICAL |
 | Archive merge failures | job | any `archive_merges` with outcome `failed` in a one-hour window, per source | WARNING |
 | Snapshot feed stale | job | a freshness event with outcome `stale`: the job's own verdict that a carried frame is older than that feed's interval plus fifteen minutes, so no threshold lives here; one notification when a location's feed goes stale, then at most every twelve hours, because carried data is not something to act on hourly | WARNING |
 | Snapshot load lag | service | a load event with `age_seconds` above 1800, three cadences; catches an instance whose refresh path is stuck, not a job that stopped publishing | WARNING |
@@ -151,9 +154,10 @@ up to the next bucket edge, so a normal 10,800-second historical hold read as
 about 16,000 seconds and paged on every hold. The events carry the exact
 values, so the comparisons are exact; the distributions stay for the
 dashboard, where the rounding is visible but harmless. The counters are
-exact and their policies use them. The heartbeat is an absence condition,
-and an absence condition evaluates only a metric that has produced data, so
-its silence means nothing until `updater_runs` has samples.
+exact and their policies use them. The two heartbeats are absence
+conditions, and an absence condition evaluates only a metric that has
+produced data, so their silence means nothing until `updater_runs` and
+`snapshot_publishes` have samples.
 
 Only the two snapshot load policies watch the service resource, because
 loading is the web servers' work. Everything else is the job's: it is the
@@ -199,6 +203,7 @@ together.
 | --- | --- | --- |
 | Homepage uptime failure | Act now | Check the service's status and serving revision, then its request log. Revert the last deploy if it started there. |
 | Capture job heartbeat | Act now | Check the job's executions and whether its scheduler job is paused, then run the job by hand to see the failure. |
+| Snapshot publish heartbeat | Act now | Read the latest run summaries and their publish events; a failed publish names its error. If the capture job heartbeat is open too, the job is not running; follow that policy instead. |
 | Request 5xx | Act today | Read the request log for the URL and traceback. This is a defect. |
 | Application error | Act today | Read the matched entry and fix the defect it names. A feed's failed update never reaches this policy. |
 | Plot generation failure | Act today | Read the plot event. The last good plot stays up; a failure that repeats for one location is a defect in that plot's data handling. |
@@ -366,7 +371,7 @@ gcloud logging read \
 
 ## Applying changes
 
-The metrics, the dashboard, the uptime check, and the thirteen policies are
+The metrics, the dashboard, the uptime check, and the alert policies are
 applied from `monitoring/` with a dedicated Terraform identity;
 [monitoring/README.md](monitoring/README.md) is the how-to,
 including the state bucket, impersonation, the plan and apply commands, the

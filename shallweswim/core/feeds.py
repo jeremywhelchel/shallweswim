@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict
 # Local imports
 from shallweswim import config as config_lib
 from shallweswim import dataframe_models as df_models
-from shallweswim import harmonic_tides
+from shallweswim import events, harmonic_tides
 from shallweswim.api_types import DataFrameSummary, FeedStatus, HistoricalTempStatus
 from shallweswim.archive.capture import CaptureResult, capture_observations
 from shallweswim.archive.hydrate import hydrate_year
@@ -414,8 +414,8 @@ class Feed(BaseModel, abc.ABC):
     ) -> dict[str, object]:
         """Return bounded fields for one completed feed update attempt."""
         return {
-            "component": "updater",
-            "operation": "feed_update",
+            "component": events.COMPONENT_UPDATER,
+            "operation": events.OPERATION_FEED_UPDATE,
             "location": self.location_config.code,
             "feed": feed_name.value
             if feed_name is not None
@@ -515,7 +515,9 @@ class Feed(BaseModel, abc.ABC):
 
             now = utc_now()
             self._state = after_success(self._state, df, now, self.expiration_interval)
-            fields = self._update_event_fields(feed_name, "success", started_at)
+            fields = self._update_event_fields(
+                feed_name, events.OUTCOME_SUCCESS, started_at
+            )
             fields["record_count"] = len(df)
             self.log(
                 f"Feed update succeeded for {self.__class__.__name__}",
@@ -562,7 +564,9 @@ class Feed(BaseModel, abc.ABC):
             self.log(
                 f"Feed update failed for {self.__class__.__name__}: {e}",
                 logging.ERROR,
-                extra=self._update_event_fields(feed_name, "failed", started_at),
+                extra=self._update_event_fields(
+                    feed_name, events.OUTCOME_FAILED, started_at
+                ),
             )
             self._state = after_failure(
                 self._state, e, utc_now(), self.expiration_interval
@@ -617,10 +621,10 @@ class Feed(BaseModel, abc.ABC):
                 f"Archive capture failed: {error}",
                 logging.ERROR,
                 extra={
-                    "component": "archive",
-                    "operation": "merge",
+                    "component": events.COMPONENT_ARCHIVE,
+                    "operation": events.OPERATION_MERGE,
                     "source_identity": self.feed_config.citation_key,
-                    "outcome": "failed",
+                    "outcome": events.OUTCOME_FAILED,
                     "duration_ms": max(
                         0, round((time.monotonic() - started_at) * 1000)
                     ),
@@ -2046,11 +2050,11 @@ class HistoricalTempsFeed(CompositeFeed):
         # year absent or unreadable is a defect, and the policy on this event
         # pages on anything but success.
         if len(hydrated) == len(required_years):
-            outcome = "success"
+            outcome = events.OUTCOME_SUCCESS
         elif hydrated:
-            outcome = "partial"
+            outcome = events.OUTCOME_PARTIAL
         else:
-            outcome = "failed"
+            outcome = events.OUTCOME_FAILED
         message = f"Archive read served years {sorted(hydrated)}"
         if absent_years:
             message += f"; years {absent_years} are absent from the archive"
@@ -2058,10 +2062,10 @@ class HistoricalTempsFeed(CompositeFeed):
             message += f"; years {failed_years} could not be read"
         self.log(
             message,
-            logging.INFO if outcome == "success" else logging.WARNING,
+            logging.INFO if outcome == events.OUTCOME_SUCCESS else logging.WARNING,
             extra={
-                "component": "archive",
-                "operation": "hydrate",
+                "component": events.COMPONENT_ARCHIVE,
+                "operation": events.OPERATION_HYDRATE,
                 "location": self.location_config.code,
                 # This class is the historical temperature feed, so its event
                 # carries that feed name rather than the class name.

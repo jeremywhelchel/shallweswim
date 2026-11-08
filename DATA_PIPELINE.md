@@ -306,9 +306,13 @@ with no `state`, does not parse. A failed feed's carried entry becomes
 Every reader learns a manifest's version first, from the header fields every
 version carries (`schema_version`, `generation_id`, `published_at`), before
 the strict parse (`SnapshotStore.read_manifest`). A change to the manifest
-contract bumps `SCHEMA_VERSION` and is a cutover, not a migration: a manifest
-an older version wrote is superseded (`SupersededManifest`), and nothing
-reads its entries.
+contract bumps `SCHEMA_VERSION`; a unit test holds a manifest covering every
+entry state and optional field to a golden JSON file per version
+(`tests/data/manifest_v<N>.json`), so a wire shape change arriving through a
+reused API type or a new feed or plot name fails until the version is bumped
+and a new golden recorded; a version's golden never changes.
+The bump is a cutover, not a migration: a manifest an older version wrote is
+superseded (`SupersededManifest`), and nothing reads its entries.
 
 - The job restores no schedule from it, so every feed fetches as on an empty
   store, and publishes with no base generation, so nothing is carried forward;

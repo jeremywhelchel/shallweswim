@@ -2,11 +2,13 @@
 
 import datetime
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from shallweswim.api_types import HistoricalTempStatus
+from shallweswim.core import plot_jobs
 from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
@@ -216,3 +218,127 @@ def test_generation_id_rejects_nonportable_run_ids(run_id: str) -> None:
 def test_generation_id_rejects_naive_publication_time() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         generation_id(PUBLISHED_AT.replace(tzinfo=None), "run-1")
+
+
+# The manifest's wire shape each schema version was released with, one golden
+# file per version. The model reuses API types and keys on the feed and plot
+# enums, so a field added to one of those changes the stored JSON with no edit
+# here; the store refuses a newer version and parses an older one as
+# superseded, so a shape change without a version bump is read wrongly by one
+# side of a deploy.
+GOLDEN_DIR = Path(__file__).parent / "data"
+
+
+def _golden_path(version: int) -> Path:
+    return GOLDEN_DIR / f"manifest_v{version}.json"
+
+
+def _wire_shape_manifest() -> Manifest:
+    """A manifest exercising every union branch with every optional field set.
+
+    Each feed name and plot name appears, both feed entry states appear, and
+    a fetched and a failing entry each carry historical diagnostics.
+    """
+    fetched = datetime.datetime(2026, 9, 13, 14, 0, 1, 250000, tzinfo=datetime.UTC)
+    next_fetch = datetime.datetime(2026, 9, 13, 14, 10, 0, tzinfo=datetime.UTC)
+    historical = HistoricalTempStatus(
+        required_years=[2024, 2025, 2026],
+        available_years=[2024, 2025],
+        cached_years=[2024, 2025],
+        missing_years=[2026],
+        fetched_years=[2025],
+        failed_years={2026: "timeout"},
+    )
+
+    def fetched_entry(name: str, **fields: object) -> FetchedFeedObject:
+        return FetchedFeedObject.model_validate(
+            {
+                "key": f"published/objects/sha256-{name}.parquet",
+                "size_bytes": 1234,
+                "source_identity": f"coops:{name}:8518750",
+                "fetch_timestamp": fetched,
+                "next_fetch_after": next_fetch,
+                "expiration_seconds": 600.0,
+                "record_count": 240,
+                "timezone": "US/Eastern",
+                "historical": None,
+                **fields,
+            }
+        )
+
+    def failing_entry(name: str, **fields: object) -> FailingFeedObject:
+        return FailingFeedObject.model_validate(
+            {
+                "key": f"published/objects/sha256-{name}.parquet",
+                "size_bytes": 4321,
+                "source_identity": f"coops:{name}:8518750",
+                "fetch_timestamp": fetched,
+                "next_fetch_after": next_fetch,
+                "expiration_seconds": 10800.0,
+                "record_count": 87600,
+                "timezone": "US/Eastern",
+                "historical": None,
+                "consecutive_failures": 2,
+                "last_error": "Station unavailable",
+                **fields,
+            }
+        )
+
+    plots = {
+        plot_name: PlotObject(
+            key=f"published/objects/sha256-{plot_name.value}.svg",
+            size_bytes=99,
+            feed=plot_jobs.PLOT_SOURCE_FEEDS[plot_name],
+            feed_fetch_timestamp=fetched,
+        )
+        for plot_name in PlotName
+    }
+    return Manifest(
+        schema_version=SCHEMA_VERSION,
+        generation_id="20260913T140509Z-run-1",
+        published_at=PUBLISHED_AT,
+        previous_generation_id="20260913T130509Z-run-0",
+        locations={
+            "nyc": LocationManifest(
+                feeds={
+                    FeedName.TIDES: fetched_entry("tides"),
+                    FeedName.CURRENTS: failing_entry("currents"),
+                    FeedName.LIVE_TEMPS: fetched_entry("live"),
+                    FeedName.HISTORIC_TEMPS: failing_entry(
+                        "historic", historical=historical
+                    ),
+                },
+                plots=plots,
+            ),
+            "sdf": LocationManifest(
+                feeds={
+                    FeedName.HISTORIC_TEMPS: fetched_entry(
+                        "historic-sdf", historical=historical
+                    ),
+                },
+                plots={},
+            ),
+        },
+    )
+
+
+def test_every_feed_and_plot_name_is_in_the_wire_shape_manifest() -> None:
+    nyc = _wire_shape_manifest().locations["nyc"]
+    assert set(nyc.feeds) == set(FeedName)
+    assert set(nyc.plots) == set(PlotName)
+
+
+def test_manifest_wire_shape_matches_the_golden_for_its_version() -> None:
+    path = _golden_path(SCHEMA_VERSION)
+    message = (
+        f"the manifest wire shape changed ({path.name}); if intended, bump "
+        "SCHEMA_VERSION and re-record the golden for the new version; never "
+        "update the golden under the same version (DATA_PIPELINE.md, "
+        '"What a manifest carries")'
+    )
+    assert path.exists(), message
+    golden_text = path.read_text()
+    fixture = _wire_shape_manifest()
+
+    assert json.loads(fixture.model_dump_json()) == json.loads(golden_text), message
+    assert Manifest.model_validate_json(golden_text) == fixture, message

@@ -23,13 +23,18 @@ def _responses() -> dict[str, dict[str, str]]:
 
 
 def _terraform_policies() -> dict[str, str]:
-    """Return each alert policy's display name by its Terraform resource name."""
+    """Return each alert policy's name by its Terraform resource name.
+
+    The name is the display name without its `[Terraform]` marker and the
+    `[Shadow]` marker of a policy not yet promoted, so promotion changes no
+    response or table row.
+    """
     policies: dict[str, str] = {}
     for path in MONITORING.glob("*.tf"):
         policies.update(
             re.findall(
                 r'resource "google_monitoring_alert_policy" "(\w+)" \{\s+'
-                r'display_name\s+= "\[Terraform\] ([^"]+)"',
+                r'display_name\s+= "\[Terraform\] (?:\[Shadow\] )?([^"]+)"',
                 path.read_text(),
             )
         )

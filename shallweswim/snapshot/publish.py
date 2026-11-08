@@ -33,6 +33,7 @@ import logging
 import time
 from typing import assert_never
 
+from shallweswim import events
 from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import HEALTH_CHECK_BUFFER, FeedName, PlotName
 from shallweswim.snapshot.model import (
@@ -53,19 +54,6 @@ from shallweswim.snapshot.model import (
 )
 from shallweswim.snapshot.serialize import frame_to_parquet
 from shallweswim.snapshot.store import PromotionConflictError, SnapshotStore, object_key
-
-# Bounded outcomes of the per-feed freshness event: the run fetched the feed,
-# the feed was not due so the manifest keeps its entry unchanged, the manifest
-# carries the last published entry of a failed or unreached feed forward, or the feed is
-# configured with nothing to serve.
-FRESHNESS_SUCCESS = "success"
-FRESHNESS_HELD = "held"
-FRESHNESS_CARRIED = "carried"
-# A carried feed whose served frame is older than its own interval plus the
-# health buffer, the rule /api/status applies. The verdict is the job's, from
-# the feed's own interval, so the one alert policy on it needs no thresholds.
-FRESHNESS_STALE = "stale"
-FRESHNESS_ABSENT = "absent"
 
 # The fields a failed feed's own failure replaces on the base entry it keeps.
 _REPLACED_ON_FAILURE = {
@@ -97,8 +85,8 @@ class PublishResult:
 
 def _event_fields(result: PublishResult, run_id: str) -> dict[str, object]:
     return {
-        "component": "snapshot",
-        "operation": "publish",
+        "component": events.COMPONENT_SNAPSHOT,
+        "operation": events.OPERATION_PUBLISH,
         "outcome": result.outcome,
         "duration_ms": result.duration_ms,
         "record_count": result.objects_written,
@@ -241,29 +229,29 @@ def _log_freshness(
             age_seconds = int((now - feed_object.fetch_timestamp).total_seconds())
             hold = built.holds.get(feed_name)
             if feed_name in built.feeds:
-                outcome = FRESHNESS_SUCCESS
+                outcome = events.FRESHNESS_SUCCESS
             elif (
                 hold is not None
                 and hold.result is FeedRunResult.HELD
                 and not isinstance(feed_object, FailingFeedObject)
             ):
-                outcome = FRESHNESS_HELD
+                outcome = events.FRESHNESS_HELD
             elif (
                 feed_object.expiration_seconds is not None
                 and age_seconds
                 > feed_object.expiration_seconds + HEALTH_CHECK_BUFFER.total_seconds()
             ):
-                outcome = FRESHNESS_STALE
+                outcome = events.FRESHNESS_STALE
             else:
-                outcome = FRESHNESS_CARRIED
+                outcome = events.FRESHNESS_CARRIED
             logging.log(
                 logging.WARNING
-                if outcome in (FRESHNESS_CARRIED, FRESHNESS_STALE)
+                if outcome in (events.FRESHNESS_CARRIED, events.FRESHNESS_STALE)
                 else logging.INFO,
                 f"[{code}] {feed_name} freshness {outcome} (age {age_seconds}s)",
                 extra={
-                    "component": "snapshot",
-                    "operation": "freshness",
+                    "component": events.COMPONENT_SNAPSHOT,
+                    "operation": events.OPERATION_FRESHNESS,
                     "location": code,
                     "feed": feed_name,
                     "outcome": outcome,
@@ -274,13 +262,13 @@ def _log_freshness(
             if feed_name in location.feeds:
                 continue
             logging.warning(
-                f"[{code}] {feed_name} freshness {FRESHNESS_ABSENT}",
+                f"[{code}] {feed_name} freshness {events.FRESHNESS_ABSENT}",
                 extra={
-                    "component": "snapshot",
-                    "operation": "freshness",
+                    "component": events.COMPONENT_SNAPSHOT,
+                    "operation": events.OPERATION_FRESHNESS,
                     "location": code,
                     "feed": feed_name,
-                    "outcome": FRESHNESS_ABSENT,
+                    "outcome": events.FRESHNESS_ABSENT,
                 },
             )
 
@@ -372,7 +360,7 @@ async def publish(
             and current_manifest.locations == manifest.locations
         ):
             result = PublishResult(
-                "unchanged",
+                events.OUTCOME_UNCHANGED,
                 new_generation_id,
                 0,
                 len(objects),
@@ -403,7 +391,7 @@ async def publish(
             )
         except PromotionConflictError as error:
             result = PublishResult(
-                "failed",
+                events.OUTCOME_FAILED,
                 new_generation_id,
                 objects_written,
                 objects_reused,
@@ -420,7 +408,7 @@ async def publish(
             return result
 
         result = PublishResult(
-            "success",
+            events.OUTCOME_SUCCESS,
             new_generation_id,
             objects_written,
             objects_reused,
@@ -435,7 +423,13 @@ async def publish(
         return result
     except Exception as error:
         result = PublishResult(
-            "failed", new_generation_id, 0, 0, 0, _duration_ms(started_at), str(error)
+            events.OUTCOME_FAILED,
+            new_generation_id,
+            0,
+            0,
+            0,
+            _duration_ms(started_at),
+            str(error),
         )
         logging.error(
             "Snapshot publish failed for generation %s: %s",

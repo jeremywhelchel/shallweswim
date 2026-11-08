@@ -78,4 +78,4 @@ Nothing changes the manifest schema, so no cutover procedure applies.
 
 ## Status
 
-Slice 1 landed. Slice 2 in progress. Slices 3 to 5 not started.
+Slices 1 and 2 landed. Slice 3 in progress. Slices 4 and 5 not started.

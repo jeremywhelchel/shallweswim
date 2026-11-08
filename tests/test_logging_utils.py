@@ -146,14 +146,6 @@ def test_invalid_log_format_fails_fast() -> None:
         _create_handler("xml")
 
 
+@pytest.mark.usefixtures("restored_root_logger")
 def test_setup_logging_returns_validated_selected_format() -> None:
-    root_logger = logging.getLogger()
-    original_handlers = root_logger.handlers.copy()
-    original_filters = root_logger.filters.copy()
-    original_level = root_logger.level
-    try:
-        assert setup_logging("console") == "console"
-    finally:
-        root_logger.handlers = original_handlers
-        root_logger.filters = original_filters
-        root_logger.setLevel(original_level)
+    assert setup_logging("console") == "console"

@@ -9,6 +9,12 @@ locals {
     managed_by = "terraform"
     mode       = "paging"
   }
+  # A policy not yet promoted opens incidents and notifies nobody
+  # (README.md "Promoting an alert policy").
+  shadow_alert_labels = {
+    managed_by = "terraform"
+    mode       = "shadow"
+  }
 
   # What each policy asks of the operator, carried by its notification: the
   # subject leads with the urgency so an inbox triages itself, and the body
@@ -301,6 +307,47 @@ resource "google_monitoring_alert_policy" "capture_job_heartbeat" {
 
     condition_absent {
       filter   = "metric.type = \"${local.metric_prefix}/${google_logging_metric.updater_runs.name}\" AND ${local.cloud_run_job_resource_filter} AND metric.label.outcome = one_of(\"success\", \"partial\")"
+      duration = "1800s"
+
+      aggregations {
+        alignment_period     = "600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+}
+
+# The heartbeat proves the job runs, not that it publishes: a run whose
+# publish fails or is skipped still reports success or partial. This watches
+# the generation itself, so a store or publish fault that leaves the site
+# serving an aging generation opens an incident.
+resource "google_monitoring_alert_policy" "snapshot_publish_heartbeat" {
+  display_name          = "[Terraform] [Shadow] Snapshot publish heartbeat"
+  combiner              = "OR"
+  enabled               = true
+  notification_channels = []
+  severity              = "CRITICAL"
+  user_labels           = local.shadow_alert_labels
+
+  documentation {
+    subject   = local.alert_subject.snapshot_publish_heartbeat
+    mime_type = "text/markdown"
+    content = join("\n\n", [
+      "The ten-minute capture job published no generation, and found none it could leave unchanged, for 30 minutes, which is three runs. The window is the capture job heartbeat's: one failed publish, such as a promotion conflict with an overlapping run, recovers on the next run and does not open an incident, and three in a row do. The web servers keep serving the last generation they loaded, so the site is aging silently. When the heartbeat is open too the job is not running at all; otherwise the runs' publish events say why nothing was published (MONITORING.md \"Log queries\"). The condition evaluates only once the publish counter has data.",
+      local.alert_guidance.snapshot_publish_heartbeat,
+    ])
+  }
+
+  conditions {
+    display_name = "No published or unchanged snapshot in 30m"
+
+    condition_absent {
+      filter   = "metric.type = \"${local.metric_prefix}/${google_logging_metric.snapshot_publishes.name}\" AND ${local.cloud_run_job_resource_filter} AND metric.label.outcome = one_of(\"success\", \"unchanged\")"
       duration = "1800s"
 
       aggregations {

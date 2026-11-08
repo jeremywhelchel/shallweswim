@@ -13,6 +13,7 @@ shallweswim/
 ├── web.py               # Web service entry point, web UI routes, templates
 ├── update.py            # One-shot bounded observation capture job entry point
 ├── local.py             # Local entry point: job cycle plus web app, one process
+├── events.py            # Structured log event values that monitoring filters match
 ├── archive/             # Observation schemas, conditional stores, and merge writer
 ├── snapshot/            # Serving snapshot model, Parquet/SVG objects, manifests, publisher, generation collector, incremental loader, read-only manager, web serving state
 ├── api/                 # API layer
@@ -363,7 +364,11 @@ Two error types for data availability, at different layers:
 - Each unit of pipeline work emits one structured completion event, named by
   `component` and `operation`, with `outcome` from a short set;
   DATA_PIPELINE.md defines the pipeline's events and infra/MONITORING.md
-  maps each to the metrics built on it. Request starts and
+  maps each to the metrics built on it. Every component, operation, and
+  outcome value a monitoring filter matches is a constant in `events.py`,
+  used at the emit site; `tests/test_log_event_contract.py` fails when the
+  Terraform matches a value not there or a field not in `STRUCTURED_FIELDS`,
+  and when an emit site writes one of those values as a literal. Request starts and
   provider-specific details remain DEBUG diagnostics rather than routine
   INFO events.
 - An ERROR that restates a feed's failed update carries the fields that say

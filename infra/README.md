@@ -329,6 +329,10 @@ gcloud scheduler jobs create http shallweswim-capture-hourly \
   --attempt-deadline=180s
 ```
 
+This command is the schedule's only record, and the job's `JOB_CADENCE`, the
+heartbeat windows, and the load lag threshold assume it; a unit test holds
+the `--schedule` above to `JOB_CADENCE`, so change them together.
+
 The `:run` endpoint returns as soon as the execution is created, so the attempt
 deadline covers only that API call and is unrelated to the job's 1200-second
 task timeout; do not raise it to cover the run. (The equivalent v2 endpoint,

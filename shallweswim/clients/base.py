@@ -67,6 +67,8 @@ from typing import Any, TypeVar
 import aiohttp
 import tenacity
 
+from shallweswim import events
+
 
 class BaseClientError(Exception):
     """Base exception for all client-related errors.
@@ -301,9 +303,9 @@ class BaseApiClient:
                 level=logging.ERROR,
                 location_code=location_code,
                 extra={
-                    "component": "client",
+                    "component": events.COMPONENT_CLIENT,
                     "location": location_code,
-                    "outcome": "failed",
+                    "outcome": events.OUTCOME_FAILED,
                 },
             )
             raise  # Re-raise the final RetryableClientError

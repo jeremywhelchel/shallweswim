@@ -1,0 +1,35 @@
+name: Terraform
+# Check the monitoring module and run its mock-provider test on pushes, PRs,
+# and manual dispatches. No credentials: init skips the state backend and the
+# test plans against a mock Google provider.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  monitoring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    name: Check and test the monitoring module
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.1"
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform -chdir=infra/monitoring fmt -check
+
+      - name: Initialize without a backend
+        run: terraform -chdir=infra/monitoring init -backend=false -input=false
+
+      - name: Validate
+        run: terraform -chdir=infra/monitoring validate
+
+      - name: Run the mock-provider test
+        run: terraform -chdir=infra/monitoring test

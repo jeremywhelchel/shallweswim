@@ -4,17 +4,29 @@ The job is also the only snapshot publisher, so the publish switch and the
 archive read bucket it needs belong to the job manifest alone. The service gets
 one bucket variable, the read-only snapshot bucket it serves every request
 from, and the job never gets that one.
+
+The manifests also carry names and settings other parts of the deployment
+assume: the log format the metrics parse, the resource names the monitoring
+module filters on, and the schedule the job's cadence mirrors.
 """
 
+import datetime
 import re
 from pathlib import Path
 
+import pytest
+import yaml
+
+from shallweswim.logging_utils import LOG_FORMAT_ENV_VAR
 from shallweswim.snapshot.store import SNAPSHOT_READ_BUCKET_ENV_VAR
+from shallweswim.update import JOB_CADENCE
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_YAML = (ROOT / "infra" / "service.yaml").read_text()
 CAPTURE_JOB_YAML = (ROOT / "infra" / "capture-job.yaml").read_text()
 CLOUDBUILD_YAML = (ROOT / "infra" / "cloudbuild.yaml").read_text()
+INFRA_README = (ROOT / "infra" / "README.md").read_text()
+MONITORING_VARIABLES = (ROOT / "infra" / "monitoring" / "variables.tf").read_text()
 
 ARCHIVE_BUCKET_VAR = "SHALLWESWIM_ARCHIVE_BUCKET"
 ARCHIVE_READ_BUCKET_VAR = "SHALLWESWIM_ARCHIVE_READ_BUCKET"
@@ -128,3 +140,51 @@ def test_cloudbuild_replaces_the_capture_job() -> None:
     """Every service deploy also replaces the job from the same build."""
     assert "capture-job.yaml" in CLOUDBUILD_YAML
     assert "gcloud run jobs replace" in CLOUDBUILD_YAML
+
+
+def _metadata_name(manifest: str) -> str:
+    name = yaml.safe_load(manifest)["metadata"]["name"]
+    assert isinstance(name, str)
+    return name
+
+
+def _terraform_default(variable: str) -> str:
+    match = re.search(
+        rf'variable "{variable}" \{{[^}}]*?default\s*=\s*"([^"]+)"',
+        MONITORING_VARIABLES,
+    )
+    assert match is not None
+    return match.group(1)
+
+
+@pytest.mark.parametrize("manifest", [SERVICE_YAML, CAPTURE_JOB_YAML])
+def test_both_manifests_emit_json_logs(manifest: str) -> None:
+    """The log-based metrics parse jsonPayload, which only the JSON format writes."""
+    assert re.search(
+        rf"name: {LOG_FORMAT_ENV_VAR}\s+value: json\s*$", manifest, re.MULTILINE
+    )
+
+
+@pytest.mark.parametrize(
+    ("variable", "manifest"),
+    [("service_name", SERVICE_YAML), ("job_name", CAPTURE_JOB_YAML)],
+)
+def test_monitoring_filters_on_the_deployed_resource_names(
+    variable: str, manifest: str
+) -> None:
+    """Every metric and policy filters on these names; a mismatch matches nothing."""
+    assert _terraform_default(variable) == _metadata_name(manifest)
+
+
+def test_the_documented_schedule_is_the_job_cadence() -> None:
+    """The scheduler job is created by the command in infra/README.md alone.
+
+    That command is the schedule's only record, so it is the source of truth;
+    the heartbeat windows, the load lag threshold, and the retry ladder all
+    assume JOB_CADENCE.
+    """
+    schedules = re.findall(r'--schedule="([^"]+)"', INFRA_README)
+    assert len(schedules) == 1
+    match = re.fullmatch(r"\*/(\d+) \* \* \* \*", schedules[0])
+    assert match is not None, schedules[0]
+    assert datetime.timedelta(minutes=int(match.group(1))) == JOB_CADENCE

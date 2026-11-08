@@ -51,7 +51,7 @@ from concurrent.futures import Executor, ProcessPoolExecutor
 import aiohttp
 
 from shallweswim import config as config_lib
-from shallweswim import logging_utils
+from shallweswim import events, logging_utils
 from shallweswim.archive.capture import CaptureResult
 from shallweswim.archive.store import object_store
 from shallweswim.clients import create_api_clients
@@ -91,14 +91,14 @@ ARCHIVE_READ_BUCKET_ENV_VAR = "SHALLWESWIM_ARCHIVE_READ_BUCKET"
 # capture heartbeat metric and its alerts select the capture name, so a
 # backfill, which runs by hand and archives decades in one pass, must never
 # report itself as one.
-CAPTURE_OPERATION = "run"
+CAPTURE_OPERATION = events.OPERATION_RUN
 BACKFILL_OPERATION = "backfill"
 
 # Levels the run summary is logged at, by outcome.
 SUMMARY_LEVELS = {
-    "success": logging.INFO,
-    "partial": logging.WARNING,
-    "failed": logging.ERROR,
+    events.OUTCOME_SUCCESS: logging.INFO,
+    events.OUTCOME_PARTIAL: logging.WARNING,
+    events.OUTCOME_FAILED: logging.ERROR,
 }
 
 # Feeds whose observations belong in the archive. Tide feeds are predictions and
@@ -123,10 +123,10 @@ def run_outcome(published: int, attempted: int) -> str:
         success.
     """
     if published == attempted:
-        return "success"
+        return events.OUTCOME_SUCCESS
     if published > 0:
-        return "partial"
-    return "failed"
+        return events.OUTCOME_PARTIAL
+    return events.OUTCOME_FAILED
 
 
 def _archivable_feeds(
@@ -387,10 +387,10 @@ async def serve_location(manager: LocationDataManager) -> None:
                 extra=None
                 if failed_feed is None
                 else {
-                    "component": "updater",
+                    "component": events.COMPONENT_UPDATER,
                     "location": manager.config.code,
                     "feed": failed_feed.value,
-                    "outcome": "failed",
+                    "outcome": events.OUTCOME_FAILED,
                 },
             )
 
@@ -512,7 +512,7 @@ async def publish_locations(
             for manager in managers
         }
     )
-    outcome = "failed"
+    outcome = events.OUTCOME_FAILED
     try:
         result = await publish(
             store,
@@ -557,7 +557,7 @@ def _summary_fields(
         Approved structured logging fields for the summary event.
     """
     return {
-        "component": "updater",
+        "component": events.COMPONENT_UPDATER,
         "operation": operation,
         "outcome": outcome,
         "duration_ms": max(0, round((time.monotonic() - started_at) * 1000)),
@@ -630,7 +630,9 @@ async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
     except Exception as error:
         logging.error(
             f"Capture run failed: {error}",
-            extra=_summary_fields("failed", started_at, record_count, run_id, archived),
+            extra=_summary_fields(
+                events.OUTCOME_FAILED, started_at, record_count, run_id, archived
+            ),
         )
         return 1
 
@@ -640,7 +642,7 @@ async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
         f"{publish_note}",
         extra=_summary_fields(outcome, started_at, record_count, run_id, archived),
     )
-    return 0 if outcome != "failed" else 1
+    return 0 if outcome != events.OUTCOME_FAILED else 1
 
 
 async def _run_backfill(
@@ -679,7 +681,7 @@ async def _run_backfill(
         logging.error(
             f"Backfill run failed: {error}",
             extra=_summary_fields(
-                "failed",
+                events.OUTCOME_FAILED,
                 started_at,
                 0,
                 run_id,
@@ -697,9 +699,9 @@ async def _run_backfill(
     # A walk that ended in an error archived the years it reached, and the
     # other locations finished, so the run is partial rather than failed.
     outcome = (
-        "partial"
+        events.OUTCOME_PARTIAL
         if any(walk.stop is backfill.BackfillStop.ERROR for walk in walks)
-        else "success"
+        else events.OUTCOME_SUCCESS
     )
     detail = "; ".join(walk.summary() for walk in walks) or "no sources to walk"
     logging.log(

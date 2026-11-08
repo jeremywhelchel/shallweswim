@@ -325,6 +325,21 @@ run "monitoring_plan" {
 
   assert {
     condition = alltrue([
+      startswith(google_monitoring_alert_policy.snapshot_publish_heartbeat.display_name, "[Terraform] [Shadow] "),
+      length(google_monitoring_alert_policy.snapshot_publish_heartbeat.notification_channels) == 0,
+      google_monitoring_alert_policy.snapshot_publish_heartbeat.user_labels.mode == "shadow",
+      startswith(google_monitoring_alert_policy.snapshot_publish_heartbeat.documentation[0].subject, "["),
+      strcontains(google_monitoring_alert_policy.snapshot_publish_heartbeat.documentation[0].content, "Playbook: infra/MONITORING.md"),
+      google_monitoring_alert_policy.snapshot_publish_heartbeat.conditions[0].condition_absent[0].duration == "1800s",
+      strcontains(google_monitoring_alert_policy.snapshot_publish_heartbeat.conditions[0].condition_absent[0].filter, google_logging_metric.snapshot_publishes.name),
+      strcontains(google_monitoring_alert_policy.snapshot_publish_heartbeat.conditions[0].condition_absent[0].filter, "metric.label.outcome = one_of(\"success\", \"unchanged\")"),
+      strcontains(google_monitoring_alert_policy.snapshot_publish_heartbeat.conditions[0].condition_absent[0].filter, "resource.type = \"cloud_run_job\""),
+    ])
+    error_message = "The publish heartbeat stays in shadow, with no channels, until promoted, and watches the job's published or unchanged generations over the capture heartbeat's 30 minute window."
+  }
+
+  assert {
+    condition = alltrue([
       strcontains(google_monitoring_alert_policy.snapshot_feed_stale.conditions[0].condition_matched_log[0].filter, "jsonPayload.operation=\"freshness\""),
       strcontains(google_monitoring_alert_policy.snapshot_feed_stale.conditions[0].condition_matched_log[0].filter, "jsonPayload.outcome=\"stale\""),
       google_monitoring_alert_policy.snapshot_feed_stale.alert_strategy[0].notification_rate_limit[0].period == "43200s",
@@ -365,4 +380,15 @@ run "monitoring_plan" {
     ])
     error_message = "The archive read gap policy must match every historical read that served fewer years than configured."
   }
+}
+
+run "empty_notification_channels_refused" {
+  command = plan
+
+  variables {
+    project_id               = "test-project"
+    notification_channel_ids = []
+  }
+
+  expect_failures = [var.notification_channel_ids]
 }

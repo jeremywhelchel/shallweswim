@@ -8,6 +8,7 @@ from io import BytesIO
 
 import pandas as pd
 
+from shallweswim import events
 from shallweswim.archive.observations import (
     COOPS_HOURLY_PRODUCT,
     COOPS_SIX_MINUTE_PRODUCT,
@@ -188,8 +189,8 @@ def _event_fields(
     observed_at: str | None = None,
 ) -> dict[str, object]:
     fields: dict[str, object] = {
-        "component": "archive",
-        "operation": "merge",
+        "component": events.COMPONENT_ARCHIVE,
+        "operation": events.OPERATION_MERGE,
         "source_identity": source_identity,
         "outcome": result.outcome,
         "duration_ms": max(0, round((time.monotonic() - started_at) * 1000)),
@@ -235,7 +236,7 @@ async def merge_observations(
             # is a caller defect. Rejecting it keeps stored partitions unique.
             raise ValueError("incoming observations must have unique observed_at")
         if validated_incoming.empty:
-            result = MergeResult("unchanged", 0, 0, 0, 0, 0, 0)
+            result = MergeResult(events.OUTCOME_UNCHANGED, 0, 0, 0, 0, 0, 0)
             logging.info(
                 "Archive merge had no observations for %s",
                 source_identity,
@@ -264,7 +265,7 @@ async def merge_observations(
                 # Nothing new and nothing revised, so the stored bytes already
                 # express this fetch and rewriting them would only churn.
                 result = MergeResult(
-                    "unchanged",
+                    events.OUTCOME_UNCHANGED,
                     record_count,
                     attempt_count,
                     incoming_count,
@@ -294,7 +295,7 @@ async def merge_observations(
                 continue
 
             result = MergeResult(
-                "success",
+                events.OUTCOME_SUCCESS,
                 record_count,
                 attempt_count,
                 incoming_count,
@@ -327,7 +328,7 @@ async def merge_observations(
             error,
             extra=_event_fields(
                 MergeResult(
-                    "failed",
+                    events.OUTCOME_FAILED,
                     record_count,
                     attempt_count,
                     incoming_count,

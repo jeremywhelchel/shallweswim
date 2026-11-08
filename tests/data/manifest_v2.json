@@ -1,0 +1,147 @@
+{
+  "generation_id": "20260913T140509Z-run-1",
+  "locations": {
+    "nyc": {
+      "feeds": {
+        "currents": {
+          "consecutive_failures": 2,
+          "expiration_seconds": 10800.0,
+          "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "historical": null,
+          "key": "published/objects/sha256-currents.parquet",
+          "last_error": "Station unavailable",
+          "next_fetch_after": "2026-09-13T14:10:00Z",
+          "record_count": 87600,
+          "size_bytes": 4321,
+          "source_identity": "coops:currents:8518750",
+          "state": "failing",
+          "timezone": "US/Eastern"
+        },
+        "historic_temps": {
+          "consecutive_failures": 2,
+          "expiration_seconds": 10800.0,
+          "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "historical": {
+            "available_years": [
+              2024,
+              2025
+            ],
+            "cached_years": [
+              2024,
+              2025
+            ],
+            "failed_years": {
+              "2026": "timeout"
+            },
+            "fetched_years": [
+              2025
+            ],
+            "missing_years": [
+              2026
+            ],
+            "required_years": [
+              2024,
+              2025,
+              2026
+            ]
+          },
+          "key": "published/objects/sha256-historic.parquet",
+          "last_error": "Station unavailable",
+          "next_fetch_after": "2026-09-13T14:10:00Z",
+          "record_count": 87600,
+          "size_bytes": 4321,
+          "source_identity": "coops:historic:8518750",
+          "state": "failing",
+          "timezone": "US/Eastern"
+        },
+        "live_temps": {
+          "expiration_seconds": 600.0,
+          "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "historical": null,
+          "key": "published/objects/sha256-live.parquet",
+          "next_fetch_after": "2026-09-13T14:10:00Z",
+          "record_count": 240,
+          "size_bytes": 1234,
+          "source_identity": "coops:live:8518750",
+          "state": "fetched",
+          "timezone": "US/Eastern"
+        },
+        "tides": {
+          "expiration_seconds": 600.0,
+          "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "historical": null,
+          "key": "published/objects/sha256-tides.parquet",
+          "next_fetch_after": "2026-09-13T14:10:00Z",
+          "record_count": 240,
+          "size_bytes": 1234,
+          "source_identity": "coops:tides:8518750",
+          "state": "fetched",
+          "timezone": "US/Eastern"
+        }
+      },
+      "plots": {
+        "historic_temps_12mo": {
+          "feed": "historic_temps",
+          "feed_fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "key": "published/objects/sha256-historic_temps_12mo.svg",
+          "size_bytes": 99
+        },
+        "historic_temps_2mo": {
+          "feed": "historic_temps",
+          "feed_fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "key": "published/objects/sha256-historic_temps_2mo.svg",
+          "size_bytes": 99
+        },
+        "live_temps": {
+          "feed": "live_temps",
+          "feed_fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "key": "published/objects/sha256-live_temps.svg",
+          "size_bytes": 99
+        }
+      }
+    },
+    "sdf": {
+      "feeds": {
+        "historic_temps": {
+          "expiration_seconds": 600.0,
+          "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
+          "historical": {
+            "available_years": [
+              2024,
+              2025
+            ],
+            "cached_years": [
+              2024,
+              2025
+            ],
+            "failed_years": {
+              "2026": "timeout"
+            },
+            "fetched_years": [
+              2025
+            ],
+            "missing_years": [
+              2026
+            ],
+            "required_years": [
+              2024,
+              2025,
+              2026
+            ]
+          },
+          "key": "published/objects/sha256-historic-sdf.parquet",
+          "next_fetch_after": "2026-09-13T14:10:00Z",
+          "record_count": 240,
+          "size_bytes": 1234,
+          "source_identity": "coops:historic-sdf:8518750",
+          "state": "fetched",
+          "timezone": "US/Eastern"
+        }
+      },
+      "plots": {}
+    }
+  },
+  "previous_generation_id": "20260913T130509Z-run-0",
+  "published_at": "2026-09-13T14:05:09Z",
+  "schema_version": 2
+}

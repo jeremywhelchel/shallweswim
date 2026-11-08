@@ -5,6 +5,7 @@ as well as shared test fixtures including fake location configs for deterministi
 """
 
 # Standard library imports
+import logging
 import os
 from collections.abc import Iterator
 
@@ -178,6 +179,25 @@ def isolate_store_variables() -> Iterator[None]:
     yield
     for name in OPERATOR_BUCKET_ENV_VARS:
         os.environ.pop(name, None)
+
+
+@pytest.fixture
+def restored_root_logger() -> Iterator[None]:
+    """Restore the root logger's handlers, filters, and level after the test.
+
+    `setup_logging` replaces the root logger's configuration, which would
+    otherwise outlive the test that called it.
+    """
+    root_logger = logging.getLogger()
+    handlers = root_logger.handlers.copy()
+    filters = root_logger.filters.copy()
+    level = root_logger.level
+    try:
+        yield
+    finally:
+        root_logger.handlers = handlers
+        root_logger.filters = filters
+        root_logger.setLevel(level)
 
 
 def pytest_collection_modifyitems(

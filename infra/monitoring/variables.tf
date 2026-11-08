@@ -22,10 +22,16 @@ variable "notification_channel_ids" {
     carry the addresses; this module only references them by id, and the ids are
     passed on the plan command line from the operator's environment
     (SHALLWESWIM_ALERT_NOTIFICATION_CHANNELS) so nothing personal enters the
-    repository. Empty means no promoted policy notifies anyone.
+    repository. The variable is required and must name at least one channel,
+    so a plan with the environment variable unset or empty is refused instead
+    of un-paging every promoted policy.
   EOT
   type        = list(string)
-  default     = []
+
+  validation {
+    condition     = length(var.notification_channel_ids) > 0
+    error_message = "Pass at least one notification channel (SHALLWESWIM_ALERT_NOTIFICATION_CHANNELS); an empty list would leave every promoted policy notifying nobody."
+  }
 }
 
 variable "site_host" {

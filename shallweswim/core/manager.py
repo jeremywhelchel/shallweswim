@@ -18,7 +18,7 @@ from typing import Any, assert_never
 # Third-party imports
 import pandas as pd
 
-from shallweswim import api_types
+from shallweswim import api_types, events
 
 # Local imports
 from shallweswim import config as config_lib
@@ -478,8 +478,8 @@ class LocationDataManager:
 
         for feed_name, job in self._pending_plot_jobs().items():
             event_fields: dict[str, object] = {
-                "component": "plot",
-                "operation": "plot_generation",
+                "component": events.COMPONENT_PLOT,
+                "operation": events.OPERATION_PLOT_GENERATION,
                 "location": self.config.code,
                 "feed": feed_name.value,
                 # Submit-to-harvest availability latency intentionally includes
@@ -498,13 +498,13 @@ class LocationDataManager:
                     self.log(
                         f"Plot generation failed for {feed_name}: {e}",
                         level=logging.ERROR,
-                        extra={**event_fields, "outcome": "failed"},
+                        extra={**event_fields, "outcome": events.OUTCOME_FAILED},
                     )
                     continue
                 self._plot_jobs[feed_name] = plot_jobs.succeeded(job, plots)
                 self.log(
                     f"Plot generation succeeded for {feed_name}.",
-                    extra={**event_fields, "outcome": "success"},
+                    extra={**event_fields, "outcome": events.OUTCOME_SUCCESS},
                 )
             elif plot_jobs.is_abandoned(job, now, hard_timeout):
                 self._plot_jobs[feed_name] = plot_jobs.failed(job, now, self._cycle)
@@ -512,7 +512,7 @@ class LocationDataManager:
                     f"Plot worker for {feed_name} stuck for "
                     f">{PLOT_HARD_TIMEOUT}s, abandoning",
                     level=logging.ERROR,
-                    extra={**event_fields, "outcome": "failed"},
+                    extra={**event_fields, "outcome": events.OUTCOME_FAILED},
                 )
 
     def _pending_plot_jobs(self) -> dict[feeds.FeedName, plot_jobs.Pending]:
@@ -660,13 +660,9 @@ class LocationDataManager:
         """
         loop = asyncio.get_running_loop()
         self._cycle += 1
-        # Update each feed (feed.update() is a no-op if not expired)
-        for feed_name in (
-            feeds.FEED_TIDES,
-            feeds.FEED_CURRENTS,
-            feeds.FEED_LIVE_TEMPS,
-            feeds.FEED_HISTORIC_TEMPS,
-        ):
+        # Update each feed in declaration order, so a new feed name cannot be
+        # left out of the cycle (feed.update() is a no-op if not expired).
+        for feed_name in feeds.FeedName:
             await updater.update_dataset(self._feeds, self.clients, feed_name)
 
         self._precompute_tide_predictions()

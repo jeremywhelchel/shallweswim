@@ -61,6 +61,7 @@ import datetime
 import logging
 import time
 
+from shallweswim import events
 from shallweswim.snapshot.model import Manifest, SupersededManifest
 from shallweswim.snapshot.store import CURRENT_KEY, SnapshotStore
 
@@ -95,8 +96,8 @@ class GcResult:
 
 def _event_fields(result: GcResult) -> dict[str, object]:
     return {
-        "component": "snapshot",
-        "operation": "gc",
+        "component": events.COMPONENT_SNAPSHOT,
+        "operation": events.OPERATION_GC,
         "outcome": result.outcome,
         "duration_ms": result.duration_ms,
         "record_count": result.objects_deleted,

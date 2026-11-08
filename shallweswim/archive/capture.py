@@ -7,6 +7,7 @@ import logging
 
 import pandas as pd
 
+from shallweswim import events
 from shallweswim.archive.merge import merge_observations
 from shallweswim.archive.observations import (
     normalize_observations,
@@ -54,7 +55,7 @@ def _partitions(
             normalized.conflicting_dropped,
             source_identity,
             extra={
-                "component": "archive",
+                "component": events.COMPONENT_ARCHIVE,
                 "operation": "normalize",
                 "source_identity": source_identity,
                 "outcome": "conflict_dropped",

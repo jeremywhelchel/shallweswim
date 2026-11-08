@@ -435,7 +435,7 @@ resource "google_monitoring_alert_policy" "application_errors" {
     display_name = "Any application ERROR"
 
     condition_matched_log {
-      filter = "((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${var.service_name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${var.job_name}\")) AND severity>=ERROR AND NOT logName:\"run.googleapis.com%2Frequests\" AND NOT (jsonPayload.outcome=\"failed\" AND ((jsonPayload.component=\"updater\" AND jsonPayload.feed:*) OR jsonPayload.component=\"client\"))"
+      filter = "((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${var.service_name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${var.job_name}\")) AND severity>=ERROR AND NOT logName:\"run.googleapis.com%2Frequests\" AND NOT logName:\"cloudaudit.googleapis.com\" AND NOT (jsonPayload.outcome=\"failed\" AND ((jsonPayload.component=\"updater\" AND jsonPayload.feed:*) OR jsonPayload.component=\"client\"))"
 
       label_extractors = {
         component = "EXTRACT(jsonPayload.component)"

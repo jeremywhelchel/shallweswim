@@ -336,6 +336,7 @@ run "monitoring_plan" {
     condition = alltrue([
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "severity>=ERROR"),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT logName:\"run.googleapis.com%2Frequests\""),
+      strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT logName:\"cloudaudit.googleapis.com\""),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT (jsonPayload.outcome=\"failed\" AND ((jsonPayload.component=\"updater\" AND jsonPayload.feed:*) OR jsonPayload.component=\"client\"))"),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "resource.labels.job_name=\"shallweswim-capture\""),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "resource.labels.service_name=\"shallweswim\""),

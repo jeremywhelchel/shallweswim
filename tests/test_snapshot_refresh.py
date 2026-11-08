@@ -27,8 +27,13 @@ from shallweswim.core import manager as manager_module
 from shallweswim.core.feeds import FeedName
 from shallweswim.snapshot import refresh as refresh_module
 from shallweswim.snapshot.publish import publish
-from shallweswim.snapshot.refresh import SnapshotState
-from shallweswim.snapshot.store import CURRENT_KEY, OBJECTS_PREFIX, SnapshotStore
+from shallweswim.snapshot.refresh import Empty, Loaded, SnapshotState
+from shallweswim.snapshot.store import (
+    CURRENT_KEY,
+    MANIFESTS_PREFIX,
+    OBJECTS_PREFIX,
+    SnapshotStore,
+)
 from shallweswim.web import app
 from tests.snapshot_fixtures import SAMPLE_OBJECT_COUNT, sample_snapshot
 
@@ -45,12 +50,15 @@ class CountingObjectStore(MemoryObjectStore):
         self.reads: list[str] = []
         self.fail: bool = False
         self.block: asyncio.Event | None = None
+        # When set, failing and blocking apply only to keys under this prefix.
+        self.only: str | None = None
 
     async def read(self, key: str) -> StoredObject | None:
         self.reads.append(key)
-        if self.fail:
+        affected = self.only is None or key.startswith(self.only)
+        if self.fail and affected:
             raise RuntimeError("bucket unreachable")
-        if self.block is not None:
+        if self.block is not None and affected:
             await self.block.wait()
         return await super().read(key)
 
@@ -89,6 +97,13 @@ def _snapshot_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord
         if getattr(record, "component", None) == "snapshot"
         and getattr(record, "operation", None) == "load"
     ]
+
+
+async def _current_generation(objects: CountingObjectStore) -> str:
+    """The generation id the store's current pointer names."""
+    current = await SnapshotStore(objects).read_current()
+    assert current is not None
+    return current[0].generation_id
 
 
 async def _published_state(
@@ -266,6 +281,237 @@ async def test_location_missing_from_the_bundle_has_no_manager(clock: Clock) -> 
 
     assert set(config_lib.CONFIGS) - {"nyc"}
     assert set(state.managers) == {"nyc"}
+
+
+# =============================================================================
+# State transitions
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_state_moves_from_empty_to_loaded_to_the_next_generation(
+    clock: Clock,
+) -> None:
+    objects = CountingObjectStore()
+    store = SnapshotStore(objects)
+    state = SnapshotState(store)
+    assert state.serving == Empty()
+
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    await state.initial_load()
+    first = state.serving
+    assert isinstance(first, Loaded)
+    assert first.managers is state.managers
+    assert state.generation_id == first.snapshot.manifest.generation_id
+    assert state.loaded_at == first.loaded_at
+
+    await publish(store, sample_snapshot(live_offset=1.0), run_id="run-2", now=LATER)
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    await state.check_and_refresh()
+    second = state.serving
+    assert isinstance(second, Loaded)
+    assert second is not first
+    assert second.snapshot.manifest.generation_id != (
+        first.snapshot.manifest.generation_id
+    )
+    assert state.published_at == LATER
+
+
+@pytest.mark.asyncio
+async def test_unchanged_and_failed_checks_keep_the_state_object(
+    clock: Clock,
+) -> None:
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    loaded = state.serving
+
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    await state.check_and_refresh()
+    assert state.serving is loaded
+
+    await publish(
+        SnapshotStore(objects),
+        sample_snapshot(live_offset=1.0),
+        run_id="run-2",
+        now=LATER,
+    )
+    objects.fail = True
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    await state.check_and_refresh()
+    assert state.serving is loaded
+
+
+@pytest.mark.asyncio
+async def test_hung_refresh_times_out_and_releases_the_lock(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A hung read must not hold the lock and stall every later check."""
+    monkeypatch.setattr(refresh_module, "REFRESH_TIMEOUT_SECONDS", 0.01)
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    loaded = state.serving
+    await publish(
+        SnapshotStore(objects),
+        sample_snapshot(live_offset=1.0),
+        run_id="run-2",
+        now=LATER,
+    )
+    new_generation = await _current_generation(objects)
+    # The pointer reads; the new manifest hangs.
+    objects.only = MANIFESTS_PREFIX
+    objects.block = asyncio.Event()
+
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    with caplog.at_level(logging.DEBUG):
+        await state.check_and_refresh()
+
+    assert not state._lock.locked()  # pyrefly: ignore
+    assert state.serving is loaded
+    (event,) = _snapshot_events(caplog)
+    assert event.levelno == logging.WARNING
+    assert event.outcome == "failed"
+    assert event.generation_id == new_generation
+    assert "timed out" in event.getMessage()
+
+    # The next check waits a full interval, then succeeds once reads recover.
+    objects.block.set()
+    objects.block = None
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS - 1)
+    await state.check_and_refresh()
+    assert state.serving is loaded
+    clock.advance(1)
+    await state.check_and_refresh()
+    assert state.generation_id == new_generation
+
+
+# =============================================================================
+# Logging
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_startup_with_no_pointer_logs_error(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A store with nothing published leaves the instance nothing to serve."""
+    state = SnapshotState(SnapshotStore(CountingObjectStore()))
+
+    with caplog.at_level(logging.DEBUG):
+        await state.initial_load()
+
+    assert state.serving == Empty()
+    (record,) = [r for r in caplog.records if r.name == "root"]
+    assert record.levelno == logging.ERROR
+    assert "nothing to serve" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_startup_expecting_an_empty_store_logs_no_pointer_at_the_given_level(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only the no-pointer case is lowered; a failed load stays ERROR."""
+    objects = CountingObjectStore()
+    state = SnapshotState(SnapshotStore(objects))
+
+    with caplog.at_level(logging.DEBUG):
+        await state.initial_load(empty_severity=logging.INFO)
+    (record,) = caplog.records
+    assert record.levelno == logging.INFO
+    assert "no generation published yet" in record.getMessage()
+
+    caplog.clear()
+    objects.fail = True
+    with caplog.at_level(logging.DEBUG):
+        await state.initial_load(empty_severity=logging.INFO)
+    (event,) = _snapshot_events(caplog)
+    assert event.levelno == logging.ERROR
+
+
+@pytest.mark.asyncio
+async def test_startup_reads_the_empty_severity_from_app_state(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    objects = CountingObjectStore()
+    monkeypatch.setenv(web_module.SNAPSHOT_READ_BUCKET_ENV_VAR, "bundle-bucket")
+    monkeypatch.setattr(web_module, "object_store", lambda _locator: objects)
+
+    for flag, expected in ((None, logging.ERROR), (logging.INFO, logging.INFO)):
+        started = SimpleNamespace(state=SimpleNamespace())
+        if flag is not None:
+            started.state.snapshot_empty_severity = flag
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            await web_module.start_snapshot_serving(started)  # pyrefly: ignore
+        (record,) = [
+            r for r in caplog.records if "no generation published" in r.getMessage()
+        ]
+        assert record.levelno == expected
+
+
+@pytest.mark.asyncio
+async def test_vanished_pointer_logs_a_warning_each_check(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    loaded = state.serving
+    await objects.delete(CURRENT_KEY)
+
+    for _ in range(2):
+        caplog.clear()
+        clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+        with caplog.at_level(logging.DEBUG):
+            await state.check_and_refresh()
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert "pointer is missing" in record.getMessage()
+        assert str(state.generation_id) in record.getMessage()
+
+    assert state.serving is loaded
+
+
+@pytest.mark.asyncio
+async def test_failed_event_names_the_generation_being_loaded(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    await publish(
+        SnapshotStore(objects),
+        sample_snapshot(live_offset=1.0),
+        run_id="run-2",
+        now=LATER,
+    )
+    new_generation = await _current_generation(objects)
+    objects.only = MANIFESTS_PREFIX
+    objects.fail = True
+
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    with caplog.at_level(logging.DEBUG):
+        await state.check_and_refresh()
+
+    (event,) = _snapshot_events(caplog)
+    assert event.generation_id == new_generation
+    assert event.generation_id != state.generation_id
+    assert f"load of generation {new_generation} failed" in event.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_failed_pointer_read_names_the_generation_still_served(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    objects.fail = True
+
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    with caplog.at_level(logging.DEBUG):
+        await state.check_and_refresh()
+
+    (event,) = _snapshot_events(caplog)
+    assert event.generation_id == state.generation_id
+    assert "before reading the pointer" in event.getMessage()
+    assert f"still serving {state.generation_id}" in event.getMessage()
 
 
 # =============================================================================

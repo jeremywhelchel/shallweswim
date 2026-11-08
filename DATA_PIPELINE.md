@@ -77,7 +77,9 @@ The **local entry point** (`shallweswim.local`) runs the job's publishing
 cycle on a timer inside the web app's process against a local store, so one
 command still gives a working site. It composes the two halves rather than
 adding a mode to either: it wraps the app's lifespan, runs the first cycle and
-loads its generation before the server accepts a request, then keeps
+loads its generation before the server accepts a request (setting
+`app.state.snapshot_empty_severity` to INFO first, so the app's startup on an
+empty store logs that nothing is published yet rather than ERROR), then keeps
 publishing on the cadence (`DEFAULT_CADENCE_MINUTES`, 10) and cancels that
 task at shutdown. The web app opens no HTTP session, so the local entry point
 opens the one its cycles fetch over; the pool they plot in is the app's. Its
@@ -304,13 +306,18 @@ promotion conflict, the pointer having moved since the publisher started, is
 ## The web servers
 
 A web server serves only the generation it has loaded. It fetches nothing,
-opens no client session, and runs no serving cycle. Its lifespan builds the
-store on a worker thread, runs one startup load bounded by
-`INITIAL_LOAD_TIMEOUT_SECONDS` (20), and starts whether or not that load
-succeeded. A failed or timed-out startup load is ERROR, because the instance
-then has nothing to serve; `/api/healthy` answers 503 until an elected request
-loads a generation, and the platform restarts an instance that never becomes
-ready. A failed refresh over a loaded generation is WARNING.
+opens no client session, and runs no serving cycle. Its serving state
+(`snapshot/refresh.py`) is one explicit value: `Empty` until a load succeeds,
+then `Loaded`, which carries the generation, its per-location managers, and
+when this instance loaded it. Its lifespan builds the store on a worker
+thread, runs one startup load bounded by `INITIAL_LOAD_TIMEOUT_SECONDS` (20),
+and starts whether or not that load succeeded. A failed or timed-out startup
+load, or a store with no `published/current.json`, is ERROR, because the
+instance then has nothing to serve (the local entry point lowers the second to
+INFO, see above); `/api/healthy` answers 503 until an
+elected request loads a generation, and the platform restarts an instance
+that never becomes ready. A failed refresh over a loaded generation is
+WARNING.
 
 ### Elected refresh
 
@@ -318,24 +325,34 @@ Refresh rides on requests. An HTTP middleware runs on every request, health
 checks included, so an idle instance still notices a new generation: when
 `CHECK_INTERVAL_SECONDS` (60) have elapsed since the last check and no check
 is in flight, that request is elected and awaits the check before its handler
-runs; concurrent requests proceed immediately. A check reads
-`published/current.json`. If it names the loaded generation, nothing happens
-above DEBUG. If it names a new one, the instance reads that manifest and only
-the objects whose keys it does not already hold, `MAX_CONCURRENT_READS` (8) at
-a time, checks each against the size and key the manifest recorded, validates
-every frame through its feed model, rejects a manifest whose `schema_version`
-is not its own, builds the read-only per-location managers, and swaps them in
-with one assignment of an immutable mapping, so a request running during the
-swap finishes on the generation it started with. A failed check schedules the
-next one a full interval later. The web server never lists manifests and never
-deletes anything.
+runs; concurrent requests proceed immediately. The check in flight is the
+state's lock, and every check is bounded, the refresh by
+`REFRESH_TIMEOUT_SECONDS` (20, the startup bound, since a refresh can read a
+whole generation), so a hung store read times out as a failed load and
+releases the lock instead of stalling refresh for the instance's life. A check
+reads `published/current.json`. If it names the loaded generation, nothing
+happens above DEBUG. If it is missing, the instance keeps what it holds and
+logs WARNING on every check: the pointer has vanished from under a loaded
+generation, or nothing has been published yet. If it names a new one, the
+instance reads that manifest and only the objects whose keys it does not
+already hold, `MAX_CONCURRENT_READS` (8) at a time, checks each against the
+size and key the manifest recorded, validates every frame through its feed
+model, rejects a manifest whose `schema_version` is not its own, builds the
+read-only per-location managers, and swaps in the new `Loaded` with one
+assignment, so a request running during the swap finishes on the generation it
+started with. A failed or timed-out check schedules the next one a full
+interval later. The web server never lists manifests and never deletes
+anything.
 
 Each load that does work logs one `component=snapshot` `operation=load` event
 with `outcome` `success` or `failed`, the generation id, `duration_ms`,
 `record_count` as objects read, and `age_seconds` as the lag between
-publication and this instance picking the generation up. The event carries the
-platform's instance identity, which is how "is every instance loading the
-bundle" is answered.
+publication and this instance picking the generation up. On success the
+generation id is the one loaded. On failure it is the generation the pointer
+named when the pointer was read before the failure, and otherwise, when the
+pointer read itself failed, the generation still served (null when none is);
+the message says which. The event carries the platform's instance identity,
+which is how "is every instance loading the bundle" is answered.
 
 ### Serving
 

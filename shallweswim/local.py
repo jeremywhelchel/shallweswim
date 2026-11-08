@@ -16,9 +16,12 @@ no archive behind it and the configured ranges now reach back decades.
 The app itself is unchanged: ``web.start_app`` builds it, and the updater is
 composed around its lifespan rather than conditionally inside it. This module
 wraps ``app.router.lifespan_context`` and, inside it, does in order what a
-first run needs: the app's own startup (which finds an empty store and loads
-nothing), one publishing cycle, and one more load, so the first request already
-has a generation. The cycle then continues on the cadence, and the wrapper
+first run needs: the app's own startup (which loads what the store holds: on a
+first run nothing, logging at INFO that nothing is published yet, and with
+``--store-dir`` the generation an earlier run published), one publishing
+cycle, and one more load, so the first request already has the newest
+generation. The wrapper sets ``app.state.snapshot_empty_severity`` to INFO for
+that startup, since it expects an empty store and fills it a moment later. The cycle then continues on the cadence, and the wrapper
 cancels it before the app's shutdown runs. The deployed web service opens no
 HTTP session, so this module opens the one the cycles fetch over; the process
 pool they plot in is the app's. ``web.py`` therefore has no notion of local
@@ -190,6 +193,9 @@ def install_updater(
 
     @contextlib.asynccontextmanager
     async def lifespan_with_updater(app: fastapi.FastAPI) -> AsyncGenerator[None]:
+        # A first run starts on an empty store and publishes into it at once,
+        # so the startup finding nothing published is expected, not an error.
+        app.state.snapshot_empty_severity = logging.INFO
         async with app_lifespan(app), aiohttp.ClientSession() as session:
             started_at = time.monotonic()
             await run_cycle(

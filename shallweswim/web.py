@@ -67,7 +67,10 @@ async def start_snapshot_serving(app: fastapi.FastAPI) -> None:
 
     A failed or timed-out initial load logs at ERROR and leaves the instance
     with no generation: it starts anyway, answers 503 until an elected request
-    loads one, and the platform restarts it if that never happens.
+    loads one, and the platform restarts it if that never happens. A store with
+    nothing published leaves it the same way and logs at the level
+    `app.state.snapshot_empty_severity` names, ERROR when it is unset; a
+    wrapper that publishes into the store right after startup sets it lower.
 
     Args:
         app: The FastAPI application, whose `state.snapshot` is set to the
@@ -81,7 +84,9 @@ async def start_snapshot_serving(app: fastapi.FastAPI) -> None:
     store = SnapshotStore(await asyncio.to_thread(object_store, locator))
     state = SnapshotState(store)
     app.state.snapshot = state
-    await state.initial_load()
+    await state.initial_load(
+        empty_severity=getattr(app.state, "snapshot_empty_severity", logging.ERROR)
+    )
 
 
 @contextlib.asynccontextmanager

@@ -47,15 +47,36 @@ def skip_on_provider_outage(provider: str) -> Iterator[None]:
         pytest.skip(f"{provider} outage: {e}")
 
 
+class InstalledState(SnapshotState):
+    """A real `SnapshotState` whose managers a test supplies.
+
+    It holds no generation, so `generation_id`, `published_at`, and
+    `loaded_at` stay None, as they are before any generation is loaded, and
+    its store is empty, so an elected refresh finds nothing and changes
+    nothing.
+    """
+
+    def __init__(self, managers: Mapping[str, LocationServing]) -> None:
+        super().__init__(SnapshotStore(MemoryObjectStore()))
+        # The state serves `SnapshotLocationManager`s; a test installs any
+        # serving state the routes can call, including doubles.
+        self._installed = cast(
+            Mapping[str, SnapshotLocationManager], MappingProxyType(dict(managers))
+        )
+
+    @property
+    def managers(self) -> Mapping[str, SnapshotLocationManager]:
+        """The managers the test installed."""
+        return self._installed
+
+
 def install_managers(
     app: FastAPI, managers: Mapping[str, LocationServing]
 ) -> SnapshotState:
     """Serve `managers` as this app's loaded generation.
 
-    The state is the real `SnapshotState`, over an empty store it never reads:
-    only the managers are supplied, so a test can serve doubles without
-    building and publishing frames. `generation_id`, `published_at`, and
-    `loaded_at` stay None, as they are before any generation is loaded.
+    Only the managers are supplied, so a test can serve doubles without
+    building and publishing frames; see `InstalledState`.
 
     Args:
         app: The application whose `state.snapshot` is replaced.
@@ -64,12 +85,7 @@ def install_managers(
     Returns:
         The installed state.
     """
-    state = SnapshotState(SnapshotStore(MemoryObjectStore()))
-    # The state loads `SnapshotLocationManager`s; a test installs any serving
-    # state the routes can call, including doubles.
-    state.managers = cast(
-        Mapping[str, SnapshotLocationManager], MappingProxyType(dict(managers))
-    )
+    state = InstalledState(managers)
     app.state.snapshot = state
     return state
 

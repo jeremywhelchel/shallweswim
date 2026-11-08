@@ -105,10 +105,19 @@ def _held_plots(previous: LoadedSnapshot | None) -> dict[str, bytes]:
     }
 
 
+async def read_pointer(store: SnapshotStore) -> CurrentPointer | None:
+    """Return the current pointer, or None if no generation is published."""
+    current = await store.read_current()
+    return None if current is None else current[0]
+
+
 async def load_current(
     store: SnapshotStore, previous: LoadedSnapshot | None = None
 ) -> LoadedSnapshot | None:
     """Load the generation the current pointer names.
+
+    This is `read_pointer` followed by `load_generation`, for callers that do
+    not need the pointer on its own.
 
     Args:
         store: The snapshot store to read from.
@@ -119,20 +128,40 @@ async def load_current(
         None if no generation is published; `previous` itself, unchanged, when
         the current pointer still names the generation `previous` holds, which
         callers detect by identity; otherwise the newly loaded generation.
-        `objects_read` counts the objects this load read, so it is meaningful
-        only on a newly loaded generation.
+
+    Raises:
+        ValueError: As `load_generation` does.
+    """
+    pointer = await read_pointer(store)
+    if pointer is None:
+        return None
+    if previous is not None and pointer.generation_id == previous.pointer.generation_id:
+        return previous
+    return await load_generation(store, pointer, previous)
+
+
+async def load_generation(
+    store: SnapshotStore,
+    pointer: CurrentPointer,
+    previous: LoadedSnapshot | None = None,
+) -> LoadedSnapshot:
+    """Load the generation `pointer` names.
+
+    Args:
+        store: The snapshot store to read from.
+        pointer: The pointer naming the generation to load.
+        previous: A generation this process already holds, whose objects are
+            reused by key rather than read again.
+
+    Returns:
+        The loaded generation. `objects_read` counts the objects this load
+        read, which is fewer than the manifest names when `previous` held some.
 
     Raises:
         ValueError: If the manifest is missing, has a schema version this code
             does not read, or references an object that is missing or differs
             from what it recorded.
     """
-    current = await store.read_current()
-    if current is None:
-        return None
-    pointer, _version = current
-    if previous is not None and pointer.generation_id == previous.pointer.generation_id:
-        return previous
     manifest = await store.read_manifest(pointer.manifest_key)
     if manifest is None:
         raise ValueError(f"Snapshot manifest missing: {pointer.manifest_key}")

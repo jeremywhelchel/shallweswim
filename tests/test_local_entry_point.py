@@ -11,6 +11,7 @@ helper so nothing here can reach the operator's bucket.
 import contextlib
 import datetime
 import json
+import logging
 import os
 import threading
 from collections.abc import AsyncGenerator, Callable, Iterator
@@ -444,6 +445,7 @@ def test_first_request_is_served_from_the_first_published_generation(
     cycle_clients: MockCoopsApi,
     store_locator: Callable[[str], str],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The composed lifespan publishes and loads before the server serves.
 
@@ -465,15 +467,28 @@ def test_first_request_is_served_from_the_first_published_generation(
         app, locator=locator, cadence_seconds=3600, historic_start_year=LAST_YEAR
     )
     try:
-        with TestClient(app) as client:
+        with caplog.at_level(logging.INFO), TestClient(app) as client:
             conditions = client.get(f"/api/{HISTORY_CONFIG.code}/conditions")
             status = client.get("/api/status")
     finally:
         app.router.lifespan_context = original_lifespan
         app.state.snapshot = None
+        del app.state.snapshot_empty_severity
 
     assert conditions.status_code == 200
     assert conditions.json()["temperature"]["water_temp_f"] is not None
     assert status.json()[HISTORY_CONFIG.code]["generation_id"] is not None
     # One process, one fetch of each feed.
     assert cycle_clients.live_temperature_calls == 1
+    # The empty store at startup is expected on a first run, so it is INFO.
+    (empty,) = [
+        record
+        for record in caplog.records
+        if "no generation published yet" in record.getMessage()
+    ]
+    assert empty.levelno == logging.INFO
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and "[snapshot]" in record.getMessage()
+    ]

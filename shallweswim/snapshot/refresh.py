@@ -1,23 +1,36 @@
 """Web-side serving state: the loaded generation and its request-elected refresh.
 
-Everything the web serves comes from here. `SnapshotState` holds one loaded
-generation and the read-only per-location managers built from it, and an HTTP
-middleware elects one request per check interval to bring it up to date. The
-state is replaced, never mutated: a check that finds a new generation builds
-every manager first and then publishes them with one assignment of an
-immutable mapping, so a request reading `managers` sees one whole generation.
+Everything the web serves comes from here. `SnapshotState` holds one
+`ServingState`: `Empty` until a load succeeds, then `Loaded`, which carries the
+generation, the read-only per-location managers built from it, and when this
+instance loaded it. An HTTP middleware elects one request per check interval to
+bring it up to date. The state is replaced, never mutated: a check that finds a
+new generation builds every manager first and then publishes the new `Loaded`
+with one assignment, so a request that read the state sees one whole
+generation, and one running during a swap finishes on the generation it started
+with.
+
+A check in flight is not a state of its own: it is the lock, held for the
+duration of one bounded check, and `check_and_refresh` returns at once while it
+is held. Every check is bounded, the startup load by
+`INITIAL_LOAD_TIMEOUT_SECONDS` and an elected refresh by
+`REFRESH_TIMEOUT_SECONDS`, so a hung store read cannot hold the lock and stall
+refresh for the instance's life.
 """
 
 import asyncio
+import dataclasses
 import datetime
 import logging
 import time
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import assert_never
 
 from shallweswim import config as config_lib
-from shallweswim.snapshot.load import LoadedSnapshot, load_current
+from shallweswim.snapshot.load import LoadedSnapshot, load_generation, read_pointer
 from shallweswim.snapshot.manager import SnapshotLocationManager
+from shallweswim.snapshot.model import CurrentPointer
 from shallweswim.snapshot.store import SnapshotStore
 
 # How long a loaded generation is served before an arriving request is elected
@@ -29,7 +42,69 @@ CHECK_INTERVAL_SECONDS = 60.0
 # until an elected request loads one.
 INITIAL_LOAD_TIMEOUT_SECONDS = 20.0
 
+# An elected refresh is bounded so a hung store read releases the lock instead
+# of stalling every later check. The elected request awaits the check, and a
+# refresh can read a whole generation, which is what the startup bound already
+# allows for; past that, serving the held generation for one more interval is
+# better than holding the request longer.
+REFRESH_TIMEOUT_SECONDS = 20.0
+
 _NO_MANAGERS: Mapping[str, SnapshotLocationManager] = MappingProxyType({})
+
+
+@dataclasses.dataclass(frozen=True)
+class Empty:
+    """No generation is loaded, so the instance has nothing to serve."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Loaded:
+    """A loaded generation and the managers that serve it.
+
+    `managers` may be empty when no location in the generation is configured
+    in this build; the instance then holds a generation but serves no location.
+    """
+
+    snapshot: LoadedSnapshot
+    managers: Mapping[str, SnapshotLocationManager]
+    loaded_at: datetime.datetime
+
+
+type ServingState = Empty | Loaded
+
+
+def loaded_state(snapshot: LoadedSnapshot, loaded_at: datetime.datetime) -> Loaded:
+    """Build the state that serves `snapshot`, loaded at `loaded_at`.
+
+    One read-only manager is built per published, configured location. A
+    configured location the generation does not carry simply has no manager,
+    as does a published location this build no longer configures.
+    """
+    managers = MappingProxyType(
+        {
+            code: SnapshotLocationManager(
+                config_lib.CONFIGS[code],
+                location,
+                snapshot.frames[code],
+                snapshot.plots[code],
+                loaded_at,
+            )
+            for code, location in snapshot.manifest.locations.items()
+            if code in config_lib.CONFIGS
+        }
+    )
+    return Loaded(snapshot=snapshot, managers=managers, loaded_at=loaded_at)
+
+
+def held_snapshot(state: ServingState) -> LoadedSnapshot | None:
+    """The generation `state` holds, or None when it is empty."""
+    match state:
+        case Empty():
+            return None
+        case Loaded(snapshot=snapshot):
+            return snapshot
+        case _:
+            assert_never(state)
 
 
 class SnapshotState:
@@ -39,38 +114,84 @@ class SnapshotState:
         """Hold an empty state over `store` until the first load succeeds."""
         self._store = store
         self._lock = asyncio.Lock()
-        self._loaded: LoadedSnapshot | None = None
+        self._state: ServingState = Empty()
+        # The check schedule: when the last check finished, successful or not.
         self._last_check = time.monotonic()
-        self.managers: Mapping[str, SnapshotLocationManager] = _NO_MANAGERS
-        self.loaded_at: datetime.datetime | None = None
+
+    @property
+    def serving(self) -> ServingState:
+        """The current serving state."""
+        return self._state
+
+    @property
+    def managers(self) -> Mapping[str, SnapshotLocationManager]:
+        """The loaded generation's managers, empty while none is loaded."""
+        state = self._state
+        match state:
+            case Empty():
+                return _NO_MANAGERS
+            case Loaded(managers=managers):
+                return managers
+            case _:
+                assert_never(state)
 
     @property
     def generation_id(self) -> str | None:
         """The loaded generation's id, or None while none is loaded."""
-        return None if self._loaded is None else self._loaded.manifest.generation_id
+        snapshot = held_snapshot(self._state)
+        return None if snapshot is None else snapshot.manifest.generation_id
 
     @property
     def published_at(self) -> datetime.datetime | None:
         """When the loaded generation was published, or None without one."""
-        return None if self._loaded is None else self._loaded.manifest.published_at
+        snapshot = held_snapshot(self._state)
+        return None if snapshot is None else snapshot.manifest.published_at
 
-    async def initial_load(self, timeout: float = INITIAL_LOAD_TIMEOUT_SECONDS) -> None:
+    @property
+    def loaded_at(self) -> datetime.datetime | None:
+        """When this instance loaded its generation, or None without one."""
+        state = self._state
+        match state:
+            case Empty():
+                return None
+            case Loaded(loaded_at=loaded_at):
+                return loaded_at
+            case _:
+                assert_never(state)
+
+    async def initial_load(
+        self,
+        timeout: float = INITIAL_LOAD_TIMEOUT_SECONDS,
+        *,
+        empty_severity: int = logging.ERROR,
+    ) -> None:
         """Load the current generation once, bounded by `timeout`.
 
-        A failure or timeout leaves the instance with the generation it already
-        held, if any, and does not raise: the instance starts anyway and an
-        elected request tries again a check interval later. The failure is
-        logged at ERROR rather than the refresh path's WARNING, because an
-        instance that has loaded no generation has nothing to serve.
+        A failure, a timeout, or a store with no current pointer leaves the
+        instance with the generation it already held, if any, and does not
+        raise: the instance starts anyway and an elected request tries again a
+        check interval later. A failure or timeout is logged at ERROR rather
+        than the refresh path's WARNING, because an instance that has loaded no
+        generation has nothing to serve.
+
+        Args:
+            timeout: Seconds to bound the load by.
+            empty_severity: Level a store with no current pointer is logged
+                at. ERROR by default, for the same reason; a caller that
+                expects an empty store, because it is about to publish into
+                it, passes a lower one.
         """
         async with self._lock:
-            await self._check(timeout, severity=logging.ERROR)
+            await self._check(
+                timeout, severity=logging.ERROR, empty_severity=empty_severity
+            )
 
     async def check_and_refresh(self) -> None:
         """Check the pointer if the interval elapsed and no check is running.
 
         Returns immediately when another request is already checking, so a
-        burst of concurrent requests performs one check between them.
+        burst of concurrent requests performs one check between them. The check
+        is bounded by `REFRESH_TIMEOUT_SECONDS`, so the lock is always released.
         """
         if time.monotonic() - self._last_check < CHECK_INTERVAL_SECONDS:
             return
@@ -81,10 +202,14 @@ class SnapshotState:
         async with self._lock:
             if time.monotonic() - self._last_check < CHECK_INTERVAL_SECONDS:
                 return
-            await self._check(None)
+            await self._check(
+                REFRESH_TIMEOUT_SECONDS,
+                severity=logging.WARNING,
+                empty_severity=logging.WARNING,
+            )
 
     async def _check(
-        self, timeout: float | None, severity: int = logging.WARNING
+        self, timeout: float, *, severity: int, empty_severity: int
     ) -> None:
         """Read the pointer and adopt a new generation, logging what it did.
 
@@ -92,102 +217,142 @@ class SnapshotState:
         interval later, so a failing bucket is not retried on every request.
 
         Args:
-            timeout: Seconds to bound the load by, or None for no bound.
+            timeout: Seconds to bound the whole check by.
             severity: Level a failed attempt is logged at.
+            empty_severity: Level a store with no current pointer is logged at.
         """
         started = time.monotonic()
-        previous = self._loaded
+        held = held_snapshot(self._state)
+        pointer: CurrentPointer | None = None
         try:
-            loaded = await self._load(previous, timeout)
-            if loaded is None or loaded is previous:
-                logging.debug(
-                    f"[snapshot] generation unchanged: {self.generation_id or 'none'}"
-                )
-                return
-            loaded_at = datetime.datetime.now(datetime.UTC)
-            managers = self._build_managers(loaded, loaded_at)
+            async with asyncio.timeout(timeout):
+                pointer = await read_pointer(self._store)
+                if pointer is None:
+                    _log_no_pointer(held, empty_severity)
+                    return
+                if (
+                    held is not None
+                    and pointer.generation_id == held.pointer.generation_id
+                ):
+                    logging.debug(
+                        f"[snapshot] generation unchanged: {pointer.generation_id}"
+                    )
+                    return
+                snapshot = await load_generation(self._store, pointer, held)
+            new_state = loaded_state(snapshot, datetime.datetime.now(datetime.UTC))
         except Exception as error:
             # The readiness-blocking startup load is ERROR, because an instance
             # that loaded no generation has nothing to serve; a failed refresh
             # over an already loaded generation stays WARNING and pages through
             # the bundle-age alert instead.
-            logging.log(
-                severity,
-                f"[snapshot] load failed: {error}",
-                extra=self._event("failed", started, age_seconds=None, record_count=0),
-            )
+            _log_failure(error, timeout, severity, started, pointer, held)
             return
         finally:
             self._last_check = time.monotonic()
 
-        self._loaded = loaded
-        self.loaded_at = loaded_at
-        self.managers = managers
-        age_seconds = int((loaded_at - loaded.manifest.published_at).total_seconds())
+        self._state = new_state
+        manifest = new_state.snapshot.manifest
+        objects_read = new_state.snapshot.objects_read
+        age_seconds = int((new_state.loaded_at - manifest.published_at).total_seconds())
         logging.info(
-            f"[snapshot] loaded generation {loaded.manifest.generation_id}"
-            f" ({loaded.objects_read} objects, {age_seconds}s behind)",
-            extra=self._event(
+            f"[snapshot] loaded generation {manifest.generation_id}"
+            f" ({objects_read} objects, {age_seconds}s behind)",
+            extra=_event(
                 "success",
                 started,
+                generation_id=manifest.generation_id,
                 age_seconds=age_seconds,
-                record_count=loaded.objects_read,
+                record_count=objects_read,
             ),
         )
 
-    async def _load(
-        self, previous: LoadedSnapshot | None, timeout: float | None
-    ) -> LoadedSnapshot | None:
-        """Load the current generation, bounded by `timeout` when one is given."""
-        if timeout is None:
-            return await load_current(self._store, previous)
-        return await asyncio.wait_for(load_current(self._store, previous), timeout)
 
-    def _build_managers(
-        self, loaded: LoadedSnapshot, loaded_at: datetime.datetime
-    ) -> Mapping[str, SnapshotLocationManager]:
-        """Build one read-only manager per published, configured location.
+def _log_no_pointer(held: LoadedSnapshot | None, severity: int) -> None:
+    """Log a store with no current pointer, once for the check that found it.
 
-        A configured location the generation does not carry simply has no
-        manager, as does a published location this build no longer configures.
-        """
-        return MappingProxyType(
-            {
-                code: SnapshotLocationManager(
-                    config_lib.CONFIGS[code],
-                    location,
-                    loaded.frames[code],
-                    loaded.plots[code],
-                    loaded_at,
-                )
-                for code, location in loaded.manifest.locations.items()
-                if code in config_lib.CONFIGS
-            }
+    With no generation loaded the instance has nothing to serve. Over a loaded
+    one the pointer has vanished since it was loaded, and the instance keeps
+    serving what it holds.
+    """
+    if held is None:
+        logging.log(
+            severity,
+            "[snapshot] no generation published yet (no current pointer);"
+            " nothing to serve",
+        )
+    else:
+        logging.log(
+            severity,
+            "[snapshot] current pointer is missing; still serving generation"
+            f" {held.manifest.generation_id}",
         )
 
-    def _event(
-        self,
-        outcome: str,
-        started: float,
-        *,
-        age_seconds: int | None,
-        record_count: int,
-    ) -> dict[str, object]:
-        """The structured fields of one `snapshot` `load` event.
 
-        `age_seconds` is present exactly when a generation was loaded, so a
-        metric extractor reading it never has to distinguish a missing lag from
-        a zero one. A failed load omits it, as the freshness event does for a
-        feed that is absent.
-        """
-        fields: dict[str, object] = {
-            "component": "snapshot",
-            "operation": "load",
-            "outcome": outcome,
-            "generation_id": self.generation_id,
-            "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
-            "record_count": record_count,
-        }
-        if age_seconds is not None:
-            fields["age_seconds"] = age_seconds
-        return fields
+def _log_failure(
+    error: Exception,
+    timeout: float,
+    severity: int,
+    started: float,
+    pointer: CurrentPointer | None,
+    held: LoadedSnapshot | None,
+) -> None:
+    """Log one failed check as a `failed` load event.
+
+    The event names the generation being loaded when the pointer was read
+    before the failure, and otherwise the generation still served; the message
+    says which.
+    """
+    reason = (
+        f"timed out after {timeout:g}s" if isinstance(error, TimeoutError) else error
+    )
+    generation_id: str | None
+    if pointer is not None:
+        generation_id = pointer.generation_id
+        message = f"[snapshot] load of generation {generation_id} failed: {reason}"
+    else:
+        generation_id = None if held is None else held.manifest.generation_id
+        message = (
+            f"[snapshot] load failed before reading the pointer: {reason};"
+            f" still serving {generation_id or 'nothing'}"
+        )
+    logging.log(
+        severity,
+        message,
+        extra=_event(
+            "failed",
+            started,
+            generation_id=generation_id,
+            age_seconds=None,
+            record_count=0,
+        ),
+    )
+
+
+def _event(
+    outcome: str,
+    started: float,
+    *,
+    generation_id: str | None,
+    age_seconds: int | None,
+    record_count: int,
+) -> dict[str, object]:
+    """The structured fields of one `snapshot` `load` event.
+
+    `generation_id` is the generation loaded on success. On failure it is the
+    generation being loaded when the pointer had been read, and otherwise the
+    one still served, None when none is. `age_seconds` is present exactly when
+    a generation was loaded, so a metric extractor reading it never has to
+    distinguish a missing lag from a zero one. A failed load omits it, as the
+    freshness event does for a feed that is absent.
+    """
+    fields: dict[str, object] = {
+        "component": "snapshot",
+        "operation": "load",
+        "outcome": outcome,
+        "generation_id": generation_id,
+        "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
+        "record_count": record_count,
+    }
+    if age_seconds is not None:
+        fields["age_seconds"] = age_seconds
+    return fields

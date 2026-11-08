@@ -457,9 +457,12 @@ function initDebugger() {
   });
 }
 
-installFetchTracking();
-installConsoleErrorTracking();
-installGlobalErrorTracking();
+// Instrument only when debugging was requested; normal visitors get no wrappers.
+if (debugEnabled) {
+  installFetchTracking();
+  installConsoleErrorTracking();
+  installGlobalErrorTracking();
+}
 
 // Initialize the debugger (will check internally if debug is enabled)
 initDebugger();

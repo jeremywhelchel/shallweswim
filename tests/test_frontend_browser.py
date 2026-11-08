@@ -659,7 +659,7 @@ def test_conditions_refresh_failure_keeps_loaded_data(
 def test_debug_tool_is_quiet_without_debug_parameter(
     browser_test_server: BrowserTestServer,
 ) -> None:
-    """The debug script passively tracks data without visible UI or console noise."""
+    """Without ?debug=1 the debug script installs no instrumentation or UI."""
     playwright, browser = _launch_chromium()
     console_messages: list[str] = []
 
@@ -675,7 +675,7 @@ def test_debug_tool_is_quiet_without_debug_parameter(
         expect(page.locator("#sws-debug-panel")).to_have_count(0)
 
         debug_api_call_count = page.evaluate("window.SWS_DEBUG_STATE.apiCalls.length")
-        assert debug_api_call_count >= 1
+        assert debug_api_call_count == 0
         assert not any(message.startswith("[DEBUG:") for message in console_messages)
         assert "Debug mode disabled. Add ?debug=1 to URL to enable debugger." not in (
             console_messages

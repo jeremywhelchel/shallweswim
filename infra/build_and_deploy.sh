@@ -66,5 +66,6 @@ if [ -z "$build_id" ]; then
   echo "Find it with: gcloud builds list --project=\"\$CLOUDSDK_CORE_PROJECT\" --limit=1" >&2
   exit 1
 fi
-echo "Build only: image pushed, nothing deployed. Image tag: $build_id"
-echo "IMAGE=\"$CLOUDSDK_RUN_REGION-docker.pkg.dev/$CLOUDSDK_CORE_PROJECT/gcr/shallweswim:$build_id\""
+echo "Build only: image pushed, nothing deployed."
+echo "Image: $CLOUDSDK_RUN_REGION-docker.pkg.dev/$CLOUDSDK_CORE_PROJECT/gcr/shallweswim:$build_id"
+echo "IMAGE_TAG=$build_id"

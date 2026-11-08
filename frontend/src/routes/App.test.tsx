@@ -2288,6 +2288,46 @@ test("an at just past the slider range stays planned with the slider at its end 
   expect(within(panel).getByText("-3h 15m")).toBeVisible();
 });
 
+test("the planner offset follows the clock across re-renders", async () => {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+    },
+  });
+  const key = ["location-conditions", "nyc", "2026-05-13T08:30:00"];
+  queryClient.setQueryData(key, shiftedConditionsPayload);
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter
+        initialEntries={["/nyc?planner=open&at=2026-05-13T08:30:00"]}
+      >
+        <LocationPage bootstrap={bootstrapPayload} locationCode="nyc" />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const panel = screen.getByRole("region", { name: "Planner mode" });
+  // 07:30 in New York: the 08:30 fixture is an hour ahead.
+  expect(within(panel).getByText("+1h")).toBeVisible();
+
+  // Half an hour later a refetch brings new data and re-renders the page
+  // with the same URL.
+  vi.setSystemTime(new Date("2026-05-13T12:00:00Z"));
+  act(() => {
+    queryClient.setQueryData(key, {
+      ...shiftedConditionsPayload,
+      current: {
+        ...(shiftedConditionsPayload.current as components["schemas"]["CurrentInfo"]),
+        magnitude: 1.5,
+      },
+    });
+  });
+
+  await waitFor(() => {
+    expect(within(panel).getByText("+30m")).toBeVisible();
+  });
+  expect(within(panel).getByLabelText("Planner time")).toHaveValue("30");
+});
+
 test("an unparsable at shows current conditions with the slider at now", () => {
   renderLocation({
     initialEntry: "/nyc?planner=open&at=tomorrow",

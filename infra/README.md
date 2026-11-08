@@ -241,7 +241,7 @@ It refuses to run unless `SHALLWESWIM_ARCHIVE_BUCKET`, `CLOUDSDK_CORE_PROJECT`,
 and `CLOUDSDK_RUN_REGION` are set, and each deploy step fails if the bucket or
 region substitution reaches Cloud Build empty. With `--build-only` it builds
 and pushes the image and deploys nothing (the `_DEPLOY` substitution at `0`),
-needs no bucket, and prints the image to deploy. The build runs as
+needs no bucket, and prints the image tag to deploy. The build runs as
 `shallweswim-ci`, passed with `--service-account`; the project, region, and
 bucket reach the manifests as substitutions, and the image tag is the build
 id. A build that changes the manifest schema version deploys by the procedure
@@ -500,19 +500,30 @@ first, by hand:
    and exit successfully without touching the service or the job. The
    build's log is not streamed in this mode (follow it at the URL gcloud
    prints); the image tag is the build id, and the script prints it on its
-   last line as the `IMAGE=` assignment the next steps use, so set it from
-   that line.
+   last line as the `IMAGE_TAG=` assignment the next steps substitute into
+   the manifests, so set it from that line.
 
    ```bash
    ./infra/build_and_deploy.sh --build-only
-   IMAGE="$CLOUDSDK_RUN_REGION-docker.pkg.dev/$CLOUDSDK_CORE_PROJECT/gcr/shallweswim:BUILD_ID"
+   IMAGE_TAG=BUILD_ID
    ```
 
-3. Point the job at the new image and run it once.
+3. Replace the job from `capture-job.yaml` on the new image and run it once.
+   `substitute` performs the same substitution as the deploy steps in
+   `cloudbuild.yaml`, so the job and, in step 4, the service match what any
+   deploy of this image would produce.
 
    ```bash
-   gcloud run jobs update shallweswim-capture --region="$CLOUDSDK_RUN_REGION" \
-     --image="$IMAGE"
+   substitute() {
+     sed -e "s|\${IMAGE_TAG}|$IMAGE_TAG|g" \
+         -e "s|\${SHALLWESWIM_ARCHIVE_BUCKET}|$SHALLWESWIM_ARCHIVE_BUCKET|g" \
+         -e "s|\${PROJECT_ID}|$CLOUDSDK_CORE_PROJECT|g" \
+         -e "s|\${REGION}|$CLOUDSDK_RUN_REGION|g" \
+         "infra/$1.yaml" > "infra/$1-substituted.yaml"
+   }
+   substitute capture-job
+   gcloud run jobs replace infra/capture-job-substituted.yaml \
+     --region="$CLOUDSDK_RUN_REGION"
    gcloud run jobs execute shallweswim-capture --region="$CLOUDSDK_RUN_REGION" --wait
    ```
 
@@ -525,21 +536,26 @@ first, by hand:
    the sweep reports `deferred` and keeps every object, and the old revision
    keeps serving; fix the cause and run the job again.
 
-4. Deploy the service on the same image at once. From promotion until the new
-   revision is ready, the old revision cannot load the new generation, so its
-   cold starts fail; keep this gap short.
+4. Replace the service from `service.yaml` on the same validated image at
+   once. From promotion until the new revision is ready, the old revision
+   cannot load the new generation, so its cold starts fail; keep this gap
+   short.
 
    ```bash
-   gcloud run services update shallweswim --region="$CLOUDSDK_RUN_REGION" \
-     --image="$IMAGE"
+   substitute service
+   gcloud run services replace infra/service-substituted.yaml \
+     --region="$CLOUDSDK_RUN_REGION"
    ```
 
    Confirm `/api/healthy` answers 200 at the service URL and `/api/status`
-   reports the new `generation_id`.
+   reports the new `generation_id`. The service and job now match the
+   manifests exactly as after any deploy; resume the schedule and watch the
+   next scheduled run.
 
-5. Run `./infra/build_and_deploy.sh`, which now succeeds, so the deployed
-   service and job match the manifests exactly as after any deploy. Resume the
-   schedule and watch the next scheduled run.
+   ```bash
+   gcloud scheduler jobs resume shallweswim-capture-hourly \
+     --project="$CLOUDSDK_CORE_PROJECT" --location="$CLOUDSDK_RUN_REGION"
+   ```
 
 Expected alerts: "Snapshot load failures" from old warm instances whose
 refresh fails until the new revision takes traffic; "Homepage uptime failure"

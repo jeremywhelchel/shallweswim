@@ -174,11 +174,12 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
     }),
     [supportsWaterMovementPlanning, detailPlotType, plannerTimezone],
   );
-  // Parsed once per URL and capability change rather than on every render;
-  // an event re-parses at its own moment (see `applyPlanner`).
-  const planner = useMemo(
-    () => parsePlannerState(searchParams, plannerCapabilities, new Date()),
-    [searchParams, plannerCapabilities],
+  // Parsed on every render, not memoized: the offset is measured from the
+  // current time, so each refetch re-render moves it with the clock.
+  const planner = parsePlannerState(
+    searchParams,
+    plannerCapabilities,
+    new Date(),
   );
   const plannerAt = planner.time.kind === "planned" ? planner.time.at : null;
   const conditions = useConditionsView(locationCode, plannerAt);

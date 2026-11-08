@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pandas as pd
 import pytest
+import pytz
 
 from shallweswim import config
 from shallweswim.archive import capture, hydrate
@@ -265,6 +266,51 @@ async def test_hydrate_returns_exactly_the_station_local_year(monkeypatch) -> No
         "2025-12-31 18:00",
         "2025-12-31 22:00",
     ]
+
+
+class _RecordingStore(MemoryObjectStore):
+    """A memory store that records which keys were read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list[str] = []
+
+    async def read(self, key: str):  # type: ignore[no-untyped-def]
+        self.reads.append(key)
+        return await super().read(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zone", "reads_previous_year"),
+    [("Europe/Paris", True), ("America/New_York", False)],
+)
+async def test_hydrate_reads_the_previous_partition_only_east_of_utc(
+    monkeypatch, zone: str, reads_previous_year: bool
+) -> None:
+    """Only a positive offset at New Year puts the local year's start in year - 1."""
+    store = _RecordingStore()
+    monkeypatch.setattr(archive_store, "GcsObjectStore", lambda bucket: store)
+    await _archive(store, _year_frame(2025))
+    store.reads.clear()
+
+    await hydrate.hydrate_year(
+        store,
+        source_identity=_temp_config().citation_key,
+        measurement=TEMPERATURE_MEASUREMENT,
+        value_column=TEMPERATURE_VALUE_COLUMN,
+        unit=TEMPERATURE_UNIT,
+        year=2025,
+        timezone=pytz.timezone(zone),
+    )
+
+    expected = [
+        NYC_TEMPERATURE_KEY.format(year=2025),
+        NYC_TEMPERATURE_KEY.format(year=2026),
+    ]
+    if reads_previous_year:
+        expected.append(NYC_TEMPERATURE_KEY.format(year=2024))
+    assert sorted(store.reads) == sorted(expected)
 
 
 @pytest.mark.asyncio

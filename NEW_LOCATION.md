@@ -200,7 +200,7 @@ Every production location needs:
 - `location_info_source`
 - `latitude`
 - `longitude`
-- `timezone`
+- `timezone` (a `pytz` zone; other tzinfo types are rejected)
 - `default_temperature_unit`
 - `description`
 

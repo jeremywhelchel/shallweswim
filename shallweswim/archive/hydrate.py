@@ -29,7 +29,9 @@ async def hydrate_year(
     Archive partitions are UTC years, but a historical year frame is the
     station-local year a provider fetch would return. The local year's final
     hours therefore live in the next UTC partition, so both are read and the
-    result is trimmed to local instants of this year.
+    result is trimmed to local instants of this year. A station east of UTC at
+    the start of its local year also has that year's first hours in the
+    previous UTC partition, which is read as well and only then.
 
     Args:
         store: Object store to read the partitions from; only `read` is called.
@@ -44,7 +46,7 @@ async def hydrate_year(
         A frame indexed by timezone-aware UTC instants named `time`, carrying
         the feed's value column for instants inside local `year` and sorted by
         instant, or None when the archive holds no partition for `year`. The
-        next year's partition may be absent, which simply contributes no rows.
+        neighboring partitions may be absent, which simply contributes no rows.
 
     Raises:
         ValueError: If the source identity does not name this measurement, or a
@@ -55,6 +57,14 @@ async def hydrate_year(
         return None
     following = await store.read(partition_key(source_identity, measurement, year + 1))
     partitions = [stored.data] if following is None else [stored.data, following.data]
+    if pd.Timestamp(
+        year=year, month=1, day=1, tz=timezone
+    ).utcoffset() > datetime.timedelta(0):  # type: ignore[operator]
+        preceding = await store.read(
+            partition_key(source_identity, measurement, year - 1)
+        )
+        if preceding is not None:
+            partitions.insert(0, preceding.data)
     # Parquet decoding and validation are CPU work on the caller's event loop.
     return await asyncio.to_thread(
         _local_year_frame, partitions, value_column, unit, year, timezone

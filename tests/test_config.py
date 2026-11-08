@@ -1,13 +1,17 @@
 """Unit tests for configuration module."""
 
 import datetime
+import json
+import zoneinfo
+from importlib import resources
+from pathlib import Path
 
 import pandas as pd
 import pydantic
 import pytest
 import pytz
 
-from shallweswim import config
+from shallweswim import config, harmonic_tides, util
 from shallweswim import types as sw_types
 from shallweswim.core.feeds import (
     CompositeFeed,
@@ -346,3 +350,159 @@ def test_config_unique_codes() -> None:
     """Test that all location codes are unique."""
     codes = [cfg.code for cfg in config.get_all_configs()]
     assert len(codes) == len(set(codes)), "Location codes must be unique"
+
+
+def _location_kwargs(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "code": "xyz",
+        "name": "Test",
+        "swim_location": "Test Beach",
+        "swim_location_link": "https://example.com",
+        "description": "Test description",
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "timezone": pytz.timezone("US/Eastern"),
+        "default_temperature_unit": "F",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_non_pytz_timezone_is_rejected() -> None:
+    """The snapshot builder localizes through pytz, so a ZoneInfo cannot publish."""
+    with pytest.raises(pydantic.ValidationError, match=r"xyz.*pytz"):
+        config.LocationConfig(
+            **_location_kwargs(timezone=zoneinfo.ZoneInfo("America/New_York"))  # type: ignore[arg-type]
+        )
+    for cfg in config.get_all_configs():
+        assert hasattr(cfg.timezone, "localize")
+
+
+def test_unknown_nwis_parameter_codes_are_rejected() -> None:
+    """The NWIS client converts and names columns for a fixed set of codes."""
+    with pytest.raises(pydantic.ValidationError):
+        config.NwisTempFeedConfig(site_no="01646500", parameter_cd="00020")  # type: ignore[arg-type]
+    with pytest.raises(pydantic.ValidationError):
+        config.NwisCurrentFeedConfig(site_no="01646500", parameter_cd="72255--1")  # type: ignore[arg-type]
+
+
+def test_static_charts_require_tide_and_prediction_currents() -> None:
+    """The static chart pages are built from tide events and predicted currents."""
+    flagged = _nyc_currents()
+    assert flagged.has_static_charts
+    with pytest.raises(pydantic.ValidationError, match="requires a tide_source"):
+        config.LocationConfig(**_location_kwargs(currents_source=flagged))  # type: ignore[arg-type]
+    observed = config.NwisCurrentFeedConfig(
+        site_no="01646500", parameter_cd="72255", has_static_charts=True
+    )
+    with pytest.raises(pydantic.ValidationError, match="prediction-kind"):
+        config.LocationConfig(
+            **_location_kwargs(currents_source=observed, tide_source=_nyc().tide_source)  # type: ignore[arg-type]
+        )
+
+
+def _nyc() -> config.LocationConfig:
+    return next(cfg for cfg in config.get_all_configs() if cfg.code == "nyc")
+
+
+def _nyc_currents() -> config.CoopsCurrentsFeedConfig:
+    currents = _nyc().currents_source
+    assert isinstance(currents, config.CoopsCurrentsFeedConfig)
+    return currents
+
+
+def test_static_chart_assets_exist_for_flagged_locations() -> None:
+    """Every chart path the code derives for a flagged location is on disk."""
+    static = Path(__file__).parent.parent / "shallweswim" / "static"
+    flagged = [
+        cfg
+        for cfg in config.get_all_configs()
+        if cfg.currents_source and cfg.currents_source.has_static_charts
+    ]
+    assert flagged
+    for cfg in flagged:
+        # Tide charts: `{type}+{hours}.png`, hours 0-5 (see get_chart_info).
+        for tide_type in sw_types.TideCategory:
+            for hours in range(6):
+                assert (
+                    static / "tidecharts" / f"{tide_type.value}+{hours}.png"
+                ).exists()
+        # Current charts: one per direction and magnitude bin.
+        for direction in sw_types.CurrentDirection:
+            for magnitude_bin in util.MAGNITUDE_BINS:
+                url = util.get_current_chart_filename(
+                    direction.value, magnitude_bin, cfg.code
+                )
+                assert (static.parent / url.lstrip("/")).exists(), url
+
+
+def test_every_configured_harmonic_model_loads_with_an_aware_epoch() -> None:
+    """A wrong model path or naive epoch would otherwise fail on every fetch."""
+    paths = {
+        cfg.tide_source.model_path
+        for cfg in config.get_all_configs()
+        if isinstance(cfg.tide_source, config.LocalHarmonicTideFeedConfig)
+    }
+    assert paths
+    for path in paths:
+        model = harmonic_tides.load_model(path)
+        assert model.epoch_utc.utcoffset() == datetime.timedelta(0), path
+
+
+def test_harmonic_model_rejects_a_naive_epoch() -> None:
+    """The epoch must name UTC; a naive one would be read as host-local time."""
+    raw = json.loads(
+        resources.files("shallweswim")
+        .joinpath("data/tides/dov_harmonics.json")
+        .read_text(encoding="utf-8")
+    )
+    raw["epoch_utc"] = "2025-06-25T00:00:00"
+    with pytest.raises(ValueError, match="UTC marker"):
+        harmonic_tides.HarmonicTideModel.from_dict(raw)
+
+
+def test_chart_info_sweep_only_names_existing_chart_assets() -> None:
+    """Every hours-since-tide yields one of the shipped tide chart images."""
+    from unittest.mock import MagicMock
+
+    from shallweswim.core import feeds, queries
+
+    static = Path(__file__).parent.parent / "shallweswim" / "static" / "tidecharts"
+    cfg = _nyc()
+    tide_time = datetime.datetime(2025, 4, 22, 0, 0)
+    tides = pd.DataFrame(
+        {"type": ["high", "low"], "prediction": [5.0, 0.0]},
+        index=pd.DatetimeIndex([tide_time, tide_time + datetime.timedelta(hours=12)]),
+    )
+    feed = MagicMock()
+    feed.has_data = True
+    feed.values = tides
+    for step in range(0, 121):
+        t = tide_time + datetime.timedelta(minutes=step * 6)  # 0.1 h steps
+        info = queries.get_chart_info({feeds.FEED_TIDES: feed}, cfg, t)
+        assert info is not None
+        assert (static / info.chart_filename).exists(), (step, info.chart_filename)
+
+
+def test_chart_info_more_than_a_day_after_the_last_tide() -> None:
+    """Whole days count: a tide 26 hours back is past the 5.5 hour boundary."""
+    from unittest.mock import MagicMock
+
+    from shallweswim.core import feeds, queries
+
+    tide_time = datetime.datetime(2025, 4, 22, 0, 0)
+    tides = pd.DataFrame(
+        {"type": ["high", "low"], "prediction": [5.0, 0.0]},
+        index=pd.DatetimeIndex([tide_time, tide_time + datetime.timedelta(hours=48)]),
+    )
+    feed = MagicMock()
+    feed.has_data = True
+    feed.values = tides
+
+    info = queries.get_chart_info(
+        {feeds.FEED_TIDES: feed}, _nyc(), tide_time + datetime.timedelta(hours=26)
+    )
+
+    assert info is not None
+    assert info.hours_since_last_tide == 26.0
+    assert info.chart_filename == "low+0.png"

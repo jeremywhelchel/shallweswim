@@ -60,6 +60,15 @@ class DataUnavailableError(Exception):
     pass
 
 
+class NoReadingError(DataUnavailableError):
+    """Raised when an observation frame holds no real reading in a column.
+
+    The feed is present and loaded, but every row is blank, so the condition is
+    absent rather than a fault; builders that treat that as an absent field
+    catch this and let any other `DataUnavailableError` map to HTTP 503.
+    """
+
+
 # =============================================================================
 # Helper functions
 # =============================================================================
@@ -164,11 +173,11 @@ def get_latest_row(df: pd.DataFrame, column: str) -> pd.Series:
         name is that row's timestamp
 
     Raises:
-        DataUnavailableError: If no row has a reading in the column
+        NoReadingError: If no row has a reading in the column
     """
     latest = df[column].last_valid_index()
     if latest is None:
-        raise DataUnavailableError(f"No row has a '{column}' reading")
+        raise NoReadingError(f"No row has a '{column}' reading")
     return cast(pd.Series, df.loc[latest])
 
 
@@ -849,8 +858,12 @@ def get_chart_info(
     row_time = row.name
 
     offset = t - row_time  # type: ignore[operator]
-    offset_hrs = offset.seconds / (60 * 60)
-    if offset_hrs > 5.5:
+    offset_hrs = offset.total_seconds() / (60 * 60)
+    # Charts 0-5 exist per tide type. From 5.5 hours on, the next tide is nearer
+    # than a sixth hour, so the opposite type's chart 0 is shown; below that
+    # the hour rounds half up, which never reaches 6 (Python's round() is
+    # half-to-even).
+    if offset_hrs >= 5.5:
         chart_num = 0
         INVERT = {
             TideCategory.HIGH: TideCategory.LOW,
@@ -858,7 +871,7 @@ def get_chart_info(
         }
         chart_type = INVERT[tide_type].value
     else:
-        chart_num = round(offset_hrs)
+        chart_num = int(offset_hrs + 0.5)
         chart_type = tide_type.value
 
     legacy_map_title = f"{chart_type.capitalize()} Water at New York"

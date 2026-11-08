@@ -698,6 +698,21 @@ LIVE_TEMP_PLOT_WINDOW = pd.Timedelta(hours=48)
 LIVE_TEMP_TREND_WINDOW = pd.Timedelta(hours=2)
 
 
+def _live_temp_window(live_temps: pd.DataFrame) -> pd.Series:
+    """Return the water temperatures inside the plot window, at least two rows.
+
+    Raises:
+        ValueError: If fewer than two rows fall inside the window
+    """
+    raw = live_temps["water_temp"].sort_index()
+    if len(raw) >= 1:
+        index = cast(pd.DatetimeIndex, raw.index)
+        raw = raw[index >= index[-1] - LIVE_TEMP_PLOT_WINDOW].copy()
+    if len(raw) < 2:
+        raise ValueError("Insufficient temperature data for plotting")
+    return raw
+
+
 def live_temp_plot_frame(live_temps: pd.DataFrame) -> pd.DataFrame:
     """Window recent water temperatures and their centered rolling average.
 
@@ -714,14 +729,9 @@ def live_temp_plot_frame(live_temps: pd.DataFrame) -> pd.DataFrame:
         "2-hour MA" columns
 
     Raises:
-        ValueError: If the frame has fewer than two rows
+        ValueError: If fewer than two rows fall inside the window
     """
-    if len(live_temps) < 2:
-        raise ValueError("Insufficient temperature data for plotting")
-
-    raw = live_temps["water_temp"].sort_index()
-    index = cast(pd.DatetimeIndex, raw.index)
-    raw = raw[index >= index[-1] - LIVE_TEMP_PLOT_WINDOW].copy()
+    raw = _live_temp_window(live_temps)
     index = cast(pd.DatetimeIndex, raw.index)
 
     half_window = LIVE_TEMP_TREND_WINDOW / 2
@@ -780,6 +790,9 @@ def generate_live_temp_plot(
         bytes: The plot as SVG bytes
     """
     logging.info(f"[{location_code}] Generating live temperature plot")
+    # Too little data is an expected condition, not an internal error, so it is
+    # checked before the logged section.
+    _live_temp_window(live_temps)
     try:
         live_fig = create_live_temp_plot(live_temps, station_name)
         plot_bytes = fig_to_bytes(live_fig)
@@ -834,6 +847,9 @@ def historic_monthly_plot_frame(
     wrapped = pd.concat(
         [previous_december, water_temp_by_year, next_january]
     ).sort_index(axis=1)
+    # The wrap relabels the earliest January and latest December under years
+    # the station has no data for; those are not plotted.
+    wrapped = wrapped.loc[:, wrapped.columns.isin(water_temp_by_year.columns)]
     smoothed = _historic_temperature_plot_frame(wrapped, policy)
 
     ref_date = today.replace(year=2020)

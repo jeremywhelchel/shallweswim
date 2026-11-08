@@ -79,9 +79,14 @@ class HarmonicTideModel:
                 f"Unsupported harmonic tide model schema: {raw.get('schema_version')}"
             )
 
-        epoch = datetime.datetime.fromisoformat(
-            raw["epoch_utc"].replace("Z", "+00:00")
-        ).astimezone(datetime.UTC)
+        epoch = datetime.datetime.fromisoformat(raw["epoch_utc"].replace("Z", "+00:00"))
+        if epoch.tzinfo is None:
+            # A naive epoch would be read as host-local time.
+            raise ValueError(
+                f"Harmonic tide model epoch_utc must carry a UTC marker: "
+                f"{raw['epoch_utc']!r}"
+            )
+        epoch = epoch.astimezone(datetime.UTC)
 
         constituents = tuple(
             HarmonicConstituent(

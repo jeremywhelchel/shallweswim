@@ -22,28 +22,14 @@
           "expiration_seconds": 10800.0,
           "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
           "historical": {
-            "available_years": [
-              2024,
-              2025
-            ],
-            "cached_years": [
-              2024,
-              2025
-            ],
+            "available_years": [2024, 2025],
+            "cached_years": [2024, 2025],
             "failed_years": {
               "2026": "timeout"
             },
-            "fetched_years": [
-              2025
-            ],
-            "missing_years": [
-              2026
-            ],
-            "required_years": [
-              2024,
-              2025,
-              2026
-            ]
+            "fetched_years": [2025],
+            "missing_years": [2026],
+            "required_years": [2024, 2025, 2026]
           },
           "key": "published/objects/sha256-historic.parquet",
           "last_error": "Station unavailable",
@@ -106,28 +92,14 @@
           "expiration_seconds": 600.0,
           "fetch_timestamp": "2026-09-13T14:00:01.250000Z",
           "historical": {
-            "available_years": [
-              2024,
-              2025
-            ],
-            "cached_years": [
-              2024,
-              2025
-            ],
+            "available_years": [2024, 2025],
+            "cached_years": [2024, 2025],
             "failed_years": {
               "2026": "timeout"
             },
-            "fetched_years": [
-              2025
-            ],
-            "missing_years": [
-              2026
-            ],
-            "required_years": [
-              2024,
-              2025,
-              2026
-            ]
+            "fetched_years": [2025],
+            "missing_years": [2026],
+            "required_years": [2024, 2025, 2026]
           },
           "key": "published/objects/sha256-historic-sdf.parquet",
           "next_fetch_after": "2026-09-13T14:10:00Z",

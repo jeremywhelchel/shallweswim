@@ -27,7 +27,12 @@ from typing import Annotated, Literal, TypedDict
 
 # Third-party imports
 import pytz
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
 
 # Local imports
 from shallweswim import types, util
@@ -542,10 +547,9 @@ class NwisCurrentFeedConfig(CurrentsFeedConfig, frozen=True):
     ]
 
     parameter_cd: Annotated[
-        str,
+        Literal["00055", "72255"],
         Field(
-            pattern=r"^\d+(?:--\d+)*$",  # Allows digits, or digits--digits, etc.
-            description="USGS parameter code for current velocity/direction (e.g., '72255--612188643')",
+            description="USGS parameter code the NWIS client maps to a current column: mean velocity in ft/s (00055 or 72255)",
         ),
     ]
 
@@ -621,10 +625,9 @@ class NwisTempFeedConfig(TempFeedConfig, frozen=True):
     ]
 
     parameter_cd: Annotated[
-        str,
+        Literal["00010", "00011"],
         Field(
-            default="00010",
-            description="USGS parameter code for water temperature. Default is '00010', but some stations may use '00011'.",
+            description="USGS parameter code for water temperature: '00010' is reported in Celsius and converted by the client, '00011' is already Fahrenheit.",
         ),
     ] = "00010"
 
@@ -1031,6 +1034,34 @@ class LocationConfig(BaseModel, frozen=True):
             description="If True, integration tests for this location must not be skipped on data unavailability"
         ),
     ] = False
+
+    @model_validator(mode="after")
+    def validate_timezone_is_pytz(self) -> "LocationConfig":
+        """Require a pytz zone, which the snapshot builder localizes through."""
+        if not isinstance(getattr(self.timezone, "zone", None), str) or not hasattr(
+            self.timezone, "localize"
+        ):
+            raise ValueError(
+                f"Location {self.code} timezone must be a pytz "
+                f"zone (pytz.timezone(...)), not {self.timezone!r}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_static_charts_sources(self) -> "LocationConfig":
+        """Require the sources the static chart pages are built from."""
+        if self.currents_source is None or not self.currents_source.has_static_charts:
+            return self
+        if self.tide_source is None:
+            raise ValueError(
+                f"Location {self.code} has_static_charts requires a tide_source"
+            )
+        if self.currents_source.source_type != types.DataSourceType.PREDICTION:
+            raise ValueError(
+                f"Location {self.code} has_static_charts requires a "
+                "prediction-kind currents_source"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_temperature_display_notes(self) -> "LocationConfig":

@@ -63,7 +63,7 @@ from shallweswim.core.feeds import (
     PLOT_LIVE_TEMPS,
     PlotName,
 )
-from shallweswim.core.queries import DataUnavailableError
+from shallweswim.core.queries import DataUnavailableError, NoReadingError
 from shallweswim.core.serving import LocationServing
 
 # The loaded generation lives in app.state.snapshot; see `serving_managers`.
@@ -334,7 +334,7 @@ def api_temperature_info(
 
     try:
         temp_reading = data_manager.get_current_temperature()
-    except DataUnavailableError:
+    except NoReadingError:
         return None
     water_temp_f = temp_reading.temperature
     water_temp_c = round(util.f_to_c(water_temp_f), 1)
@@ -408,7 +408,7 @@ def api_conditions_current_info(
         case types.DataSourceType.OBSERVATION:
             try:
                 current_info = ctx.data_manager.get_current_flow_info()
-            except DataUnavailableError:
+            except NoReadingError:
                 # No velocity in any row is absent, like a feed with no data.
                 current_info = None
         case _:

@@ -31,7 +31,7 @@ from shallweswim.config import (
 )
 from shallweswim.core.feeds import FEED_CURRENTS, FEED_LIVE_TEMPS, FEED_TIDES
 from shallweswim.core.manager import LocationDataManager
-from shallweswim.core.queries import DataUnavailableError
+from shallweswim.core.queries import DataUnavailableError, NoReadingError
 from tests.helpers import create_test_app, install_managers
 
 
@@ -232,7 +232,7 @@ def test_conditions_all_blank_temperature_is_absent(
         return feed_name in (FEED_LIVE_TEMPS, FEED_TIDES)
 
     mock_manager.has_feed_data.side_effect = has_feed_data_side_effect
-    mock_manager.get_current_temperature.side_effect = DataUnavailableError(
+    mock_manager.get_current_temperature.side_effect = NoReadingError(
         "No row has a 'water_temp' reading"
     )
     mock_manager.get_tide_info_at_time.return_value = create_mock_tide_info()
@@ -244,6 +244,24 @@ def test_conditions_all_blank_temperature_is_absent(
     data = response.json()
     assert data["temperature"] is None
     assert data["tides"] is not None
+
+
+def test_conditions_other_temperature_unavailability_returns_503(
+    app_with_mock_manager: Any,
+) -> None:
+    """Only a missing reading is a null field; other unavailability is a 503."""
+    app, mock_manager = app_with_mock_manager
+    mock_manager.has_data = True
+    mock_manager.has_feed_data.side_effect = lambda feed_name: (
+        feed_name == FEED_LIVE_TEMPS
+    )
+    mock_manager.get_current_temperature.side_effect = DataUnavailableError(
+        "Feed 'live_temps' data not available"
+    )
+
+    response = TestClient(app).get("/api/nyc/conditions")
+
+    assert response.status_code == 503
 
 
 def test_conditions_all_blank_observed_current_is_absent(
@@ -264,7 +282,7 @@ def test_conditions_all_blank_observed_current_is_absent(
         return feed_name == FEED_CURRENTS
 
     mock_manager.has_feed_data.side_effect = has_feed_data_side_effect
-    mock_manager.get_current_flow_info.side_effect = DataUnavailableError(
+    mock_manager.get_current_flow_info.side_effect = NoReadingError(
         "No row has a 'velocity' reading"
     )
 

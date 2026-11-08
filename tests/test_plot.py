@@ -8,6 +8,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+import pytz
 from freezegun import freeze_time
 from matplotlib.figure import Figure
 
@@ -408,7 +409,7 @@ def test_create_tide_current_plot_requires_enough_tides() -> None:
         description="Test location for tests",
         latitude=40.7128,
         longitude=-74.0060,
-        timezone=datetime.UTC,
+        timezone=pytz.UTC,
         default_temperature_unit="F",
         swim_location="Test Beach",
         swim_location_link="https://example.com/test-beach",
@@ -443,7 +444,7 @@ def _test_location_config() -> config_lib.LocationConfig:
         description="Test location for tests",
         latitude=40.7128,
         longitude=-74.0060,
-        timezone=datetime.UTC,
+        timezone=pytz.UTC,
         default_temperature_unit="F",
         swim_location="Test Beach",
         swim_location_link="https://example.com/test-beach",
@@ -736,6 +737,29 @@ def test_live_temp_plot_frame_requires_two_rows(rows: int) -> None:
         plot.live_temp_plot_frame(live_temps)
 
 
+def test_live_temp_plot_frame_requires_two_rows_inside_the_window() -> None:
+    """Rows older than the window do not count toward the two-row minimum."""
+    index = pd.DatetimeIndex(["2025-04-17 10:00", "2025-04-22 10:00"])
+    live_temps = pd.DataFrame({"water_temp": [55.0, 56.0]}, index=index)
+
+    with pytest.raises(ValueError, match="Insufficient temperature data"):
+        plot.live_temp_plot_frame(live_temps)
+
+
+def test_generate_live_temp_plot_does_not_log_insufficient_data_as_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Too little data is expected, so it is raised without an ERROR record."""
+    live_temps = pd.DataFrame(
+        {"water_temp": [55.0]}, index=pd.DatetimeIndex(["2025-04-22 10:00"])
+    )
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ValueError):
+        plot.generate_live_temp_plot(live_temps, "nyc", None)
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
 @pytest.mark.parametrize("cadence_minutes", [6, 30], ids=["six-minute", "half-hourly"])
 def test_live_temp_plot_frame_windows_by_time(cadence_minutes: int) -> None:
     """The live plot covers 48 hours and a 2-hour trend at any cadence."""
@@ -776,6 +800,9 @@ def test_historic_monthly_plot_frame_wraps_the_year(today: datetime.date) -> Non
     )
 
     df = plot.historic_monthly_plot_frame(hist_temps, today)
+
+    # Wrapping must not invent years the station never had.
+    assert set(df.columns) <= {2023, 2024, 2025, 2026}
 
     new_year = pd.Timestamp("2020-01-01" if today.month == 1 else "2021-01-01")
     before = df.loc[: new_year - pd.Timedelta(days=1)]

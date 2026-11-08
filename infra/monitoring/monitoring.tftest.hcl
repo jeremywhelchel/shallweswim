@@ -44,7 +44,7 @@ run "monitoring_plan" {
       strcontains(google_monitoring_alert_policy.repeated_feed_failures.documentation[0].subject, "$${metric.label.location}") &&
       strcontains(google_monitoring_alert_policy.repeated_feed_failures.documentation[0].subject, "$${metric.label.feed}")
     )
-    error_message = "Feed failures must alert per location and feed at three within forty minutes: the job attempts a feed once per ten-minute run, so a thirty-minute window holds two or three failures and flaps."
+    error_message = "Feed failures must alert per location and feed at three within forty minutes: a failing ten-minute feed is attempted once per ten-minute run, so a thirty-minute window holds two or three failures and flaps."
   }
 
   assert {

@@ -282,6 +282,13 @@ Notes:
   and failed years) are not in Cloud Monitoring; add them only if the logs
   leave a gap. The app treats a location as having data if any feed works;
   per-location critical feeds should follow production data and user impact.
+- Decide the "Repeated feed failures" alert policy given the run-skipping
+  retry ladder. A three-hour or daily feed that keeps failing is attempted
+  every third run once its streak passes five (DATA_PIPELINE.md, "The serving
+  cycle"), so the forty-minute window then holds one or two failures and the
+  incident can auto-close while the feed is still down. Options: cap the
+  ladder at the job cadence for the job, so every failing feed is attempted
+  every run, or widen the alert window for long-interval feeds.
 - Evaluate dead-link monitoring for configured source, swim-location, webcam,
   and citation URLs. Keep it separate from data-feed health so broken reference
   links do not page like production data outages.
@@ -347,6 +354,24 @@ Notes:
   if the current naming keeps causing confusion.
 - Remove defensive `hasattr` patterns and similar dynamic checks where typed
   interfaces or explicit protocols would make the boundary clearer.
+- Manifest feed state discriminator. `FeedObject` carries no state: a failing
+  entry is implied by `consecutive_failures > 0` plus nullable fields, and
+  `feed_state.restored_state` rebuilds the state from them, which the
+  ARCHITECTURE.md State standard says a persisted form should not require.
+  Add a `state` discriminator (DATA_PIPELINE.md, "What a manifest carries",
+  marks it pending). The manifest model forbids extra fields, so a reader
+  that predates the field cannot parse a manifest that has it, and the sweep
+  then blocks on it (`snapshot/gc.py` module docstring). Roll it out in two
+  phases: first deploy readers (web service and job) that accept the field as
+  optional and infer it when absent, and only after every reader runs that
+  build deploy the writer that emits it and bump `SCHEMA_VERSION`.
+- Plot retry within one run. `LocationDataManager._cycle` increments on every
+  `update_once()`, and `update.serve_location` re-enters `update_once()` up to
+  once per feed after a feed failure, so a plot job that failed can be
+  resubmitted for the same frame within a single job run, contrary to the
+  ARCHITECTURE.md "Retry" bullet's intent. Decide whether the cycle should be
+  counted per run (for example, incremented by the job once per
+  `serve_location`) rather than per `update_once()` call.
 
 ### Test And Tooling Maintenance
 

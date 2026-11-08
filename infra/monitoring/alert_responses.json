@@ -57,7 +57,7 @@
     "policy": "Repeated feed failures",
     "urgency": "Wait, then check once",
     "title": "Feed failing: ${metric.label.location} ${metric.label.feed}",
-    "action": "Request the URL in the feed's error by hand. A timeout, refused connection, or 5xx is the provider's outage and needs nothing; a 4xx, a changed format, or a validation error is a code change. The incident closes on its own after the feed recovers."
+    "action": "Request the URL in the feed's error by hand. A timeout, refused connection, or 5xx is the provider's outage and needs nothing; a 4xx, a changed format, or a validation error is a code change. The incident closes on its own after the feed recovers; for a three-hour or daily feed it can also close while the feed is still failing, because the job then attempts it only every third run, so check the feed's latest feed_update before calling it recovered."
   },
   "snapshot_feed_stale": {
     "policy": "Snapshot feed stale",

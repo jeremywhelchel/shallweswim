@@ -176,10 +176,20 @@ the feeds after it, one re-entry per feed at most.
 
 A failed fetch schedules the next attempt through the shared retry ladder
 (`FEED_RETRY_INTERVALS`: 1, 2, 5, 10, 20, 30 minutes), indexed by the feed's
-consecutive failure count, and never later than the feed's own interval. The
-count is restored from the manifest, so the ladder climbs across runs. Because
-the job cannot act before it starts, the first three steps of that ladder mean
-"next run". A due feed the cycle never reaches, because a defect stopped the
+consecutive failure count; a step longer than the feed's own interval is cut
+to the interval. The count is restored from the manifest, so the ladder climbs
+across runs, and the job can act on a step only at a run: restoration
+attempts a feed whose retry falls due before the next run starts. With the
+ten-minute cadence that makes the attempt pattern depend on the interval:
+
+- A ten-minute feed (live temperature, observed currents) has every step cut
+  to ten minutes, so it is attempted on every run while it fails.
+- A longer feed (historical temperature, predictions) is attempted on each of
+  its first five failing runs, because the 1, 2, 5, and 10 minute steps all
+  fall due before the next run. The 20-minute step then skips one run and the
+  30-minute step two, so from the fifth failure on it is attempted every third
+  run (runs 1 to 5, 7, 10, 13, and so on, which
+  `tests/test_update_job.py` pins). A due feed the cycle never reaches, because a defect stopped the
 cycle before it, is **unreached**: its entry is carried unchanged, but it
 counts as unpublished and its freshness warns (see
 [Carry-forward](#carry-forward)).
@@ -275,6 +285,7 @@ plot:
 | `fetch_timestamp` | when the served frame was fetched |
 | `next_fetch_after`, `expiration_seconds` | the feed's schedule, restored by the next run |
 | `record_count` | rows in the served frame |
+| `state` | `fetched` or `failing`, the discriminator restoration matches on, with the failure fields present only on a failing entry (pending: TODO.md, "Manifest feed state discriminator") |
 | `consecutive_failures`, `last_error` | the source's failure state |
 | `timezone` | the location's timezone |
 | `historical` | the historical feed's year diagnostics, when it is one |

@@ -117,15 +117,19 @@ resource "google_monitoring_alert_policy" "repeated_feed_failures" {
     subject   = local.alert_subject.repeated_feed_failures
     mime_type = "text/markdown"
     content = join("\n\n", [
-      "At least three unexpected failures for the same feed and location within 40 minutes, which is three consecutive runs of the ten-minute job. Expected station-unavailable outcomes are excluded. The incident names the location and feed; that feed's feed_update events say why the fetch failed (MONITORING.md \"Log queries\").",
+      "At least three unexpected failures for the same feed and location within 40 minutes. A failing ten-minute feed is attempted every run of the ten-minute job; a three-hour or daily feed is attempted on its first five failing runs, then every third run, so this incident can close while such a feed is still failing. Expected station-unavailable outcomes are excluded. The incident names the location and feed; that feed's feed_update events say why the fetch failed (MONITORING.md \"Log queries\").",
       local.alert_guidance.repeated_feed_failures,
     ])
   }
 
-  # The job attempts each due feed once per ten-minute run, so a feed that
-  # keeps failing produces one failure per run. The window is forty minutes
-  # so it always holds at least three of them: a thirty-minute window holds
-  # two or three as it slides, and the incident flaps open and closed.
+  # A failing ten-minute feed is attempted on every ten-minute run, one
+  # failure per run. The window is forty minutes so it always holds at least
+  # three of them: a thirty-minute window holds two or three as it slides,
+  # and the incident flaps open and closed. A three-hour or daily feed is
+  # attempted on its first five failing runs and then every third run, as the
+  # retry ladder outgrows the cadence, so for it this window holds only one
+  # or two failures late in a streak and the incident may close while the
+  # feed is still down (MONITORING.md, "Terraform policies").
   conditions {
     display_name = "At least 3 feed failures in 40m"
 

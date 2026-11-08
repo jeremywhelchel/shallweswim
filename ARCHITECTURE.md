@@ -747,9 +747,12 @@ frame version (`FrameVersion`: fetch timestamp and frame identity, from
   (`validate_result`), so a malformed result fails its own job without
   stopping the harvest of the others.
 - **Retry**: a `Failed` job is not resubmitted for the same frame within the
-  serving cycle it failed in (`update_once()` counts cycles); a newer frame or
-  the next cycle may resubmit. The publishing job runs one cycle per process,
-  so in production a failure is retried by the next run.
+  `update_once()` call it failed in (`update_once()` counts its calls as
+  cycles); a newer frame or the next call may resubmit. The publishing job
+  runs one serving cycle per process, but `update.serve_location` re-enters
+  `update_once()` after a feed failure, so within one run a failed plot can
+  be resubmitted for the same frame (pending: TODO.md, "Plot retry within
+  one run").
 - **Too few rows** is not a state: a feed with fewer rows than its minimum
   (`LIVE_PLOT_MIN_ROWS`, `HISTORIC_PLOT_MIN_ROWS`) is not submitted, logged at
   DEBUG, until a later frame has enough.
@@ -923,12 +926,13 @@ The transitions are pure functions that take the clock as a parameter:
 `Feed.update()` runs the transitions, and `Feed.restore(state)` is the only
 way code outside the feed sets its state. `run_result(state, now)` is the
 one classification of what a run did with a feed, a `FeedRunResult`, judged
-at the instant the cycle ended:
+at the instant the cycle began, after restoration, so a cycle that outlasts
+the cadence cannot turn a held feed unreached:
 
 | Result | States | Manifest | Run summary | Freshness |
 | --- | --- | --- | --- | --- |
 | `FETCHED` | `Fetched` | its frame | published | `success`, INFO |
-| `HELD` | `Held` or `HeldFailing`, not due | base entry byte for byte | published | `held`, INFO |
+| `HELD` | `Held` or `HeldFailing`, not due | base entry byte for byte | published | `held`, INFO; `carried` or `stale`, WARNING, when the base entry is `failing` |
 | `UNREACHED` | `Unfetched`, or `Held`/`HeldFailing` due, so a defect stopped the cycle first | base entry byte for byte | unpublished | `carried` or `stale`, WARNING |
 | `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields | published only with a `last_good` | `success` with a frame, else `carried` or `stale`, WARNING |
 

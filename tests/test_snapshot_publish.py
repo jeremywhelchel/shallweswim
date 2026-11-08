@@ -712,6 +712,50 @@ async def test_held_feed_keeps_its_base_entry_and_plots_exactly(caplog) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held_after", "outcome"),
+    [
+        (datetime.timedelta(minutes=2), "carried"),
+        (datetime.timedelta(hours=2), "stale"),
+    ],
+)
+async def test_a_held_feed_with_a_failing_entry_is_carried_not_held(
+    caplog, held_after: datetime.timedelta, outcome: str
+) -> None:
+    """Between ladder retries a failing feed reads as failing, not current.
+
+    The run holds it, a restored failing feed whose retry is not due, so its
+    failing base entry is carried unchanged; its freshness follows the carried
+    rule by the served frame's age. A held feed with a fetched entry stays
+    `held`.
+    """
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store, sample_snapshot(live_fetch_timestamp=NOW), run_id="run-1", now=NOW
+    )
+    failed = sample_snapshot(
+        failures={FeedName.LIVE_TEMPS: feed_failure(FeedName.LIVE_TEMPS)}
+    )
+    await publish(
+        store, failed, run_id="run-2", now=NOW + datetime.timedelta(minutes=1)
+    )
+
+    holds = {name: feed_hold(name) for name in (FeedName.LIVE_TEMPS, FeedName.TIDES)}
+    with caplog.at_level(logging.INFO):
+        await publish(
+            store, sample_snapshot(holds=holds), run_id="run-3", now=NOW + held_after
+        )
+
+    events = _freshness(caplog)
+    live = events[FeedName.LIVE_TEMPS]
+    assert live.outcome == outcome
+    assert live.levelno == logging.WARNING
+    assert live.age_seconds == int(held_after.total_seconds())
+    assert events[FeedName.TIDES].outcome == "held"
+    assert events[FeedName.TIDES].levelno == logging.INFO
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_holds_every_feed_publishes_nothing(caplog) -> None:
     """The `unchanged` outcome becomes reachable once no feed is due."""
     objects = MemoryObjectStore()

@@ -13,11 +13,12 @@ failing now, which the per-feed freshness event reports.
 
 A feed the run did not attempt keeps its base entry byte for byte, failure
 fields included, and its plots come with it. One held because its restored
-schedule said it was not due (including a restored failing feed whose next
-retry is not due) is the normal state of a feed whose own interval is longer
-than the job cadence, so its freshness is `held` at INFO. One the cycle never
-reached, because a defect stopped the cycle first, is reported like a failed
-feed: `carried`, or `stale` by the age rule, at WARNING.
+schedule said it was not due is the normal state of a feed whose own interval
+is longer than the job cadence, so its freshness is `held` at INFO. A
+restored failing feed whose next retry is not due is held too, but its source
+is still failing, so its freshness is reported like a failed feed's:
+`carried`, or `stale` by the age rule, at WARNING. One the cycle never
+reached, because a defect stopped the cycle first, is reported the same way.
 
 A current generation an older schema version wrote is superseded
 (`SupersededManifest`): assembly logs a WARNING and proceeds with no base
@@ -219,7 +220,11 @@ def _log_freshness(
     one. A failed feed, an unreached one (due, but the cycle never attempted
     it), and an absent one warn: an unreached feed's entry is carried
     unchanged like a held one's, but nothing vouches that its frame is
-    current, so it is `carried` like a failed feed. A carried feed whose age has
+    current, so it is `carried` like a failed feed. A held feed whose carried
+    entry is failing (restored failing, its next ladder retry not due) is
+    `carried` too: its source failed when last attempted, so between retries
+    it is described as on the retry runs, not as current. It still counts as
+    published in the run summary. A carried feed whose age has
     passed its own interval plus the health buffer is `stale`: the served
     frame is older than the feed's rule allows, whatever the cause, and that
     verdict is what pages.
@@ -237,7 +242,11 @@ def _log_freshness(
             hold = built.holds.get(feed_name)
             if feed_name in built.feeds:
                 outcome = FRESHNESS_SUCCESS
-            elif hold is not None and hold.result is FeedRunResult.HELD:
+            elif (
+                hold is not None
+                and hold.result is FeedRunResult.HELD
+                and not isinstance(feed_object, FailingFeedObject)
+            ):
                 outcome = FRESHNESS_HELD
             elif (
                 feed_object.expiration_seconds is not None

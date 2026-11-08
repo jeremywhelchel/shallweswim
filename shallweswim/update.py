@@ -234,8 +234,8 @@ def _location_counts(
 
     Args:
         location_feeds: The feeds a manager holds, None for unconfigured ones.
-        now: Naive UTC instant the cycle ended, the same one snapshot building
-            classifies with.
+        now: Naive UTC instant the cycle began, after schedule restoration,
+            the same one snapshot building classifies with.
 
     Returns:
         Tuple of attempted feed count, published feed count, total published row
@@ -487,21 +487,28 @@ async def publish_locations(
             None if base is None else base.locations.get(manager.config.code),
             cadence=cadence,
         )
+    # One instant classifies every feed for both the counts and the snapshot,
+    # so a feed falling due between them cannot make the two disagree. It is
+    # the instant the cycle began, after restoration: restoration holds only
+    # a feed due after the next run starts, so at this instant no held feed is
+    # due, while a restored failing feed due now that the cycle left untouched
+    # was indeed unreached. Judged at the cycle's end, a cycle outlasting the
+    # cadence would turn a legitimately held feed unreached.
+    cycle_start = utc_now()
     await asyncio.gather(
         *(serve_location_and_collect_plots(manager) for manager in managers)
     )
-    # One instant classifies every feed for both the counts and the snapshot,
-    # so a feed falling due between them cannot make the two disagree.
-    cycle_end = utc_now()
     # The feeds themselves carry the capture counts; the manager exposes no
     # other accessor for them.
-    results = [_location_counts(manager._feeds, now=cycle_end) for manager in managers]
+    results = [
+        _location_counts(manager._feeds, now=cycle_start) for manager in managers
+    ]
 
     # The publisher skips the run when the assembled manifest can reference
     # nothing at all, so no location is dropped here.
     snapshot = Snapshot(
         locations={
-            manager.config.code: build_location_snapshot(manager, now=cycle_end)
+            manager.config.code: build_location_snapshot(manager, now=cycle_start)
             for manager in managers
         }
     )

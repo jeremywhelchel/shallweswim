@@ -821,8 +821,9 @@ def test_a_restored_failing_feed_not_due_is_held(
     """A failing entry whose ladder retry is not due is held, not failed.
 
     The run never attempts it, so it learned nothing new: the base entry is
-    carried byte for byte, the run counts it as published, and its freshness
-    outcome is `held` at INFO rather than `carried`.
+    carried byte for byte and the run counts it as published. Its source is
+    still failing, though, so its freshness is `carried` at WARNING, as on
+    the runs that retry it, rather than `held`.
     """
     coops_client, nwis_client, store = _install_publish_environment(
         monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
@@ -858,9 +859,61 @@ def test_a_restored_failing_feed_not_due_is_held(
 
     events = {record.feed: record for record in _freshness_records(caplog)}
     historic = events[feeds.FeedName.HISTORIC_TEMPS]
+    assert historic.outcome == "carried"
+    assert historic.levelno == logging.WARNING
+    # A held feed with a fetched entry is still current by its own schedule.
+    assert events[feeds.FeedName.TIDES].outcome == "held"
+    assert events[feeds.FeedName.TIDES].levelno == logging.INFO
+
+    summary = _summary_record(caplog)
+    assert summary.outcome == "success"
+    assert "4 of 4 feeds published" in summary.getMessage()
+
+
+def test_a_held_feed_falling_due_during_a_long_cycle_stays_held(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Feeds are classified at the instant the cycle began, not when it ended.
+
+    The historic feed is held, due after the next run starts but before a
+    cycle that outlasts the cadence ends. Judged at the cycle's end it would
+    be unreached, making the run `partial`; judged at its start it is held.
+    """
+    coops_client, nwis_client, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    assert update.main([]) == 0
+    _edit_published_feed(
+        store,
+        "obs",
+        feeds.FeedName.HISTORIC_TEMPS,
+        next_fetch_after=utc_now().replace(tzinfo=datetime.UTC)
+        + update.JOB_CADENCE
+        + datetime.timedelta(minutes=5),
+    )
+    calls_after_first = _provider_calls(coops_client, nwis_client)
+
+    # The cycle takes an hour by the job's clock: once every location's cycle
+    # has run, the clock the job reads has moved past the held feed's due time.
+    late = {"offset": datetime.timedelta(0)}
+    real_serve = update.serve_location_and_collect_plots
+
+    async def slow_serve(manager: manager_module.LocationDataManager) -> None:
+        await real_serve(manager)
+        late["offset"] = datetime.timedelta(hours=1)
+
+    monkeypatch.setattr(update, "serve_location_and_collect_plots", slow_serve)
+    monkeypatch.setattr(update, "utc_now", lambda: utc_now() + late["offset"])
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert update.main([]) == 0
+
+    # The held feed was not attempted.
+    assert _provider_calls(coops_client, nwis_client)[3] == calls_after_first[3]
+    events = {record.feed: record for record in _freshness_records(caplog)}
+    historic = events[feeds.FeedName.HISTORIC_TEMPS]
     assert historic.outcome == "held"
     assert historic.levelno == logging.INFO
-
     summary = _summary_record(caplog)
     assert summary.outcome == "success"
     assert "4 of 4 feeds published" in summary.getMessage()

@@ -54,6 +54,8 @@ class CountingObjectStore(MemoryObjectStore):
         super().__init__()
         self.reads: list[str] = []
         self.fail: bool = False
+        # What a failing read raises.
+        self.failure: Exception = RuntimeError("bucket unreachable")
         self.block: asyncio.Event | None = None
         # When set, failing and blocking apply only to keys under this prefix.
         self.only: str | None = None
@@ -62,7 +64,7 @@ class CountingObjectStore(MemoryObjectStore):
         self.reads.append(key)
         affected = self.only is None or key.startswith(self.only)
         if self.fail and affected:
-            raise RuntimeError("bucket unreachable")
+            raise self.failure
         if self.block is not None and affected:
             await self.block.wait()
         return await super().read(key)
@@ -376,7 +378,7 @@ async def test_hung_refresh_times_out_and_releases_the_lock(
     assert event.levelno == logging.WARNING
     assert event.outcome == "failed"
     assert event.generation_id == new_generation
-    assert "timed out" in event.getMessage()
+    assert "timed out after" in event.getMessage()
 
     # The next check waits a full interval, then succeeds once reads recover.
     objects.block.set()
@@ -387,6 +389,26 @@ async def test_hung_refresh_times_out_and_releases_the_lock(
     clock.advance(1)
     await state.check_and_refresh()
     assert state.generation_id == new_generation
+
+
+@pytest.mark.asyncio
+async def test_a_store_timeout_is_reported_as_itself_not_as_the_check_bound(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A store client's own TimeoutError is not the check's bound expiring."""
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    objects.fail = True
+    objects.failure = TimeoutError("socket read timed out")
+
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    with caplog.at_level(logging.DEBUG):
+        await state.check_and_refresh()
+
+    (event,) = _snapshot_events(caplog)
+    assert event.outcome == "failed"
+    assert "socket read timed out" in event.getMessage()
+    assert "timed out after" not in event.getMessage()
 
 
 # =============================================================================

@@ -165,15 +165,20 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
   const showsObservedFlow = Boolean(features?.currents && !showsWaterMovement);
   const hasWaterMovementControls =
     supportsWaterMovementPlanning || supportsWaterMovementDetail;
-  const plannerCapabilities: PlannerCapabilities = {
-    planning: supportsWaterMovementPlanning,
-    detailPlotType,
-    timezone: location?.metadata.timezone ?? "UTC",
-  };
-  const planner = parsePlannerState(
-    searchParams,
-    plannerCapabilities,
-    new Date(),
+  const plannerTimezone = location?.metadata.timezone ?? "UTC";
+  const plannerCapabilities: PlannerCapabilities = useMemo(
+    () => ({
+      planning: supportsWaterMovementPlanning,
+      detailPlotType,
+      timezone: plannerTimezone,
+    }),
+    [supportsWaterMovementPlanning, detailPlotType, plannerTimezone],
+  );
+  // Parsed once per URL and capability change rather than on every render;
+  // an event re-parses at its own moment (see `applyPlanner`).
+  const planner = useMemo(
+    () => parsePlannerState(searchParams, plannerCapabilities, new Date()),
+    [searchParams, plannerCapabilities],
   );
   const plannerAt = planner.time.kind === "planned" ? planner.time.at : null;
   const conditions = useConditionsView(locationCode, plannerAt);

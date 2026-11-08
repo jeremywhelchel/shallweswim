@@ -344,9 +344,12 @@ observed when it started:
   not erase a recorded error. Unlike a held feed it counts as unpublished in
   the run summary and its freshness is `carried` or `stale`.
 - `feed_state.run_result` is the one classification of fetched, held,
-  unreached, and failed, judged at the instant the cycle ended: snapshot
-  building and the run summary match on it, and the freshness events read
-  the hold record (`FeedHold.result`) snapshot building wrote.
+  unreached, and failed, judged at the instant the cycle began, after
+  schedule restoration: snapshot building and the run summary match on it,
+  and the freshness events read the hold record (`FeedHold.result`) snapshot
+  building wrote. Restoration holds only a feed due after the next run
+  starts, so none is due at that instant; judged at the cycle's end, a cycle
+  that outlasted the cadence would turn a held feed unreached.
 - A **failed** feed, one whose attempt this run failed with no frame in this
   process, keeps the base entry published for the same source: the object,
   its fetch timestamp, and its record count stay, while the entry becomes
@@ -368,9 +371,13 @@ repeatedly failing feed publishes a manifest and no object.
 After assembly, whether or not the generation is promoted, the job logs one
 `component=snapshot` `operation=freshness` event per location and configured
 feed with `outcome` `success` (fetched), `held` (not due, as carry-forward
-classifies it, so a restored failing feed waiting on its ladder retry is
-`held`), `carried` (attempted and failed, or unreached), `stale`, or `absent`
-and the served frame's `age_seconds`. A carried feed becomes `stale`
+classifies it, with a `fetched` entry), `carried` (attempted and failed,
+unreached, or held with a `failing` entry, a restored failing feed waiting on
+its ladder retry), `stale`, or `absent` and the served frame's
+`age_seconds`. A held failing feed still counts as published in the run
+summary, but its source failed when last attempted, so between ladder
+retries its freshness says so on every run rather than only on the runs
+that retry it. A carried feed becomes `stale`
 once its age passes its own interval plus `HEALTH_CHECK_BUFFER`, the rule
 `/api/status` applies, so the verdict comes from the feed's own interval and
 the one alert policy on it needs no thresholds. Fetched and held are INFO;

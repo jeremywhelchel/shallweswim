@@ -226,8 +226,11 @@ class SnapshotState:
         started = time.monotonic()
         held = held_snapshot(self._state)
         pointer: CurrentPointer | None = None
+        # Kept so a failure can tell this bound's expiry from a TimeoutError
+        # raised inside it, such as a store client's own socket timeout.
+        bound = asyncio.timeout(timeout)
         try:
-            async with asyncio.timeout(timeout):
+            async with bound:
                 pointer = await read_pointer(self._store)
                 if pointer is None:
                     _log_no_pointer(held, empty_severity)
@@ -250,7 +253,14 @@ class SnapshotState:
             # that loaded no generation has nothing to serve; a failed refresh
             # over an already loaded generation stays WARNING and pages through
             # the bundle-age alert instead.
-            _log_failure(error, timeout, severity, started, pointer, held)
+            _log_failure(
+                error,
+                timeout if bound.expired() else None,
+                severity,
+                started,
+                pointer,
+                held,
+            )
             return
         finally:
             self._last_check = time.monotonic()
@@ -317,7 +327,7 @@ def _log_superseded(
 
 def _log_failure(
     error: Exception,
-    timeout: float,
+    expired_timeout: float | None,
     severity: int,
     started: float,
     pointer: CurrentPointer | None,
@@ -327,11 +337,25 @@ def _log_failure(
 
     The event names the generation being loaded when the pointer was read
     before the failure, and otherwise the generation still served; the message
-    says which.
+    says which. Only the check's own bound expiring reads as a timeout; any
+    other exception, a store client's socket `TimeoutError` included, is
+    reported as itself.
+
+    Args:
+        error: The exception the check raised.
+        expired_timeout: The check's bound in seconds when that bound expired,
+            otherwise None.
+        severity: Level the event is logged at.
+        started: Monotonic instant the check started.
+        pointer: The pointer read before the failure, if any.
+        held: The generation still served, if any.
     """
-    reason = (
-        f"timed out after {timeout:g}s" if isinstance(error, TimeoutError) else error
-    )
+    if expired_timeout is not None:
+        reason = f"timed out after {expired_timeout:g}s"
+    else:
+        # An exception with no message, as a bare TimeoutError often is,
+        # still names its type.
+        reason = str(error) or repr(error)
     generation_id: str | None
     if pointer is not None:
         generation_id = pointer.generation_id

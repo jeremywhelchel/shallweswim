@@ -239,7 +239,9 @@ root: the whole repository is the Docker build context, and
 
 It refuses to run unless `SHALLWESWIM_ARCHIVE_BUCKET`, `CLOUDSDK_CORE_PROJECT`,
 and `CLOUDSDK_RUN_REGION` are set, and each deploy step fails if the bucket or
-region substitution reaches Cloud Build empty. The build runs as
+region substitution reaches Cloud Build empty. With `--build-only` it builds
+and pushes the image and deploys nothing (the `_DEPLOY` substitution at `0`),
+needs no bucket, and prints the image to deploy. The build runs as
 `shallweswim-ci`, passed with `--service-account`; the project, region, and
 bucket reach the manifests as substitutions, and the image tag is the build
 id. A build that changes the manifest schema version deploys by the procedure
@@ -493,16 +495,16 @@ first, by hand:
      --project="$CLOUDSDK_CORE_PROJECT" --location="$CLOUDSDK_RUN_REGION"
    ```
 
-2. Build and push the image without deploying anything. With the bucket
-   substitution empty, both deploy steps refuse before touching the service
-   or the job, so the build reports failure after the image is pushed. The
-   image tag is the build id `gcloud builds submit` prints.
+2. Build and push the image without deploying anything. `--build-only`
+   passes `_DEPLOY=0`, so both deploy steps log that the deploy is skipped
+   and exit successfully without touching the service or the job. The
+   build's log is not streamed in this mode (follow it at the URL gcloud
+   prints); the image tag is the build id, and the script prints it on its
+   last line as the `IMAGE=` assignment the next steps use, so set it from
+   that line.
 
    ```bash
-   gcloud builds submit --config infra/cloudbuild.yaml \
-     --project="$CLOUDSDK_CORE_PROJECT" \
-     --service-account="projects/$CLOUDSDK_CORE_PROJECT/serviceAccounts/shallweswim-ci@$CLOUDSDK_CORE_PROJECT.iam.gserviceaccount.com" \
-     --substitutions=_ARCHIVE_BUCKET="",_REGION="$CLOUDSDK_RUN_REGION"
+   ./infra/build_and_deploy.sh --build-only
    IMAGE="$CLOUDSDK_RUN_REGION-docker.pkg.dev/$CLOUDSDK_CORE_PROJECT/gcr/shallweswim:BUILD_ID"
    ```
 

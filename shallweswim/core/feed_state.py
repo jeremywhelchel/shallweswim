@@ -300,11 +300,17 @@ def run_result(state: FeedState, now: datetime.datetime) -> FeedRunResult:
     unreached once it is: restoration makes a failing entry due before the
     next run `HeldFailing` due now, so the state alone cannot say whether the
     cycle skipped it legitimately. The caller passes one instant for every
-    consumer of a run, so they all classify alike.
+    consumer of a run, so they all classify alike, and that instant is the
+    one the cycle began at, after restoration. Restoration holds a feed only
+    when it falls due after the next run starts, so at the cycle's start no
+    `Held` feed is due, while a `HeldFailing` feed due now that is still in
+    that state after the cycle was never attempted. Judged at the cycle's
+    end instead, a cycle that outlasted the cadence would classify a
+    legitimately held feed as unreached.
 
     Args:
         state: The feed's state after the run's serving cycle.
-        now: Naive UTC instant the cycle ended.
+        now: Naive UTC instant the cycle began, after schedule restoration.
 
     Returns:
         The feed's result for this run.

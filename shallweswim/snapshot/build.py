@@ -45,9 +45,9 @@ def build_location_snapshot(
 
     Args:
         manager: The location's data manager.
-        now: Naive UTC instant the cycle ended, which `feed_state.run_result`
-            judges a restored feed's due time against; the run summary
-            classifies with the same instant.
+        now: Naive UTC instant the cycle began, after schedule restoration,
+            which `feed_state.run_result` judges a restored feed's due time
+            against; the run summary classifies with the same instant.
 
     Returns:
         The location's feeds, failures, and plots ready for serialization.

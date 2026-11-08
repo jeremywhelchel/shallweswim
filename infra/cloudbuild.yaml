@@ -15,6 +15,12 @@ substitutions:
   # repository never hard-codes a bucket name; build_and_deploy.sh supplies it
   # from SHALLWESWIM_ARCHIVE_BUCKET and both deploy steps fail if it is empty.
   _ARCHIVE_BUCKET: ""
+  # Exactly "1" runs the two deploy steps; anything else makes the build push
+  # the image and stop, both deploy steps exiting successfully without
+  # touching the service or the job. build_and_deploy.sh --build-only passes
+  # "0" for a manifest schema change (infra/README.md, "Deploying a manifest
+  # schema change"); the default keeps every other build deploying.
+  _DEPLOY: "1"
 
 # The build runs as the deploy identity, shallweswim-ci in the target project;
 # build_and_deploy.sh passes it with --service-account, derived from
@@ -45,6 +51,10 @@ steps:
       - -c
       - |
         set -euo pipefail
+        if [ "${_DEPLOY}" != "1" ]; then
+          echo "Build only (_DEPLOY=${_DEPLOY}): image ${_IMAGE_NAME}:${BUILD_ID} pushed; service deploy skipped."
+          exit 0
+        fi
         if [ -z "${_ARCHIVE_BUCKET}" ] || [ -z "${_REGION}" ]; then
           echo "ERROR: the _ARCHIVE_BUCKET or _REGION substitution is empty." >&2
           echo "Set SHALLWESWIM_ARCHIVE_BUCKET and CLOUDSDK_RUN_REGION in the operator" >&2
@@ -67,6 +77,10 @@ steps:
       - -c
       - |
         set -euo pipefail
+        if [ "${_DEPLOY}" != "1" ]; then
+          echo "Build only (_DEPLOY=${_DEPLOY}): image ${_IMAGE_NAME}:${BUILD_ID} pushed; capture job deploy skipped."
+          exit 0
+        fi
         if [ -z "${_ARCHIVE_BUCKET}" ] || [ -z "${_REGION}" ]; then
           echo "ERROR: the _ARCHIVE_BUCKET or _REGION substitution is empty." >&2
           echo "Set SHALLWESWIM_ARCHIVE_BUCKET and CLOUDSDK_RUN_REGION in the operator" >&2

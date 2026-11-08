@@ -248,9 +248,12 @@ class Feed(BaseModel, abc.ABC):
         match self._state:
             case Unfetched():
                 return None
-            case Held(due_at=due_at) | Fetched(due_at=due_at):
-                return due_at
-            case HeldFailing(due_at=due_at) | Failing(due_at=due_at):
+            case (
+                Held(due_at=due_at)
+                | Fetched(due_at=due_at)
+                | HeldFailing(due_at=due_at)
+                | Failing(due_at=due_at)
+            ):
                 return due_at
             case _:
                 assert_never(self._state)

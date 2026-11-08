@@ -253,7 +253,8 @@ class FeedHold:
     never attempted a fetch, so it learned nothing about the feed: manifest
     assembly copies the base entry unchanged, failure fields included, and
     the feed's plots follow it. Only the freshness event tells the two apart:
-    a held feed is current by its own schedule, an unreached one is carried.
+    a held feed is current by its own schedule unless its carried entry is
+    failing, and an unreached one is carried.
     """
 
     source_identity: str

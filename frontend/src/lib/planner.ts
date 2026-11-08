@@ -219,19 +219,32 @@ export function formatWallTime(ms: number) {
   return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
 }
 
+// One formatter per timezone: constructing an Intl.DateTimeFormat is costly,
+// and the planner formats on every parse.
+const locationIsoFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function locationIsoFormatter(timezone: string): Intl.DateTimeFormat {
+  let formatter = locationIsoFormatters.get(timezone);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+      hour12: false,
+      minute: "2-digit",
+      month: "2-digit",
+      second: "2-digit",
+      timeZone: timezone,
+      year: "numeric",
+    });
+    locationIsoFormatters.set(timezone, formatter);
+  }
+  return formatter;
+}
+
 /** The wall time at `timezone` for an instant, as `YYYY-MM-DDTHH:MM:SS`. */
 export function formatLocationIso(date: Date, timezone: string) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23",
-    hour12: false,
-    minute: "2-digit",
-    month: "2-digit",
-    second: "2-digit",
-    timeZone: timezone,
-    year: "numeric",
-  }).formatToParts(date);
+  const parts = locationIsoFormatter(timezone).formatToParts(date);
   const values = Object.fromEntries(
     parts.map((part) => [part.type, part.value]),
   );

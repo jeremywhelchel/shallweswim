@@ -559,14 +559,26 @@ publication and whatever publication's outcome:
 - An object is deleted only when no retained manifest references it and it
   was created more than `OBJECT_SAFETY_AGE` (1 hour) ago, which protects a
   publisher that has written a generation's objects but not promoted it yet.
+- The safety window does not cover reuse: writing an existing object leaves
+  its creation time old, so a publisher in another process (an overlapping job
+  run, or the local entry point and the job on one store) can reference an old
+  object no manifest in the sweep's listing names. The sweep therefore lists
+  manifests a second time, after listing objects and before deleting any, and
+  keeps every object a manifest new to that listing references. What remains
+  is a manifest written after the second listing that reuses an object the
+  sweep is deleting, a window as long as the sweep's deletion loop.
 - A manifest the sweep cannot parse is retained, and because its references
-  are then unknown, every object is kept that run.
+  are then unknown, every object is kept. It will not parse on a later sweep
+  either, so object deletion stays blocked until someone removes it; a
+  manifest a newer schema wrote is unparsable here, because the model forbids
+  extra fields. The sweep reports outcome `blocked` and logs at ERROR naming
+  the manifest.
 - The sweep deletes nothing it did not list in the same run and never touches
   `archive/`.
 
-It logs one `component=snapshot` `operation=gc` event with `outcome` `success`
-or `failed` and the objects deleted as `record_count`, and returns rather than
-raising. The local entry point's cycle sweeps too, so a store directory does
+It logs one `component=snapshot` `operation=gc` event with `outcome`
+`success`, `blocked`, or `failed` and the objects deleted as `record_count`,
+and returns rather than raising. The local entry point's cycle sweeps too, so a store directory does
 not grow without bound.
 
 The archive itself is never deleted or rewritten by anything in the pipeline.
@@ -714,8 +726,9 @@ variables from the environment. What the suite pins:
   finishes on one whole generation. The web lifespan constructs no fetching
   manager and opens no client session.
 - The sweep never deletes the current generation, a retained one, an object
-  a retained manifest references, or anything inside the safety window, and
-  keeps every object when a manifest will not parse.
+  a retained manifest references, an old object a manifest written between
+  its two listings reuses, or anything inside the safety window, and keeps
+  every object, reporting `blocked` at ERROR, when a manifest will not parse.
 - Archive contract tests pin the columns, dtypes, units, and UTC semantics;
   every read uses the normalizing reader, and an object written before the
   product column reads back with null products; a fall-back hour archives as

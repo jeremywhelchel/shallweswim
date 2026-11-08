@@ -11,7 +11,7 @@ import logging
 
 import pytest
 
-from shallweswim.archive.store import MemoryObjectStore
+from shallweswim.archive.store import ListedObject, MemoryObjectStore
 from shallweswim.core.feeds import FeedName
 from shallweswim.snapshot.gc import (
     OBJECT_SAFETY_AGE,
@@ -248,7 +248,7 @@ async def test_a_sweep_without_a_current_pointer_retains_only_the_window() -> No
 
 
 @pytest.mark.asyncio
-async def test_an_unparsable_manifest_is_retained_and_stops_object_deletion(
+async def test_an_unparsable_manifest_blocks_object_deletion_loudly(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Its references are unknown, so no object can be shown to be unreachable."""
@@ -263,17 +263,62 @@ async def test_an_unparsable_manifest_is_retained_and_stops_object_deletion(
     with caplog.at_level(logging.INFO):
         result = await collect_generations(store, now=NOW)
 
-    assert result.outcome == "success"
+    assert result.outcome == "blocked"
+    assert result.reason is not None and broken in result.reason
     assert result.manifests_deleted == 0
     assert result.objects_examined == 1
     assert result.objects_deleted == 0
     assert broken in memory._objects
     assert orphan in memory._objects
-    warnings = [
-        record for record in caplog.records if record.levelno == logging.WARNING
-    ]
-    assert len(warnings) == 1
-    assert broken in warnings[0].getMessage()
+    (event,) = _gc_events(caplog)
+    assert event.levelno == logging.ERROR
+    assert event.outcome == "blocked"
+    assert event.record_count == 0
+    assert broken in event.getMessage()
+    assert "blocked until" in event.getMessage()
+
+
+class _PublishingBetweenListings(SnapshotStore):
+    """A store on which another publisher writes a manifest mid-sweep.
+
+    The manifest lands after the sweep's first manifest listing and before it
+    deletes any object, the interleaving an overlapping publisher produces.
+    """
+
+    def __init__(self, memory: MemoryObjectStore, manifest: Manifest) -> None:
+        super().__init__(memory)
+        self._pending: Manifest | None = manifest
+
+    async def list_objects(self) -> list[ListedObject]:
+        listed = await super().list_objects()
+        if self._pending is not None:
+            await self.write_manifest(self._pending)
+            self._pending = None
+        return listed
+
+
+@pytest.mark.asyncio
+async def test_an_old_object_a_concurrent_publisher_reuses_survives() -> None:
+    """Reuse leaves the object's creation time old; only the new manifest saves it."""
+    memory = MemoryObjectStore()
+    reused = _object_key("reused")
+    orphan = _object_key("orphan")
+    store = _PublishingBetweenListings(
+        memory, _manifest("gen-concurrent", NOW, [reused])
+    )
+    await _write_object(store, memory, reused, created_at=LONG_AGO)
+    await _write_object(store, memory, orphan, created_at=LONG_AGO)
+    # The concurrent publisher found the object already stored.
+    assert not await store.write_object(reused, reused.encode())
+    await _write_generation(store, "gen-current", NOW, [], promote=True)
+
+    result = await collect_generations(store, now=NOW)
+
+    assert result.outcome == "success"
+    assert result.manifests_examined == 1
+    assert result.objects_deleted == 1
+    assert _keys(memory, OBJECTS_PREFIX) == [reused]
+    assert manifest_key("gen-concurrent") in memory._objects
 
 
 @pytest.mark.asyncio

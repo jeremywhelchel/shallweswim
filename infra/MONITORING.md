@@ -55,7 +55,7 @@ pipeline event means; this table is the map from event to metric.
 | `updater` / `backfill` | the backfill walk's summary (`update.py`) | `success`, `partial`, `failed` | as `run` | none, deliberately: a hand-run walk must not look like a scheduled run |
 | `snapshot` / `publish` | each publish attempt (`snapshot/publish.py`) | `success`, `unchanged`, `skipped`, `failed` | `generation_id`, `duration_ms`, `record_count` as objects written, `run_id` | `snapshot_publishes`, `snapshot_publish_duration_ms` |
 | `snapshot` / `freshness` | one per location and configured feed per publish | `success`, `held`, `carried`, `stale` (carried past the feed's own interval plus the health buffer), `absent` | `location`, `feed`, `age_seconds` (none when absent) | `snapshot_feed_age_seconds` |
-| `snapshot` / `gc` | the sweep after each publish (`snapshot/gc.py`) | `success`, `failed` | `duration_ms`, `record_count` as objects deleted | `snapshot_gcs` |
+| `snapshot` / `gc` | the sweep after each publish (`snapshot/gc.py`) | `success`, `blocked` (an unparsable manifest kept every object; logged at ERROR naming it, and it repeats every run until the manifest is removed), `failed` | `duration_ms`, `record_count` as objects deleted | `snapshot_gcs` |
 | `snapshot` / `load` | each web server load that does work (`snapshot/refresh.py`) | `success`, `failed` | `generation_id`, `duration_ms`, `record_count` as objects read, `age_seconds` as publication-to-load lag | `snapshot_loads`, `snapshot_load_duration_ms`, `snapshot_load_lag_seconds` |
 
 `/api/status` reports per-feed health for a person reading it and is not a

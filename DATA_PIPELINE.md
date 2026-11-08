@@ -140,11 +140,13 @@ derives from the manifest entry naming the same `source_identity`:
   unfetched and fetches now; due later, it is **held**: it is not fetched, and
   the new manifest keeps its entry and its plots exactly as published. An
   entry with no next fetch time from a feed with no interval is held for good.
-- A failing entry restores as failing, with its failure count and last error,
-  so its next failure climbs the retry ladder rather than restarting it. Its
-  due time has no interval ceiling, because the ladder already caps it. Due
-  before the next run starts, it fetches now; due later, the run does not
-  attempt it, and the new manifest reproduces its entry.
+- A failing entry restores as held failing (`HeldFailing`), with its failure
+  count and last error, so its next failure climbs the retry ladder rather
+  than restarting it. Its due time has no interval ceiling, because the ladder
+  already caps it. Due
+  before the next run starts, it fetches now; due later, it is **held** like a
+  successful entry that is not due: the run does not attempt it, and the new
+  manifest keeps its entry byte for byte.
 
 `--full-history` skips restoration, so every feed fetches.
 
@@ -285,15 +287,17 @@ Every configured feed of every enabled location is reported. Assembly
 resolves each feed against the base generation, the one the publisher
 observed when it started:
 
-- A **held** feed, one the run did not attempt, whether it was not due or the
+- A **held** feed, one the run did not attempt, whether it was not due
+  (including a restored failing feed whose next retry is not due) or the
   cycle never reached it, keeps the base entry byte for byte, failure fields
-  included.
-- A **failed** feed, one failing with no frame in this process, keeps the base
-  entry published for the same source: the object, its fetch timestamp, and
-  its record count stay, while the failure count, last error, and next retry
-  become the feed's own. The count is authoritative, restored from the base
-  entry and advanced by any failure this run, so a restored failing feed that
-  was not due reproduces the base entry. A transient provider failure never
+  included. `feed_state.is_held` is the one classification: snapshot building,
+  the run summary, and the freshness events all follow it.
+- A **failed** feed, one whose attempt this run failed with no frame in this
+  process, keeps the base entry published for the same source: the object,
+  its fetch timestamp, and its record count stay, while the failure count,
+  last error, and next retry become the feed's own. The count is
+  authoritative, restored from the base entry and advanced by this run's
+  failure. A transient provider failure never
   drops last-known-good data from a generation.
 - A **plot** this run did not produce keeps the base generation's, but only
   while the feed it was drawn from is still in the assembled manifest.
@@ -307,8 +311,10 @@ repeatedly failing feed publishes a manifest and no object.
 
 After assembly, whether or not the generation is promoted, the job logs one
 `component=snapshot` `operation=freshness` event per location and configured
-feed with `outcome` `success` (fetched), `held`, `carried`, `stale`, or
-`absent` and the served frame's `age_seconds`. A carried feed becomes `stale`
+feed with `outcome` `success` (fetched), `held` (not attempted, as carry-forward
+classifies it, so a restored failing feed waiting on its ladder retry is
+`held`), `carried` (attempted and failed), `stale`, or `absent` and the served
+frame's `age_seconds`. A carried feed becomes `stale`
 once its age passes its own interval plus `HEALTH_CHECK_BUFFER`, the rule
 `/api/status` applies, so the verdict comes from the feed's own interval and
 the one alert policy on it needs no thresholds. Fetched and held are INFO;

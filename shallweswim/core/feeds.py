@@ -59,6 +59,7 @@ from shallweswim.core.feed_state import (
     FeedState,
     Fetched,
     Held,
+    HeldFailing,
     Unfetched,
     after_failure,
     after_success,
@@ -226,7 +227,7 @@ class Feed(BaseModel, abc.ABC):
                 return self._state
             case Failing(last_good=last_good):
                 return last_good
-            case Unfetched() | Held():
+            case Unfetched() | Held() | HeldFailing():
                 return None
             case _:
                 assert_never(self._state)
@@ -249,7 +250,7 @@ class Feed(BaseModel, abc.ABC):
                 return None
             case Held(due_at=due_at) | Fetched(due_at=due_at):
                 return due_at
-            case Failing(due_at=due_at):
+            case HeldFailing(due_at=due_at) | Failing(due_at=due_at):
                 return due_at
             case _:
                 assert_never(self._state)
@@ -258,7 +259,7 @@ class Feed(BaseModel, abc.ABC):
     def consecutive_failures(self) -> int:
         """Failed attempts since the last success, including restored ones."""
         match self._state:
-            case Failing(failures=failures):
+            case HeldFailing(failures=failures) | Failing(failures=failures):
                 return failures
             case Unfetched() | Held() | Fetched():
                 return 0
@@ -269,7 +270,7 @@ class Feed(BaseModel, abc.ABC):
     def last_error(self) -> str | None:
         """Message of the last failed attempt while the feed is failing."""
         match self._state:
-            case Failing(error=error):
+            case HeldFailing(error=error) | Failing(error=error):
                 return error
             case Unfetched() | Held() | Fetched():
                 return None
@@ -282,7 +283,7 @@ class Feed(BaseModel, abc.ABC):
         match self._state:
             case Failing(exception=exception):
                 return exception
-            case Unfetched() | Held() | Fetched():
+            case Unfetched() | Held() | HeldFailing() | Fetched():
                 return None
             case _:
                 assert_never(self._state)

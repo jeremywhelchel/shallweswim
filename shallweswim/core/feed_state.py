@@ -1,13 +1,21 @@
 """A feed's lifecycle as one explicit state, and its pure transitions.
 
-A feed is always in exactly one of four states:
+A feed is always in exactly one of five states:
 
 - `Unfetched`: this process has never attempted a fetch, and it is due now.
-- `Held`: restored from the published manifest, not yet due, and holding no
-  frame in this process; the published generation keeps serving its frame.
+- `Held`: restored from a successful manifest entry, not yet due, and holding
+  no frame in this process; the published generation keeps serving its frame.
+- `HeldFailing`: restored from a failing manifest entry and not attempted in
+  this process; it keeps the restored failure count so the ladder climbs
+  across runs, and the published generation keeps serving its frame.
 - `Fetched`: the last attempt succeeded and the frame is current.
-- `Failing`: the last one or more attempts failed; it keeps the last good
-  frame when this process fetched one, and retries on the shared ladder.
+- `Failing`: this process's last one or more attempts failed; it keeps the
+  last good frame when this process fetched one, and retries on the shared
+  ladder.
+
+`is_held` is the one classification of whether a run left a feed on the
+generation it was restored from; snapshot building and the run summary both
+use it, and the freshness events read what snapshot building decided.
 
 Transitions take the clock as a parameter and never read it, so the table is
 testable without patching time. See ARCHITECTURE.md section 6, "Feed
@@ -50,6 +58,25 @@ class Held:
     due_at: datetime.datetime | None
 
 
+@dataclasses.dataclass(frozen=True)
+class HeldFailing:
+    """Restored from a failing manifest entry; not attempted in this process.
+
+    The run has learned nothing new about the feed, so until it attempts a
+    fetch the published entry stands unchanged.
+
+    Attributes:
+        failures: Consecutive failed attempts the manifest recorded, at least
+            one.
+        error: Message of the last recorded failure.
+        due_at: Naive UTC instant of the next retry.
+    """
+
+    failures: int
+    error: str
+    due_at: datetime.datetime
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class Fetched:
     """The last attempt succeeded.
@@ -70,27 +97,26 @@ class Fetched:
 
 @dataclasses.dataclass(frozen=True)
 class Failing:
-    """The last `failures` attempts failed.
+    """The last `failures` attempts failed, the latest in this process.
 
     Attributes:
         last_good: The last successful fetch in this process, or None when
-            there was none or the state was restored from a manifest, whose
-            frames live in the store.
-        failures: Consecutive failed attempts, at least one.
+            there was none.
+        failures: Consecutive failed attempts, at least one, including any
+            restored from the manifest.
         error: Message of the last failure.
-        exception: The live exception of the last failure, or None when the
-            state was restored.
+        exception: The live exception of the last failure.
         due_at: Naive UTC instant of the next retry.
     """
 
     last_good: Fetched | None
     failures: int
     error: str
-    exception: Exception | None
+    exception: Exception
     due_at: datetime.datetime
 
 
-type FeedState = Unfetched | Held | Fetched | Failing
+type FeedState = Unfetched | Held | HeldFailing | Fetched | Failing
 
 
 class ScheduleEntry(Protocol):
@@ -179,6 +205,8 @@ def after_failure(
     match state:
         case Unfetched() | Held():
             last_good, previous = None, 0
+        case HeldFailing():
+            last_good, previous = None, state.failures
         case Fetched():
             last_good, previous = state, 0
         case Failing():
@@ -210,8 +238,34 @@ def is_due(state: FeedState, now: datetime.datetime) -> bool:
             return True
         case Held(due_at=due_at) | Fetched(due_at=due_at):
             return due_at is not None and now >= due_at
-        case Failing(due_at=due_at):
+        case HeldFailing(due_at=due_at) | Failing(due_at=due_at):
             return now >= due_at
+        case _:
+            assert_never(state)
+
+
+def is_held(state: FeedState) -> bool:
+    """Whether a run left a feed in `state` on the generation it restored from.
+
+    A feed this process never attempted is held: one restored and not yet due
+    (`Held`), one restored from a failing entry (`HeldFailing`), and one the
+    cycle never reached (`Unfetched`). The run learned nothing about it, so
+    the published entry is carried byte for byte, and the run counts it as
+    published because that generation keeps serving its frame. Snapshot
+    building and the run summary both classify with this, so a feed's
+    manifest entry, its freshness outcome, and its count cannot disagree.
+
+    Args:
+        state: The feed's state after the run's serving cycle.
+
+    Returns:
+        True if this process did not attempt the feed.
+    """
+    match state:
+        case Unfetched() | Held() | HeldFailing():
+            return True
+        case Fetched() | Failing():
+            return False
         case _:
             assert_never(state)
 
@@ -233,8 +287,8 @@ def restored_state(
 ) -> FeedState:
     """Return the state a fresh feed adopts from its published manifest entry.
 
-    A failing entry restores its failure count and error, so the next failure
-    climbs the ladder rather than restarting it, and its due time has no
+    A failing entry restores as `HeldFailing` with its failure count and
+    error, so the next failure climbs the ladder rather than restarting it, and its due time has no
     interval ceiling: the ladder already caps it. One due before the next run
     starts is due now. A successful entry is held until its due time, which is
     never later than its fetch time plus the feed's current interval, so a
@@ -263,11 +317,9 @@ def restored_state(
         due_at = now if next_fetch_after is None else next_fetch_after
         if due_at <= next_run:
             due_at = min(due_at, now)
-        return Failing(
-            last_good=None,
+        return HeldFailing(
             failures=entry.consecutive_failures,
             error=entry.last_error or "",
-            exception=None,
             due_at=due_at,
         )
     candidates = [] if next_fetch_after is None else [next_fetch_after]

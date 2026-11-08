@@ -56,7 +56,7 @@ def make_due(feed: Feed, due_at: datetime.datetime) -> None:
             feed.restore(
                 feed_state.Fetched(frame=state.frame, fetched_at=due_at, due_at=due_at)
             )
-        case feed_state.Failing():
+        case feed_state.Failing() | feed_state.HeldFailing():
             feed.restore(dataclasses.replace(state, due_at=due_at))
         case feed_state.Held():
             feed.restore(feed_state.Held(due_at=due_at))

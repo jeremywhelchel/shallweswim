@@ -11,8 +11,9 @@ started, and updates only the failure fields. The manifest then says both when
 the served frame was fetched and that its source is failing now, which the
 per-feed freshness event reports.
 
-A feed the run held, because its restored schedule said it was not due, keeps
-its base entry byte for byte, failure fields included, and its plots come with
+A feed the run held, because its restored schedule said it was not due
+(including a restored failing feed whose next retry is not due) or the cycle
+never reached it, keeps its base entry byte for byte, failure fields included, and its plots come with
 it. Holding is the normal state of a feed whose own interval is longer than
 the job cadence, so it is reported at INFO and counts as served.
 """
@@ -128,8 +129,9 @@ def _carry_forward(
     A failed feed keeps the entry the base generation published for the same
     source, with the feed's own failure count, error, and scheduled retry
     replacing the base entry's. The count is authoritative: the feed restored
-    it from the base entry and advanced it by any failure this run, so a
-    restored failing feed that was not due reproduces the base entry. A plot this run did not produce keeps the base
+    it from the base entry and advanced it by this run's failure. A restored
+    failing feed that was not due is a hold, not a failure. A plot this run
+    did not produce keeps the base
     generation's, whose `feed_fetch_timestamp` states which feed state it
     shows, but only while the feed it was drawn from is still in the assembled
     manifest; a plot never outlives its feed. Nothing is carried for a feed the

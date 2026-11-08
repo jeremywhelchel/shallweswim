@@ -98,7 +98,7 @@ def _clear_feed(manager: LocationDataManager, feed_name: FeedName) -> None:
             last_good=None,
             failures=1,
             error="station returned no data",
-            exception=None,
+            exception=RuntimeError("station returned no data"),
             due_at=FETCHED + datetime.timedelta(minutes=1),
         )
     )

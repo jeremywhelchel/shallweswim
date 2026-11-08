@@ -158,11 +158,12 @@ class PlotSnapshot:
 
 @dataclasses.dataclass(frozen=True)
 class FeedFailure:
-    """A configured feed failing with no frame when the snapshot was built.
+    """A configured feed whose attempt this run failed, leaving it no frame.
 
     It records the feed's failure state: its failure count, restored from the
-    base generation and advanced by any failure this run, its last error, and
-    its next retry. Manifest assembly resolves everything else against the
+    base generation and advanced by this run's failure, its last error, and
+    its next retry. A restored failing feed the run did not attempt is a
+    `FeedHold`, not a failure. Manifest assembly resolves everything else against the
     base generation, requiring the base entry's `source_identity` to match
     before carrying it forward.
     """
@@ -178,8 +179,10 @@ class FeedHold:
     """A configured feed the run did not attempt.
 
     Holding is not failing. Either the run restored the feed's scheduled fetch
-    time from the current generation and found it after the next run starts,
-    or the serving cycle never reached the feed. Either way the run never
+    or retry time from the current generation and found it after the next run
+    starts, which includes a feed restored as failing whose next ladder retry
+    is not due, or the serving cycle never reached the feed. The
+    classification is `feed_state.is_held`. Either way the run never
     attempted a fetch, so it learned nothing about the feed: the source
     identity is all this record holds. Manifest assembly copies the base entry
     unchanged, failure fields included, and the feed's plots follow it.
@@ -193,8 +196,8 @@ class LocationSnapshot:
     """One location's serving state, keyed the way the manager keys it.
 
     Every configured feed appears exactly once: in `feeds` when it holds data,
-    in `holds` when the run did not attempt it, and in `failures` when it is
-    failing with no frame.
+    in `holds` when the run did not attempt it, and in `failures` when this
+    run's attempt failed and it has no frame.
     """
 
     feeds: dict[FeedName, FeedSnapshot]

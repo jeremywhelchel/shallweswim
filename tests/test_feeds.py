@@ -348,7 +348,7 @@ class TestFeedBase:
                 last_good=None,
                 failures=1,
                 error="failed",
-                exception=None,
+                exception=RuntimeError("failed"),
                 due_at=util.utc_now() + datetime.timedelta(minutes=10),
             )
         )

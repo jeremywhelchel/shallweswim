@@ -61,7 +61,7 @@ from shallweswim.core.manager import (
     LocationDataManager,
     build_feeds,
 )
-from shallweswim.snapshot.build import build_location_snapshot, is_held
+from shallweswim.snapshot.build import build_location_snapshot
 from shallweswim.snapshot.gc import collect_generations
 from shallweswim.snapshot.model import LocationManifest, Manifest, Snapshot
 from shallweswim.snapshot.publish import publish
@@ -212,9 +212,11 @@ def _location_counts(
 ) -> tuple[int, int, int, CaptureResult]:
     """Count one location's feeds after its serving cycle ran.
 
-    A feed the run held, because it was not due or the cycle never reached
-    it, counts as published: the
-    generation carries its entry forward, so its frame is still served. The row
+    A feed the run held (`feed_state.is_held`, the classification snapshot
+    building also uses), because it was not due, including a restored failing
+    feed whose retry is not due, or the cycle never reached it, counts as
+    published: the generation carries its entry forward byte for byte, so its
+    frame is still served. The row
     count covers only the frames this process holds, because a held feed's rows
     were counted by the run that fetched them.
 
@@ -237,7 +239,7 @@ def _location_counts(
         if feed.has_data:
             published += 1
             record_count += len(feed.values)
-        elif is_held(feed):
+        elif feed_state.is_held(feed.state):
             published += 1
         if feed.last_capture is not None:
             new_count += feed.last_capture.new_count

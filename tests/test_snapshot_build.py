@@ -8,7 +8,7 @@ import pytest
 from shallweswim.archive.store import MemoryObjectStore
 from shallweswim.clients.base import StationUnavailableError
 from shallweswim.core import feed_state, feeds
-from shallweswim.snapshot.build import build_location_snapshot, is_held
+from shallweswim.snapshot.build import build_location_snapshot
 from shallweswim.snapshot.load import load_current
 from shallweswim.snapshot.model import Snapshot
 from shallweswim.snapshot.publish import publish
@@ -122,7 +122,7 @@ def test_builder_records_a_feed_that_was_not_due_as_held() -> None:
 
     snapshot = build_location_snapshot(manager)
 
-    assert is_held(live)
+    assert feed_state.is_held(live.state)
     # The feeds the cycle never reached are held as well.
     assert set(snapshot.holds) == set(feeds.FeedName)
     assert snapshot.holds[feeds.FeedName.LIVE_TEMPS].source_identity == (
@@ -143,7 +143,7 @@ def test_builder_records_a_feed_the_cycle_never_reached_as_held() -> None:
         feed = manager._feeds[feed_name]
         assert feed is not None
         assert isinstance(feed.state, feed_state.Unfetched)
-        assert is_held(feed)
+        assert feed_state.is_held(feed.state)
     assert set(snapshot.holds) == set(feeds.FeedName)
     assert snapshot.failures == {}
     assert snapshot.feeds == {}
@@ -166,7 +166,7 @@ def test_builder_keeps_a_restored_feed_that_failed_as_a_failure() -> None:
 
     snapshot = build_location_snapshot(manager)
 
-    assert not is_held(live)
+    assert not feed_state.is_held(live.state)
     assert feeds.FeedName.LIVE_TEMPS not in snapshot.holds
     failure = snapshot.failures[feeds.FeedName.LIVE_TEMPS]
     assert failure.consecutive_failures == 1
@@ -176,28 +176,25 @@ def test_builder_keeps_a_restored_feed_that_failed_as_a_failure() -> None:
     ).replace(tzinfo=datetime.UTC)
 
 
-def test_builder_reports_a_restored_failure_count_and_error() -> None:
-    """A restored failing feed the run did not attempt reports its own state."""
+def test_builder_holds_a_restored_failing_feed_the_run_did_not_attempt() -> None:
+    """A restored failure not yet due is held: the run learned nothing new."""
     manager = fresh_manager()
     live = manager._feeds[feeds.FeedName.LIVE_TEMPS]
     assert live is not None
-    due = FETCHED + datetime.timedelta(minutes=20)
     live.restore(
-        feed_state.Failing(
-            last_good=None,
+        feed_state.HeldFailing(
             failures=4,
             error="station 8518750 returned no data",
-            exception=None,
-            due_at=due,
+            due_at=FETCHED + datetime.timedelta(minutes=20),
         )
     )
 
     snapshot = build_location_snapshot(manager)
 
-    failure = snapshot.failures[feeds.FeedName.LIVE_TEMPS]
-    assert failure.consecutive_failures == 4
-    assert failure.last_error == "station 8518750 returned no data"
-    assert failure.next_fetch_after == due.replace(tzinfo=datetime.UTC)
+    assert feeds.FeedName.LIVE_TEMPS not in snapshot.failures
+    assert snapshot.holds[feeds.FeedName.LIVE_TEMPS].source_identity == (
+        live.feed_config.citation_key
+    )
 
 
 def test_builder_reports_a_location_whose_feeds_all_failed() -> None:
@@ -210,7 +207,7 @@ def test_builder_reports_a_location_whose_feeds_all_failed() -> None:
                 last_good=None,
                 failures=1,
                 error="no data",
-                exception=None,
+                exception=RuntimeError("no data"),
                 due_at=FETCHED + datetime.timedelta(minutes=1),
             )
         )
@@ -233,7 +230,7 @@ def test_builder_rejects_a_plot_whose_feed_has_no_data() -> None:
             last_good=None,
             failures=1,
             error="no data",
-            exception=None,
+            exception=RuntimeError("no data"),
             due_at=FETCHED + datetime.timedelta(minutes=1),
         )
     )

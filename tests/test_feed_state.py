@@ -11,10 +11,12 @@ from shallweswim.core.feed_state import (
     FeedState,
     Fetched,
     Held,
+    HeldFailing,
     Unfetched,
     after_failure,
     after_success,
     is_due,
+    is_held,
     restored_state,
     retry_delay,
 )
@@ -31,12 +33,11 @@ FRAME = pd.DataFrame({"value": [1.0]})
 GOOD = Fetched(frame=FRAME, fetched_at=NOW - DAY, due_at=NOW - MINUTE)
 
 
-def _failing(failures: int, due_at: datetime.datetime = NOW) -> Failing:
-    return Failing(
-        last_good=None,
+def _failing(failures: int, due_at: datetime.datetime = NOW) -> HeldFailing:
+    """A failing state as restored from the manifest, not yet attempted."""
+    return HeldFailing(
         failures=failures,
         error="station returned no data",
-        exception=None,
         due_at=due_at,
     )
 
@@ -105,7 +106,7 @@ def test_success_from_any_state_is_fetched_due_one_interval_later(
         (Unfetched(), 1, None, MINUTE),
         (Held(due_at=NOW), 1, None, MINUTE),
         (GOOD, 1, GOOD, MINUTE),
-        (Failing(GOOD, 1, "x", None, NOW), 2, GOOD, 2 * MINUTE),
+        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW), 2, GOOD, 2 * MINUTE),
         # A count restored from the manifest keeps climbing the ladder.
         (_failing(3), 4, None, TEN_MINUTES),
         (_failing(5), 6, None, 30 * MINUTE),
@@ -158,6 +159,8 @@ def test_failure_retry_is_capped_at_the_interval() -> None:
         (_failing(1, NOW + MINUTE), False),
         (_failing(1, NOW), True),
         (_failing(1, NOW - MINUTE), True),
+        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE), False),
+        (Failing(None, 1, "x", RuntimeError("x"), NOW), True),
     ],
     ids=[
         "unfetched",
@@ -171,6 +174,8 @@ def test_failure_retry_is_capped_at_the_interval() -> None:
         "failing-later",
         "failing-now",
         "failing-past",
+        "attempted-failing-later",
+        "attempted-failing-now",
     ],
 )
 def test_is_due(state: FeedState, due: bool) -> None:
@@ -317,7 +322,7 @@ def _entry(
                 last_error=None,
             ),
             DAY,
-            Failing(None, 2, "", None, NOW),
+            HeldFailing(2, "", NOW),
             id="failing-without-due-time-or-error",
         ),
     ],
@@ -355,3 +360,35 @@ def test_a_restored_failure_climbs_the_ladder_on_the_next_failure() -> None:
 
     assert after.failures == 5
     assert after.due_at == NOW + 20 * MINUTE
+
+
+@pytest.mark.parametrize(
+    ("state", "held"),
+    [
+        (Unfetched(), True),
+        (Held(due_at=NOW + MINUTE), True),
+        # Restored failing and not attempted: the run learned nothing new.
+        (_failing(2, NOW + DAY), True),
+        (GOOD, False),
+        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE), False),
+        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW + MINUTE), False),
+    ],
+    ids=[
+        "unfetched",
+        "held",
+        "restored-failing",
+        "fetched",
+        "failing",
+        "failing-with-frame",
+    ],
+)
+def test_is_held_means_not_attempted_in_this_process(
+    state: FeedState, held: bool
+) -> None:
+    assert is_held(state) is held
+
+
+def test_attempting_a_restored_failure_stops_holding_it() -> None:
+    after = after_failure(_failing(2, NOW), RuntimeError("still down"), NOW, DAY)
+
+    assert not is_held(after)

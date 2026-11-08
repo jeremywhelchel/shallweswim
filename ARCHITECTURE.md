@@ -891,15 +891,16 @@ Each feed has an **expiration interval** that determines how often it refreshes:
 | Live Temperature       | 10 minutes       | Real-time observations |
 | Historical Temperature | 3 hours          | Slower-changing data   |
 
-A feed's lifecycle is one explicit value, `Feed.state`, a union of four
+A feed's lifecycle is one explicit value, `Feed.state`, a union of five
 frozen dataclasses in `core/feed_state.py`:
 
 | State | Carries | Due |
 | --- | --- | --- |
 | `Unfetched` | nothing | always: never attempted in this process |
 | `Held` | `due_at`, or None | at `due_at`; never when None |
+| `HeldFailing` | `failures`, `error`, `due_at` (restored, not attempted in this process) | at `due_at` |
 | `Fetched` | `frame`, `fetched_at`, `due_at` or None | at `due_at`; never when None |
-| `Failing` | `last_good` (a `Fetched` or None), `failures`, `error`, `exception`, `due_at` | at `due_at` |
+| `Failing` | `last_good` (a `Fetched` or None), `failures`, `error`, `exception` (this process's), `due_at` | at `due_at` |
 
 The transitions are pure functions that take the clock as a parameter:
 
@@ -912,17 +913,20 @@ The transitions are pure functions that take the clock as a parameter:
 - `is_due(state, now)`: whether `update()` attempts a fetch.
 - `restored_state(entry, ...)`: the state a fresh feed adopts from its
   published manifest entry before a bounded run (DATA_PIPELINE.md, "Schedule
-  restoration"). A failing entry restores as `Failing` with its count and
+  restoration"). A failing entry restores as `HeldFailing` with its count and
   error but no frame, whose frame stays in the store; a successful entry
   restores as `Held` until it is due, or `Unfetched` when it is due before
   the next run.
 
 `Feed.update()` runs the transitions, and `Feed.restore(state)` is the only
-way code outside the feed sets its state. The snapshot builder classifies each
-feed by its state after the cycle: a frame (`Fetched`, or `Failing` with a
-`last_good`) is published; `Held` or `Unfetched`, a feed the run did not
-attempt, is a hold; `Failing` without a frame is a failure
-(DATA_PIPELINE.md, "Carry-forward").
+way code outside the feed sets its state. `is_held(state)` is the one
+classification of a feed the run did not attempt (`Unfetched`, `Held`, or
+`HeldFailing`). The snapshot builder and the run summary both use it, and the
+freshness events read the snapshot it decided, so the three cannot disagree:
+a held feed is a hold, carried byte for byte and counted as published;
+otherwise a frame (`Fetched`, or `Failing` with a `last_good`) is published,
+and a `Failing` without a frame is a failure (DATA_PIPELINE.md,
+"Carry-forward").
 
 **Feed status properties**, all derived from the state:
 

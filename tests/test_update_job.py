@@ -736,6 +736,56 @@ def test_a_due_feed_fetches_while_the_rest_are_held(
     assert _summary_record(caplog).outcome == "success"
 
 
+def test_a_restored_failing_feed_not_due_is_held(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failing entry whose ladder retry is not due is held, not failed.
+
+    The run never attempts it, so it learned nothing new: the base entry is
+    carried byte for byte, the run counts it as published, and its freshness
+    outcome is `held` at INFO rather than `carried`.
+    """
+    coops_client, nwis_client, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    monkeypatch.setattr(update, "JOB_CADENCE", datetime.timedelta(minutes=1))
+
+    assert update.main([]) == 0
+    _edit_published_feed(
+        store,
+        "obs",
+        feeds.FeedName.HISTORIC_TEMPS,
+        consecutive_failures=3,
+        last_error="station returned no data",
+        next_fetch_after=utc_now().replace(tzinfo=datetime.UTC)
+        + datetime.timedelta(hours=1),
+    )
+    base = asyncio.run(load_current(SnapshotStore(store)))
+    assert base is not None
+    calls_after_first = _provider_calls(coops_client, nwis_client)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert update.main([]) == 0
+
+    # The failing feed was not attempted.
+    assert _provider_calls(coops_client, nwis_client)[3] == calls_after_first[3]
+    loaded = asyncio.run(load_current(SnapshotStore(store)))
+    assert loaded is not None
+    assert (
+        loaded.manifest.locations["obs"].feeds[feeds.FeedName.HISTORIC_TEMPS]
+        == base.manifest.locations["obs"].feeds[feeds.FeedName.HISTORIC_TEMPS]
+    )
+
+    events = {record.feed: record for record in _freshness_records(caplog)}
+    historic = events[feeds.FeedName.HISTORIC_TEMPS]
+    assert historic.outcome == "held"
+    assert historic.levelno == logging.INFO
+
+    summary = _summary_record(caplog)
+    assert summary.outcome == "success"
+    assert "4 of 4 feeds published" in summary.getMessage()
+
+
 def test_a_changed_source_identity_fetches_instead_of_holding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

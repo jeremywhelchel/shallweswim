@@ -2024,3 +2024,144 @@ def test_a_restored_due_time_never_exceeds_the_feed_interval(
 
     # The frame is older than the live interval, so the feed is due now.
     assert coops_client.live_temperature_calls == calls_after_first[2] + 1
+
+
+class _RunClock:
+    """One clock for a run, injected where the job and its feeds read it.
+
+    Restoration reads `update.utc_now` at the run's start; a feed's attempt
+    reads `feeds.utc_now` a little later, the way a real run's fetches follow
+    its restoration, so a ladder step that lands exactly on the next run's
+    boundary falls just after it as in production.
+    """
+
+    ATTEMPT_DELAY = datetime.timedelta(seconds=30)
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, start: datetime.datetime):
+        self.run_start = start
+        monkeypatch.setattr(update, "utc_now", lambda: self.run_start)
+        monkeypatch.setattr(feeds, "utc_now", self.attempt_time)
+        monkeypatch.setattr(manager_module, "utc_now", self.attempt_time)
+
+    def attempt_time(self) -> datetime.datetime:
+        return self.run_start + self.ATTEMPT_DELAY
+
+    def next_run(self) -> None:
+        self.run_start += update.JOB_CADENCE
+
+
+# Inside the fixture frames' day, so the historical year matches the archive.
+RUN_CLOCK_START = datetime.datetime(2026, 6, 1, 12, 0)
+
+
+def _published_entry(store: MemoryObjectStore, feed_name: feeds.FeedName) -> FeedObject:
+    """The current generation's entry for one feed of location "obs"."""
+    loaded = asyncio.run(load_current(SnapshotStore(store)))
+    assert loaded is not None
+    return loaded.manifest.locations["obs"].feeds[feed_name]
+
+
+def test_a_published_failing_entry_that_is_due_fails_again_up_the_ladder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The restored count advances by this run's failure, and so does the ladder."""
+    coops_client, _, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    clock = _RunClock(monkeypatch, RUN_CLOCK_START)
+    assert update.main([]) == 0
+    _edit_published_feed(
+        store,
+        "obs",
+        feeds.FeedName.LIVE_TEMPS,
+        consecutive_failures=2,
+        last_error="station returned no data",
+        next_fetch_after=(clock.run_start + datetime.timedelta(minutes=1)).replace(
+            tzinfo=datetime.UTC
+        ),
+    )
+    base = _published_entry(store, feeds.FeedName.LIVE_TEMPS)
+    coops_client.live_temperature_error = StationUnavailableError("still down")
+    clock.next_run()
+
+    assert update.main([]) == 0
+
+    entry = _published_entry(store, feeds.FeedName.LIVE_TEMPS)
+    assert entry.consecutive_failures == base.consecutive_failures + 1
+    assert entry.last_error == "still down"
+    # The third failure's ladder step is five minutes, inside the interval.
+    assert entry.next_fetch_after == (
+        clock.attempt_time() + datetime.timedelta(minutes=5)
+    ).replace(tzinfo=datetime.UTC)
+    # The served frame is the base entry's, carried forward.
+    assert entry.key == base.key
+    assert entry.fetch_timestamp == base.fetch_timestamp
+
+
+def test_a_restored_failing_entry_that_succeeds_clears_its_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coops_client, _, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    clock = _RunClock(monkeypatch, RUN_CLOCK_START)
+    assert update.main([]) == 0
+    _edit_published_feed(
+        store,
+        "obs",
+        feeds.FeedName.LIVE_TEMPS,
+        consecutive_failures=4,
+        last_error="station returned no data",
+        next_fetch_after=(clock.run_start + datetime.timedelta(minutes=5)).replace(
+            tzinfo=datetime.UTC
+        ),
+    )
+    calls_before = coops_client.live_temperature_calls
+    clock.next_run()
+
+    assert update.main([]) == 0
+
+    assert coops_client.live_temperature_calls == calls_before + 1
+    entry = _published_entry(store, feeds.FeedName.LIVE_TEMPS)
+    assert entry.consecutive_failures == 0
+    assert entry.last_error is None
+    assert entry.fetch_timestamp == clock.attempt_time().replace(tzinfo=datetime.UTC)
+
+
+def test_a_long_interval_feed_that_keeps_failing_skips_runs_up_the_ladder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Which runs attempt a failing 24-hour feed at the ten-minute cadence.
+
+    The first four ladder steps (1, 2, 5, 10 minutes) all fall due before the
+    next run, so the feed is attempted on each of its first five failing runs.
+    The 20-minute step then skips one run and the 30-minute step two, so from
+    there the feed is attempted every third run. A ten-minute feed is capped
+    at its interval and never skips; this pins the pattern DATA_PIPELINE.md
+    "The serving cycle" and the repeated feed failures alert rely on.
+    """
+    coops_client, _, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    clock = _RunClock(monkeypatch, RUN_CLOCK_START)
+    assert update.main([]) == 0
+    clock.next_run()
+    # The tide predictions come due on the first failing run.
+    _edit_published_feed(
+        store,
+        "obs",
+        feeds.FeedName.TIDES,
+        next_fetch_after=clock.run_start.replace(tzinfo=datetime.UTC),
+    )
+    coops_client.tides_error = StationUnavailableError("tides down")
+
+    attempted_runs = []
+    for run in range(1, 14):
+        calls_before = coops_client.tides_calls
+        assert update.main([]) == 0
+        if coops_client.tides_calls > calls_before:
+            attempted_runs.append(run)
+        clock.next_run()
+
+    assert attempted_runs == [1, 2, 3, 4, 5, 7, 10, 13]
+    assert _published_entry(store, feeds.FeedName.TIDES).consecutive_failures == 8

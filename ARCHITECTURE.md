@@ -280,6 +280,19 @@ Tide source contract:
 - **Pydantic**: Use Pydantic v2 models for all data structures passed between layers (especially API responses).
   - Use `model_config = ConfigDict(...)` for model configuration.
 - **Pandas**: When passing DataFrames, use `pandera` models or clear docstrings to describe the expected columns.
+- **State**: A lifecycle (a feed's schedule, a plot job, a loaded generation,
+  a fetch in the browser) is one explicit value, never a combination of
+  nullable fields, booleans, or timestamps that readers interpret. Model it as
+  a union of frozen dataclasses, one per state, each carrying only the fields
+  that state has, so an illegal combination cannot be constructed. In
+  TypeScript the same shape is a discriminated union on a `kind` field.
+  Transitions are pure functions of the current state, the event, and the
+  clock passed as a parameter, so a transition table is testable without
+  patching time. Readers dispatch with an exhaustive `match` (or `switch`)
+  that ends in `assert_never` (or a `never` check), never by testing which
+  fields are `None`. When a state crosses a process boundary, the persisted
+  form carries the same discriminator as the in-memory form, so restoring it
+  is a constructor call rather than a reconstruction from its parts.
 
 ### Asynchronous Programming
 

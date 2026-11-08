@@ -3,7 +3,7 @@
 import datetime
 from typing import assert_never
 
-from shallweswim.core import feed_state, feeds
+from shallweswim.core import feed_state, feeds, plot_jobs
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.snapshot.model import (
     FeedFailure,
@@ -14,12 +14,8 @@ from shallweswim.snapshot.model import (
     PlotSnapshot,
 )
 
-# The feed each plot is drawn from, mirroring the manager's plot submission.
-PLOT_SOURCE_FEEDS: dict[feeds.PlotName, feeds.FeedName] = {
-    feeds.PlotName.LIVE_TEMPS: feeds.FeedName.LIVE_TEMPS,
-    feeds.PlotName.HISTORIC_TEMPS_2MO: feeds.FeedName.HISTORIC_TEMPS,
-    feeds.PlotName.HISTORIC_TEMPS_12MO: feeds.FeedName.HISTORIC_TEMPS,
-}
+# The feed each plot is drawn from, as the manager's plot jobs define it.
+PLOT_SOURCE_FEEDS = plot_jobs.PLOT_SOURCE_FEEDS
 
 
 def _as_utc(timestamp: datetime.datetime) -> datetime.datetime:
@@ -62,7 +58,8 @@ def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
     count, error, and retry time, so manifest assembly can carry the last
     published entry forward in either case. Feeds that are not configured for
     the location are absent. Every generated plot is published with the fetch
-    timestamp of the feed it was drawn from.
+    timestamp of the feed frame it was actually drawn from, which is older than
+    the published frame when the feed refreshed after the plot was submitted.
 
     Args:
         manager: The location's data manager.
@@ -134,7 +131,8 @@ def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
     snapshot_plots: dict[feeds.PlotName, PlotSnapshot] = {}
     for plot_name, source_feed in PLOT_SOURCE_FEEDS.items():
         data = manager.get_plot(plot_name)
-        if data is None:
+        version = manager.get_plot_version(plot_name)
+        if data is None or version is None:
             continue
         if source_feed not in snapshot_feeds:
             raise ValueError(
@@ -144,7 +142,9 @@ def build_location_snapshot(manager: LocationDataManager) -> LocationSnapshot:
         snapshot_plots[plot_name] = PlotSnapshot(
             data=data,
             feed=source_feed,
-            feed_fetch_timestamp=snapshot_feeds[source_feed].metadata.fetch_timestamp,
+            # The plot job records the frame it drew, so a plot that predates
+            # the feed's latest refresh says so rather than claiming that frame.
+            feed_fetch_timestamp=_as_utc(version.fetch_timestamp),
         )
 
     return LocationSnapshot(

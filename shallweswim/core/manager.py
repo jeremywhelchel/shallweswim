@@ -1,15 +1,19 @@
 """Data fetching and management for ShallWeSwim application.
 
-This module handles data retrieval from NOAA APIs, data processing,
-and provides the necessary data for plotting and presentation.
+This module builds each location's feeds and runs its serving cycle: update
+the feeds, refresh the frames derived from them, and tend the plot jobs. The
+derived frames are `DerivedFrameCache` values (`core/derived.py`) keyed on the
+version of the feed frame they were computed from; each plotted feed has one
+`PlotJob` (`core/plot_jobs.py`) recording the frame version it draws.
 """
 
 # Standard library imports
 import asyncio
 import datetime
 import logging
+from collections.abc import Callable
 from concurrent.futures import Executor
-from typing import Any
+from typing import Any, assert_never
 
 # Third-party imports
 import pandas as pd
@@ -19,7 +23,7 @@ from shallweswim import api_types
 # Local imports
 from shallweswim import config as config_lib
 from shallweswim.clients.base import BaseApiClient
-from shallweswim.core import feeds, queries, updater
+from shallweswim.core import derived, feeds, plot_jobs, queries, updater
 from shallweswim.types import (
     DataSourceType,
     LegacyChartInfo,
@@ -52,10 +56,15 @@ def _generate_historic_temp_plots(*args, **kwargs):  # type: ignore[no-untyped-d
 DEFAULT_HISTORIC_TEMPS_START_YEAR = 2011
 
 # Hard timeout for plot generation in the configured executor (seconds).
-# If a worker hasn't finished after this long, we assume it's hung and
-# drop tracking so the location can retry. The underlying task may keep
-# running, but the executor continues working.
+# If a worker hasn't finished after this long, we assume it's hung and its job
+# becomes Failed, so the next cycle can retry. The underlying task may keep
+# running (a process pool future cannot be cancelled), and the pool's shutdown
+# waits for it.
 PLOT_HARD_TIMEOUT = 300.0
+
+# Fewest rows worth plotting; a feed with fewer is not submitted.
+LIVE_PLOT_MIN_ROWS = 2
+HISTORIC_PLOT_MIN_ROWS = 10
 
 # Data expiration periods
 EXPIRATION_PERIODS: dict[feeds.FeedName, datetime.timedelta] = {
@@ -223,6 +232,17 @@ class LocationDataManager:
     and storing data from various NOAA sources, including tides, currents, and temperature
     readings. It maintains data freshness and provides methods to access processed data,
     which the capture job builds into a published snapshot.
+
+    Two lifecycles besides the feeds' own are explicit state here:
+
+    - The tide curve and current prediction frames are `DerivedFrameCache`s,
+      each `Empty`, `Valid` for one feed frame version, or `Unavailable` for
+      one. A refresh commits only after its computation returns, so an
+      unexpected error never leaves a frame labelled with the wrong version.
+    - Each plotted feed has one `PlotJob`: `Pending`, `Ready`, or `Failed`,
+      each naming the feed frame version it was submitted for. A plot is stale
+      when that version is not the feed's current one. A failed job is not
+      resubmitted for the same version until the next `update_once`.
     """
 
     def __init__(
@@ -255,33 +275,23 @@ class LocationDataManager:
             config, clients, historic_start_year=historic_start_year
         )
 
-        # In-memory storage for generated plots (eliminates filesystem race condition)
-        self._plots: dict[feeds.PlotName, bytes] = {}
+        # Derived frames, each recomputed when its raw feed's frame changes so
+        # request handlers only need a point-in-time lookup. The tide curve is
+        # optional: too few high/low events leave it Unavailable.
+        self._tide_predictions: derived.DerivedFrameCache[pd.DataFrame] = (
+            derived.DerivedFrameCache()
+        )
+        self._current_predictions: derived.DerivedFrameCache[pd.DataFrame] = (
+            derived.DerivedFrameCache()
+        )
 
-        # Track in-flight plot futures to avoid submitting duplicate tasks
-        # to the executor while previous ones are still running.
-        # Stores (future, submitted_at) so we can detect hung workers.
-        self._pending_plot_futures: dict[
-            feeds.FeedName, tuple[asyncio.Future[Any], datetime.datetime]
-        ] = {}
+        # One plot job per plotted feed; a feed absent here was never
+        # submitted. See plot_jobs for the states.
+        self._plot_jobs: dict[feeds.FeedName, plot_jobs.PlotJob] = {}
 
-        # Timestamp of when each plot was last generated, used to detect
-        # when feed data is newer than the current plot.
-        self._plot_generated_at: dict[feeds.FeedName, datetime.datetime] = {}
-
-        # Derived current prediction frame for locations with tidal prediction
-        # feeds. This is refreshed when the raw currents feed updates so request
-        # handlers only need a point-in-time lookup.
-        self._current_prediction_frame: pd.DataFrame | None = None
-        self._current_prediction_source_timestamp: datetime.datetime | None = None
-        self._current_prediction_source_data_id: int | None = None
-
-        # Derived tide prediction frame for locations with tide feeds. This is
-        # refreshed when the raw high/low tide feed updates so future tide-state
-        # lookups can follow the same cheap request path as current predictions.
-        self._tide_prediction_frame: pd.DataFrame | None = None
-        self._tide_prediction_source_timestamp: datetime.datetime | None = None
-        self._tide_prediction_source_data_id: int | None = None
+        # Serving cycles started, counted by update_once. A failed plot job is
+        # not resubmitted for the same frame within the cycle it failed in.
+        self._cycle = 0
 
     @property
     def has_data(self) -> bool:
@@ -389,55 +399,60 @@ class LocationDataManager:
         log_message = f"[{self.config.code}] {message}"
         logging.log(level, log_message, extra=extra)
 
-    def _get_feed_data(
-        self, feed_name: feeds.FeedName, min_rows: int = 0
-    ) -> Any | None:
-        """Get data from a feed if it exists and meets minimum size.
+    def _plot_version(
+        self, feed_name: feeds.FeedName, min_rows: int
+    ) -> derived.FrameVersion | None:
+        """Return the frame version a feed's plot would be drawn from.
+
+        Args:
+            feed_name: The plotted feed.
+            min_rows: Fewest rows worth plotting.
 
         Returns:
-            The feed's DataFrame values, or None if unavailable/too small.
+            The feed's current frame version, or None when it has no frame or
+            too few rows to plot. Too few rows is not a job state: nothing is
+            submitted until a later frame has enough.
         """
-        try:
-            values = self.get_feed_values(feed_name)
-        except (KeyError, queries.DataUnavailableError):
-            return None
-        if values is not None and len(values) >= min_rows:
-            return values
-        return None
-
-    def _needs_plot(
-        self, feed_name: feeds.FeedName, plot_keys: list[feeds.PlotName]
-    ) -> bool:
-        """Check if a plot needs (re)generation.
-
-        A plot needs generation if:
-        - It's not already in-flight in the executor
-        - AND either: any plot key is missing, OR feed data is newer than the plot
-
-        Existing plots continue to be served while regenerating.
-        """
-        pending = self._pending_plot_futures.get(feed_name)
-        if pending is not None:
-            return False
-
-        # Missing plots always need generation
-        if any(self._plots.get(key) is None for key in plot_keys):
-            return True
-
-        # Regenerate if feed data is newer than the plot
         feed = self._feeds.get(feed_name)
-        fetched_at = None if feed is None else feed.fetch_timestamp
-        if fetched_at is None:
+        version = derived.frame_version(feed)
+        if feed is None or version is None:
+            return None
+        rows = len(feed.values)
+        if rows < min_rows:
+            self.log(
+                f"Not plotting {feed_name}: {rows} rows, fewer than {min_rows}.",
+                logging.DEBUG,
+            )
+            return None
+        return version
+
+    def _needs_plot(self, feed_name: feeds.FeedName, min_rows: int) -> bool:
+        """Whether a feed's plots need a new worker this cycle.
+
+        True when the feed has a plottable frame and its job is absent, Ready
+        for an older frame (stale), or Failed for an older frame or in an
+        earlier cycle. Existing plots continue to be served meanwhile.
+
+        Args:
+            feed_name: The plotted feed.
+            min_rows: Fewest rows worth plotting.
+
+        Returns:
+            True if a worker should be submitted.
+        """
+        version = self._plot_version(feed_name, min_rows)
+        if version is None:
             return False
-        generated_at = self._plot_generated_at.get(feed_name)
-        return generated_at is None or fetched_at > generated_at
+        return plot_jobs.should_submit(
+            self._plot_jobs.get(feed_name), version, self._cycle
+        )
 
     def _generate_plots(self, loop: asyncio.AbstractEventLoop) -> None:
         """Submit and collect plot generation tasks (non-blocking).
 
-        Plot generation is decoupled from feed expiration: plots are regenerated
-        when missing (first run or previous failure) or when feed data is newer
-        than the current plot. Existing plots continue to be served while stale.
+        Plot generation is decoupled from feed expiration: a feed is plotted
+        when it has no plots or its plots were drawn from an older frame.
+        Existing plots continue to be served while stale.
 
         This method never awaits executor results. It checks for completed
         futures from earlier cycles and submits new work if needed. Running
@@ -450,17 +465,18 @@ class LocationDataManager:
     def _collect_completed_plots(self) -> None:
         """Harvest results from completed plot futures.
 
-        For each pending future:
-        - Done with result: store plot bytes, update timestamp, remove from tracking
-        - Done with exception: log error, remove from tracking
-        - Still running past PLOT_HARD_TIMEOUT: log error, remove from tracking
-          (the underlying task may keep running, but the location can retry)
-        - Still running within timeout: leave in tracking (blocks resubmission)
+        For each Pending job:
+        - Done with a valid result: Ready for the version it was submitted for
+        - Done with an exception or a malformed result: Failed
+        - Still running past PLOT_HARD_TIMEOUT: Failed (abandoned). The worker
+          may keep running, since a process pool future cannot be cancelled;
+          its result is discarded, and the pool's shutdown waits for it.
+        - Still running within timeout: left Pending (blocks resubmission)
         """
         now = utc_now()
-        completed: list[feeds.FeedName] = []
+        hard_timeout = datetime.timedelta(seconds=PLOT_HARD_TIMEOUT)
 
-        for feed_name, (future, submitted_at) in self._pending_plot_futures.items():
+        for feed_name, job in self._pending_plot_jobs().items():
             event_fields: dict[str, object] = {
                 "component": "plot",
                 "operation": "plot_generation",
@@ -469,36 +485,29 @@ class LocationDataManager:
                 # Submit-to-harvest availability latency intentionally includes
                 # delayed collection and CPU starvation, not only render time.
                 "duration_ms": max(
-                    0, round((now - submitted_at).total_seconds() * 1000)
+                    0, round((now - job.submitted_at).total_seconds() * 1000)
                 ),
             }
-            if future.done():
-                completed.append(feed_name)
+            if job.future.done():
+                # Validation sits inside the try, so a malformed result fails
+                # this job rather than aborting the harvest of the others.
                 try:
-                    result = future.result()
+                    plots = plot_jobs.validate_result(feed_name, job.future.result())
                 except Exception as e:
+                    self._plot_jobs[feed_name] = plot_jobs.failed(job, now, self._cycle)
                     self.log(
                         f"Plot generation failed for {feed_name}: {e}",
                         level=logging.ERROR,
                         extra={**event_fields, "outcome": "failed"},
                     )
                     continue
-
-                # Store results based on feed type
-                if feed_name == feeds.FEED_LIVE_TEMPS:
-                    self._plots[feeds.PLOT_LIVE_TEMPS] = result
-                elif feed_name == feeds.FEED_HISTORIC_TEMPS:
-                    self._plots[feeds.PLOT_HISTORIC_TEMPS_2MO] = result["2mo"]
-                    self._plots[feeds.PLOT_HISTORIC_TEMPS_12MO] = result["12mo"]
-
-                self._plot_generated_at[feed_name] = now
+                self._plot_jobs[feed_name] = plot_jobs.succeeded(job, plots)
                 self.log(
                     f"Plot generation succeeded for {feed_name}.",
                     extra={**event_fields, "outcome": "success"},
                 )
-
-            elif (now - submitted_at).total_seconds() > PLOT_HARD_TIMEOUT:
-                completed.append(feed_name)
+            elif plot_jobs.is_abandoned(job, now, hard_timeout):
+                self._plot_jobs[feed_name] = plot_jobs.failed(job, now, self._cycle)
                 self.log(
                     f"Plot worker for {feed_name} stuck for "
                     f">{PLOT_HARD_TIMEOUT}s, abandoning",
@@ -506,69 +515,82 @@ class LocationDataManager:
                     extra={**event_fields, "outcome": "failed"},
                 )
 
-        for feed_name in completed:
-            del self._pending_plot_futures[feed_name]
+    def _pending_plot_jobs(self) -> dict[feeds.FeedName, plot_jobs.Pending]:
+        """The jobs still waiting on a worker."""
+        return {
+            feed_name: job
+            for feed_name, job in self._plot_jobs.items()
+            if isinstance(job, plot_jobs.Pending)
+        }
 
     def _submit_plot_tasks(self, loop: asyncio.AbstractEventLoop) -> None:
         """Submit new plot generation tasks to the executor if needed.
 
-        Checks each plot type and submits work for any that need regeneration.
+        Each job records the frame version it was given, so a feed refreshed
+        while its plot was pending is plotted again once that plot lands.
         Returns immediately — results are collected by _collect_completed_plots(),
         which wait_for_plots() and the next update_once() both call.
         """
-        need_live = self._needs_plot(feeds.FEED_LIVE_TEMPS, [feeds.PLOT_LIVE_TEMPS])
-        need_historic = self._needs_plot(
-            feeds.FEED_HISTORIC_TEMPS,
-            [feeds.PLOT_HISTORIC_TEMPS_2MO, feeds.PLOT_HISTORIC_TEMPS_12MO],
-        )
-
-        if not need_live and not need_historic:
-            return
-
-        live_temp_source_name = (
-            self.config.live_temp_source.name if self.config.live_temp_source else None
-        )
-        historic_temp_source_name = (
-            self.config.historic_temp_source.name
-            if self.config.historic_temp_source
-            else None
-        )
-        historic_temp_plot_policy = (
-            self.config.historic_temp_source.historic_plot_policy
-            if self.config.historic_temp_source
-            else None
-        )
+        live_temp_source = self.config.live_temp_source
+        historic_temp_source = self.config.historic_temp_source
         now = utc_now()
 
-        if need_live:
-            data = self._get_feed_data(feeds.FEED_LIVE_TEMPS, min_rows=2)
-            if data is not None:
-                self.log("Submitting live temps plot generation.", logging.DEBUG)
-                future = loop.run_in_executor(
-                    self.process_pool,
-                    _generate_live_temp_plot,
-                    data,
-                    self.config.code,
-                    live_temp_source_name,
-                )
-                self._pending_plot_futures[feeds.FEED_LIVE_TEMPS] = (future, now)
+        if self._needs_plot(feeds.FEED_LIVE_TEMPS, LIVE_PLOT_MIN_ROWS):
+            self._submit_plot(
+                loop,
+                feeds.FEED_LIVE_TEMPS,
+                now,
+                _generate_live_temp_plot,
+                self.config.code,
+                live_temp_source.name if live_temp_source else None,
+            )
 
-        if need_historic:
-            data = self._get_feed_data(feeds.FEED_HISTORIC_TEMPS, min_rows=10)
-            if data is not None:
-                self.log("Submitting historic temps plot generation.", logging.DEBUG)
-                future = loop.run_in_executor(
-                    self.process_pool,
-                    _generate_historic_temp_plots,
-                    data,
-                    self.config.code,
-                    historic_temp_source_name,
-                    historic_temp_plot_policy,
-                )
-                self._pending_plot_futures[feeds.FEED_HISTORIC_TEMPS] = (future, now)
+        if self._needs_plot(feeds.FEED_HISTORIC_TEMPS, HISTORIC_PLOT_MIN_ROWS):
+            self._submit_plot(
+                loop,
+                feeds.FEED_HISTORIC_TEMPS,
+                now,
+                _generate_historic_temp_plots,
+                self.config.code,
+                historic_temp_source.name if historic_temp_source else None,
+                historic_temp_source.historic_plot_policy
+                if historic_temp_source
+                else None,
+            )
+
+    def _submit_plot(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        feed_name: feeds.FeedName,
+        now: datetime.datetime,
+        worker: Callable[..., Any],
+        *args: object,
+    ) -> None:
+        """Submit one feed's plot worker for its current frame and record it.
+
+        Args:
+            loop: The running event loop.
+            feed_name: The plotted feed; its frame is the worker's first argument.
+            now: Naive UTC submission instant.
+            worker: The module-level plot function to run in the pool.
+            *args: The worker's arguments after the frame.
+        """
+        feed = self._feeds[feed_name]
+        version = derived.frame_version(feed)
+        assert feed is not None and version is not None
+        self.log(f"Submitting {feed_name} plot generation.", logging.DEBUG)
+        future = loop.run_in_executor(self.process_pool, worker, feed.values, *args)
+        self._plot_jobs[feed_name] = plot_jobs.submitted(
+            self._plot_jobs.get(feed_name), future, now, version
+        )
 
     def _precompute_current_predictions(self) -> None:
-        """Precompute derived tidal-current columns when raw current data changes."""
+        """Precompute derived tidal-current columns when raw current data changes.
+
+        Raises:
+            Exception: An unexpected failure deriving the frame, after which the
+                cache keeps its previous state and the next call recomputes.
+        """
         currents_source = self.config.currents_source
         if (
             currents_source is None
@@ -577,57 +599,51 @@ class LocationDataManager:
             return
 
         feed = self._feeds.get(feeds.FEED_CURRENTS)
-        if feed is None or not feed.has_data:
+        version = derived.frame_version(feed)
+        if feed is None or version is None:
             return
-
-        source_timestamp = feed.fetch_timestamp
-        source_data_id = id(feed.values)
-        if (
-            self._current_prediction_frame is not None
-            and self._current_prediction_source_timestamp == source_timestamp
-            and self._current_prediction_source_data_id == source_data_id
+        values = feed.values
+        if self._current_predictions.refresh(
+            version, lambda: queries.prepare_current_prediction_frame(values)
         ):
-            return
-
-        self._current_prediction_frame = queries.prepare_current_prediction_frame(
-            feed.values
-        )
-        self._current_prediction_source_timestamp = source_timestamp
-        self._current_prediction_source_data_id = source_data_id
-        self.log("Precomputed current prediction frame.", level=logging.DEBUG)
+            self._log_derived("current", self._current_predictions.state)
 
     def _precompute_tide_predictions(self) -> None:
-        """Precompute a tide-height curve when raw high/low tide data changes."""
+        """Precompute a tide-height curve when raw high/low tide data changes.
+
+        Raises:
+            Exception: An unexpected failure deriving the frame, after which the
+                cache keeps its previous state and the next call recomputes.
+        """
         if self.config.tide_source is None:
             return
 
         feed = self._feeds.get(feeds.FEED_TIDES)
-        if feed is None or not feed.has_data:
+        version = derived.frame_version(feed)
+        if feed is None or version is None:
             return
-
-        source_timestamp = feed.fetch_timestamp
-        source_data_id = id(feed.values)
-        if (
-            self._tide_prediction_source_timestamp == source_timestamp
-            and self._tide_prediction_source_data_id == source_data_id
+        values = feed.values
+        if self._tide_predictions.refresh(
+            version, lambda: queries.prepare_tide_prediction_frame(values)
         ):
-            return
+            self._log_derived("tide", self._tide_predictions.state)
 
-        self._tide_prediction_source_timestamp = source_timestamp
-        self._tide_prediction_source_data_id = source_data_id
-        try:
-            self._tide_prediction_frame = queries.prepare_tide_prediction_frame(
-                feed.values
-            )
-        except queries.DataUnavailableError as e:
-            self._tide_prediction_frame = None
-            self.log(
-                f"Tide prediction frame unavailable: {e}",
-                level=logging.WARNING,
-            )
-            return
-
-        self.log("Precomputed tide prediction frame.", level=logging.DEBUG)
+    def _log_derived(
+        self, kind: str, state: derived.DerivedState[pd.DataFrame]
+    ) -> None:
+        """Log the outcome of a derived frame's recomputation."""
+        match state:
+            case derived.Valid():
+                self.log(f"Precomputed {kind} prediction frame.", level=logging.DEBUG)
+            case derived.Unavailable(reason=reason):
+                self.log(
+                    f"{kind.capitalize()} prediction frame unavailable: {reason}",
+                    level=logging.WARNING,
+                )
+            case derived.Empty():
+                pass
+            case _:
+                assert_never(state)
 
     async def update_once(self) -> None:
         """Run one serving cycle: update every feed, derive frames, tend plots.
@@ -643,6 +659,7 @@ class LocationDataManager:
                 are then left for the next cycle, which skips the failed one.
         """
         loop = asyncio.get_running_loop()
+        self._cycle += 1
         # Update each feed (feed.update() is a no-op if not expired)
         for feed_name in (
             feeds.FEED_TIDES,
@@ -669,18 +686,19 @@ class LocationDataManager:
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
             self._collect_completed_plots()
-            if not self._pending_plot_futures:
+            pending_jobs = self._pending_plot_jobs()
+            if not pending_jobs:
                 return
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                pending = sorted(name.value for name in self._pending_plot_futures)
+                pending = sorted(name.value for name in pending_jobs)
                 self.log(
                     f"Plots for {pending} still pending after {timeout}s",
                     level=logging.WARNING,
                 )
                 return
             await asyncio.wait(
-                [future for future, _ in self._pending_plot_futures.values()],
+                [job.future for job in pending_jobs.values()],
                 timeout=remaining,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -733,14 +751,16 @@ class LocationDataManager:
             return None
 
         self._precompute_tide_predictions()
-        if self._tide_prediction_frame is None:
-            return None
-
-        return queries.predict_tide_from_precomputed_frame(
-            self._tide_prediction_frame,
-            self.config,
-            t,
-        )
+        state = self._tide_predictions.state
+        match state:
+            case derived.Valid(value=frame):
+                return queries.predict_tide_from_precomputed_frame(
+                    frame, self.config, t
+                )
+            case derived.Empty() | derived.Unavailable():
+                return None
+            case _:
+                assert_never(state)
 
     def get_chart_info(
         self, t: datetime.datetime | None = None
@@ -777,9 +797,31 @@ class LocationDataManager:
             plot_type: The plot to retrieve (e.g., PlotName.LIVE_TEMPS)
 
         Returns:
-            The plot as SVG bytes, or None if not yet generated
+            The plot as SVG bytes, or None if not yet generated. A plot drawn
+            from an older frame is served until its replacement lands.
         """
-        return self._plots.get(plot_type)
+        ready = plot_jobs.served(
+            self._plot_jobs.get(plot_jobs.PLOT_SOURCE_FEEDS[plot_type])
+        )
+        return None if ready is None else ready.plots.get(plot_type)
+
+    def get_plot_version(
+        self, plot_type: feeds.PlotName
+    ) -> derived.FrameVersion | None:
+        """Get the frame version a served plot was drawn from.
+
+        Args:
+            plot_type: The plot to look up.
+
+        Returns:
+            The version of the source feed's frame the served plot was drawn
+            from, which may be older than the feed's current frame, or None
+            if the plot is not yet generated.
+        """
+        ready = plot_jobs.served(
+            self._plot_jobs.get(plot_jobs.PLOT_SOURCE_FEEDS[plot_type])
+        )
+        return None if ready is None else ready.for_version
 
     def predict_flow_at_time(
         self, t: datetime.datetime | None = None
@@ -802,11 +844,15 @@ class LocationDataManager:
             and self.config.currents_source.source_type == DataSourceType.PREDICTION
         ):
             self._precompute_current_predictions()
-            if self._current_prediction_frame is not None:
-                return queries.predict_flow_from_precomputed_frame(
-                    self._current_prediction_frame,
-                    self.config,
-                    t,
-                )
+            state = self._current_predictions.state
+            match state:
+                case derived.Valid(value=frame):
+                    return queries.predict_flow_from_precomputed_frame(
+                        frame, self.config, t
+                    )
+                case derived.Empty() | derived.Unavailable():
+                    pass
+                case _:
+                    assert_never(state)
 
         return queries.predict_flow_at_time(self._feeds, self.config, t)

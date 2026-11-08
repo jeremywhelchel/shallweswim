@@ -214,7 +214,7 @@ def test_builder_reports_a_location_whose_feeds_all_failed() -> None:
                 due_at=FETCHED + datetime.timedelta(minutes=1),
             )
         )
-    manager._plots = {}
+    manager._plot_jobs = {}
 
     snapshot = build_location_snapshot(manager)
 
@@ -264,6 +264,8 @@ async def test_built_snapshot_publishes_and_loads_equivalently() -> None:
             loaded.frames["nyc"][feed_name],
             check_freq=False,
         )
-    assert loaded.plots["nyc"] == manager._plots
+    assert loaded.plots["nyc"] == {
+        plot_name: manager.get_plot(plot_name) for plot_name in feeds.PlotName
+    }
     published_feed = loaded.manifest.locations["nyc"].feeds[feeds.FeedName.TIDES]
     assert published_feed.source_identity == "coops:tide:1234567"

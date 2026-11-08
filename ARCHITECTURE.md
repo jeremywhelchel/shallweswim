@@ -28,6 +28,8 @@ shallweswim/
 │   ├── serving.py       # FeedData and LocationServing Protocols the routes and queries read through
 │   ├── updater.py       # Serving cycle helpers
 │   ├── feed_state.py    # Feed lifecycle states and their pure transitions
+│   ├── derived.py       # FrameVersion and the derived prediction frame cache
+│   ├── plot_jobs.py     # Plot job states and their pure transitions
 │   └── feeds.py         # Feed classes with caching/expiration
 ├── clients/             # External API clients
 │   ├── __init__.py      # create_api_clients() provider client-set factory
@@ -87,7 +89,7 @@ kinds, the three environment variables, and which process sets which are in
   It consumes the FastAPI JSON API and generated OpenAPI types. It must not own
   NOAA/USGS fetching, feed orchestration, caching, plotting logic, or station
   configuration.
-- **Core Manager (`core/manager.py`)**: `LocationDataManager` is the facade for all data operations per location. It coordinates multiple `Feed`s and runs one serving cycle per call to `update_once()`, which the capture job drives.
+- **Core Manager (`core/manager.py`)**: `LocationDataManager` is the facade for all data operations per location. It coordinates multiple `Feed`s and runs one serving cycle per call to `update_once()`, which the capture job drives. Its derived prediction frames (`core/derived.py`) and plot jobs (`core/plot_jobs.py`) are explicit state too (section 5, "Current Phase Semantics" and "Plot Generation").
 - **Core Queries (`core/queries.py`)**: Standalone functions for querying feed data (temperature, tide info, current predictions).
 - **Core Updater (`core/updater.py`)**: `update_dataset()`, which updates one feed during the serving cycle.
 - **Feeds (`core/feeds.py`)**: Encapsulates data fetching, caching, and validation. Each data source type (e.g., `CoopsTidesFeed`) is a separate class inheriting from `Feed`. A feed's lifecycle is the explicit state in `core/feed_state.py` (section 6, "Feed Lifecycle").
@@ -635,7 +637,8 @@ slack-only data, slack phases that are not associated with a non-slack segment,
 or incomplete segment context.
 
 For prediction-based current feeds, `LocationDataManager` precomputes the
-derived prediction frame when the raw current feed changes. That frame contains
+derived prediction frame when the raw current feed changes, in a
+`DerivedFrameCache` (`core/derived.py`). That frame contains
 the segment peak-relative magnitude, direction, slope, segment peak metadata,
 and adjacent slack-boundary metadata needed for current state displays. User
 requests then do an `asof` lookup for the requested time instead of
@@ -651,6 +654,16 @@ optional: if a location has no tide source, no loaded tide data, or too few
 events to interpolate, the manager leaves the derived tide frame unavailable
 without blocking the existing high/low tide event responses. Request handlers
 must not recompute the tide curve across the full feed DataFrame.
+
+Both derived frames use one `DerivedFrameCache`, whose state is `Empty`,
+`Valid(version, value)`, or `Unavailable(version)`, keyed on the feed frame's
+`FrameVersion` (its fetch timestamp and frame identity). A refresh is
+compute-then-commit: the version and the value are written together only after
+the derivation returns. `DataUnavailableError` commits `Unavailable` for that
+version, so a frame too sparse to interpolate is not retried until the feed
+changes; any other exception commits nothing and propagates, so a frame derived
+from older data is never served under the new version, and the next call
+derives again.
 
 `/api/{location}/conditions` exposes this as `tides.state` when available.
 `tides.past` and `tides.next` remain the high/low event lists. `tides.state` is
@@ -705,9 +718,39 @@ Plot generation runs in a `ProcessPoolExecutor` (bounded to `os.cpu_count()` wor
 
 - **Submit**: Each serving cycle (`update_once()`) submits plot tasks to the pool via `loop.run_in_executor()` and returns immediately (no awaiting)
 - **Collect**: The capture job then calls `wait_for_plots()`, which harvests completed futures and stores the results until none are pending or the timeout passes. The event loop is never blocked by plot generation
-- **Guard**: `_pending_plot_futures` tracks in-flight work per feed — prevents duplicate submissions while a worker is still running
-- **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): If a worker hasn't finished, tracking is dropped (orphaned worker cannot be killed — Python limitation) and the location can retry
+- **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): A worker still running after it is abandoned. Its job becomes `Failed`; the orphaned worker cannot be killed (Python limitation), its result is discarded, and the pool's shutdown waits for it
 - **Key constraint**: `ProcessPoolExecutor` futures cannot be cancelled. Never use `asyncio.wait_for` or `asyncio.gather` on them — cancelled futures appear "done" but the worker keeps running, causing task stacking
+
+Each plotted feed has one plot job, a union in `core/plot_jobs.py` held in
+`LocationDataManager._plot_jobs`, keyed by feed. Every state names the feed
+frame version (`FrameVersion`: fetch timestamp and frame identity, from
+`core/derived.py`) the worker was given at submit time:
+
+| State | Carries | Next |
+| --- | --- | --- |
+| (no job) | nothing | submit when the feed has a plottable frame |
+| `Pending` | `future`, `submitted_at`, `for_version`, `last_ready` | `Ready` on a valid result; `Failed` on an exception, a malformed result, or abandonment |
+| `Ready` | `plots` by plot name, `for_version` | resubmit when stale |
+| `Failed` | `at`, `for_version`, `cycle`, `last_ready` | resubmit on a newer frame, or in a later cycle |
+
+- **Stale** is derived, never stored: a `Ready` job whose `for_version` is not
+  the feed's current frame version. A feed refreshed while its plot was
+  pending is therefore plotted again once that plot lands.
+- **Served plots**: `get_plot()` returns a `Ready` job's plots, or the
+  `last_ready` a `Pending` or `Failed` job keeps, so an existing plot is served
+  while it regenerates or after a failed regeneration. `get_plot_version()`
+  names the frame it was drawn from, which the snapshot builder publishes as
+  the plot's `feed_fetch_timestamp`.
+- **Validation**: a worker's result is checked inside the per-future `try`
+  (`validate_result`), so a malformed result fails its own job without
+  stopping the harvest of the others.
+- **Retry**: a `Failed` job is not resubmitted for the same frame within the
+  serving cycle it failed in (`update_once()` counts cycles); a newer frame or
+  the next cycle may resubmit. The publishing job runs one cycle per process,
+  so in production a failure is retried by the next run.
+- **Too few rows** is not a state: a feed with fewer rows than its minimum
+  (`LIVE_PLOT_MIN_ROWS`, `HISTORIC_PLOT_MIN_ROWS`) is not submitted, logged at
+  DEBUG, until a later frame has enough.
 
 #### Feed Processing vs Plot Processing
 

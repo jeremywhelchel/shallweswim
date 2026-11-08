@@ -273,8 +273,11 @@ plot:
 | `timezone` | the location's timezone |
 | `historical` | the historical feed's year diagnostics, when it is one |
 
-A plot object carries its key, size, the feed it was drawn from, and that
-feed's `fetch_timestamp`, which states which feed state the plot shows.
+A plot object carries its key, size, the feed it was drawn from, and the
+`fetch_timestamp` of the frame it was drawn from, which states which feed
+state the plot shows. The manager's plot job records that frame at submit
+time, so a plot drawn before the feed's latest refresh carries the older
+timestamp.
 
 ### Carry-forward
 

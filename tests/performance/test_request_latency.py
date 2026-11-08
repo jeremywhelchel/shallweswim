@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient
 
 from shallweswim import config as config_lib
 from shallweswim.api import register_routes
-from shallweswim.core import feeds
+from shallweswim.core import derived, feeds
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.core.queries import (
     prepare_current_prediction_frame,
@@ -315,9 +315,7 @@ def test_manager_current_prediction_lookup_stays_precomputed(
 
     # Clear the eager fixture precompute so this test proves one recomputation
     # followed by repeated cache reuse.
-    performance_manager._current_prediction_frame = None
-    performance_manager._current_prediction_source_timestamp = None
-    performance_manager._current_prediction_source_data_id = None
+    performance_manager._current_predictions.clear()
 
     samples = _measure(performance_manager.predict_flow_at_time)
     _record_result("manager.predict_flow_at_time", samples, MANAGER_P95_LIMIT_MS)
@@ -363,9 +361,7 @@ def test_manager_tide_prediction_frame_stays_precomputed(
 
     # Clear the eager fixture precompute so this test proves one recomputation
     # followed by repeated cache reuse.
-    performance_manager._tide_prediction_frame = None
-    performance_manager._tide_prediction_source_timestamp = None
-    performance_manager._tide_prediction_source_data_id = None
+    performance_manager._tide_predictions.clear()
 
     samples = _measure(performance_manager._precompute_tide_predictions)
     _record_result(
@@ -373,7 +369,7 @@ def test_manager_tide_prediction_frame_stays_precomputed(
     )
 
     assert calls == 1
-    assert performance_manager._tide_prediction_frame is not None
+    assert isinstance(performance_manager._tide_predictions.state, derived.Valid)
     assert _p95(samples) < MANAGER_P95_LIMIT_MS
 
 

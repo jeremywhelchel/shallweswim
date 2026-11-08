@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from shallweswim.clients.coops import CoopsApi
-from shallweswim.core import feeds
+from shallweswim.core import derived, feeds, plot_jobs
 from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.snapshot.model import (
@@ -118,12 +118,29 @@ def seeded_manager() -> LocationDataManager:
             frames={2025: historic.values, 2026: historic.values},
         )
     )
-    manager._plots = {
-        feeds.PlotName.LIVE_TEMPS: b"<svg>live</svg>",
-        feeds.PlotName.HISTORIC_TEMPS_2MO: b"<svg>2mo</svg>",
-        feeds.PlotName.HISTORIC_TEMPS_12MO: b"<svg>12mo</svg>",
-    }
+    seed_plots(
+        manager,
+        {
+            feeds.PlotName.LIVE_TEMPS: b"<svg>live</svg>",
+            feeds.PlotName.HISTORIC_TEMPS_2MO: b"<svg>2mo</svg>",
+            feeds.PlotName.HISTORIC_TEMPS_12MO: b"<svg>12mo</svg>",
+        },
+    )
     return manager
+
+
+def seed_plots(manager: LocationDataManager, plots: dict[PlotName, bytes]) -> None:
+    """Make `plots` the manager's Ready plots, drawn from each feed's frame."""
+    by_feed: dict[FeedName, dict[PlotName, bytes]] = {}
+    for plot_name, data in plots.items():
+        by_feed.setdefault(plot_jobs.PLOT_SOURCE_FEEDS[plot_name], {})[plot_name] = data
+    manager._plot_jobs = {}
+    for feed_name, feed_plots in by_feed.items():
+        version = derived.frame_version(manager._feeds[feed_name])
+        assert version is not None
+        manager._plot_jobs[feed_name] = plot_jobs.Ready(
+            plots=feed_plots, for_version=version
+        )
 
 
 def feed_failure(

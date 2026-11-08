@@ -29,7 +29,8 @@ from shallweswim.clients.coops import CoopsApi
 from shallweswim.clients.cspf import CspfApi
 from shallweswim.clients.ndbc import NdbcApi
 from shallweswim.clients.nwis import NwisApi
-from shallweswim.core import feeds, queries
+from shallweswim.core import derived, feeds, plot_jobs, queries
+from shallweswim.core.derived import FrameVersion
 from shallweswim.core.feeds import Feed
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.core.queries import DataUnavailableError, get_tide_info_at_time
@@ -854,7 +855,7 @@ async def test_tide_prediction_reuses_precomputed_frame(
     data._precompute_tide_predictions()
 
     assert prepare_spy.call_count == 1
-    assert data._tide_prediction_frame is not None
+    assert isinstance(data._tide_predictions.state, derived.Valid)
 
     updated_data = mock_tide_data.copy()
     tide_feed.has_data = True
@@ -928,7 +929,7 @@ async def test_tide_prediction_precompute_skips_missing_tide_source(
     data._precompute_tide_predictions()
 
     assert prepare_spy.call_count == 0
-    assert data._tide_prediction_frame is None
+    assert isinstance(data._tide_predictions.state, derived.Empty)
 
 
 @pytest.mark.asyncio
@@ -973,7 +974,7 @@ async def test_tide_prediction_precompute_skips_missing_feed_data(
     data._precompute_tide_predictions()
 
     assert prepare_spy.call_count == 0
-    assert data._tide_prediction_frame is None
+    assert isinstance(data._tide_predictions.state, derived.Empty)
 
 
 @pytest.mark.asyncio
@@ -1030,7 +1031,7 @@ async def test_tide_prediction_precompute_keeps_unavailable_frame_optional(
     data._precompute_tide_predictions()
 
     assert prepare_spy.call_count == 1
-    assert data._tide_prediction_frame is None
+    assert isinstance(data._tide_predictions.state, derived.Unavailable)
 
 
 @pytest.mark.asyncio
@@ -1575,9 +1576,11 @@ async def test_completed_plot_emits_structured_completion_event(
     """Plot harvesting emits one bounded event with elapsed time."""
     future: asyncio.Future[bytes] = asyncio.Future()
     future.set_result(b"<svg></svg>")
-    mock_data_manager._pending_plot_futures[feeds.FEED_LIVE_TEMPS] = (
-        future,
-        util.utc_now() - datetime.timedelta(seconds=2),
+    mock_data_manager._plot_jobs[feeds.FEED_LIVE_TEMPS] = plot_jobs.Pending(
+        future=future,
+        submitted_at=util.utc_now() - datetime.timedelta(seconds=2),
+        for_version=FrameVersion(datetime.datetime(2025, 4, 22), 0),
+        last_ready=None,
     )
 
     with caplog.at_level(logging.INFO):

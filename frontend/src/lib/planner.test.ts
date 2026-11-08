@@ -4,15 +4,29 @@ import {
   nextPlannerPlotState,
   openDetail,
   openPlanner,
+  PLANNER_MAX_MINUTES,
+  PLANNER_MIN_MINUTES,
   type PlannerCapabilities,
   type PlannerPlotState,
   type PlannerState,
   parsePlannerState,
+  plannerOffsetMinutes,
   plannerSliderMinutes,
   resetPlannerTime,
   setPlannerOffset,
   writePlannerState,
 } from "./planner";
+
+// Browser-local Date arithmetic would break in a zone whose DST change falls
+// at a different moment from the location's. London springs forward at 01:00
+// on 2026-03-29, while New York is already on daylight time.
+const ORIGINAL_TZ = process.env.TZ;
+beforeAll(() => {
+  process.env.TZ = "Europe/London";
+});
+afterAll(() => {
+  process.env.TZ = ORIGINAL_TZ;
+});
 
 // 07:30 in New York.
 const NOW = new Date("2026-05-13T11:30:00Z");
@@ -56,8 +70,6 @@ test("gates each field by what the location supports", () => {
 test.each([
   ["unparsable", "tomorrow"],
   ["impossible date", "2026-13-40T08:30:00"],
-  ["before the slider range", "2026-05-13T03:00:00"],
-  ["after the slider range", "2026-05-14T09:00:00"],
 ])("treats an %s at as now everywhere", (_label, at) => {
   const state = parse(`planner=open&at=${at}`);
   expect(state.time).toEqual({ kind: "now" });
@@ -75,6 +87,35 @@ test("accepts the edges of the slider range", () => {
     kind: "planned",
     offsetMinutes: 1440,
   });
+});
+
+test.each([
+  ["before", "2026-05-13T04:00:00", -210, PLANNER_MIN_MINUTES],
+  ["after", "2026-05-14T09:00:00", 1530, PLANNER_MAX_MINUTES],
+])(
+  "an at just %s the slider range stays planned with the slider clamped",
+  (_label, at, offset, slider) => {
+    const state = parse(`planner=open&at=${at}`);
+    expect(state.time).toEqual({ kind: "planned", at, offsetMinutes: offset });
+    expect(plannerSliderMinutes(state.time)).toBe(slider);
+    // The offset text still describes the true time.
+    expect(plannerOffsetMinutes(state.time)).toBe(offset);
+    // The request keeps the at.
+    expect(writePlannerState(state, new URLSearchParams()).get("at")).toBe(at);
+  },
+);
+
+test("an at at the range edge stays planned as time passes", () => {
+  const at = "2026-05-13T04:30:00";
+  const later = new Date(NOW.getTime() + 10 * 60_000);
+  expect(parse(`at=${at}`, ALL, later).time).toEqual({
+    kind: "planned",
+    at,
+    offsetMinutes: -190,
+  });
+  expect(plannerSliderMinutes(parse(`at=${at}`, ALL, later).time)).toBe(
+    PLANNER_MIN_MINUTES,
+  );
 });
 
 test("the slider derives its offset from at relative to the current time", () => {
@@ -145,6 +186,31 @@ test("setting a slider offset plans a location-local time and opens the planner"
     setPlannerOffset(parse("at=2026-05-13T08:30:00"), 0, ALL.timezone, NOW)
       .time,
   ).toEqual({ kind: "now" });
+});
+
+test("an offset from a location time in the browser zone's DST gap", () => {
+  // 01:30 in New York, a wall time London skips on this day. Parsing it as a
+  // browser-local Date would normalize it to 02:30.
+  const now = new Date("2026-03-29T05:30:00Z");
+  expect(setPlannerOffset(parse(""), 15, ALL.timezone, now).time).toEqual({
+    kind: "planned",
+    at: "2026-03-29T01:45:00",
+    offsetMinutes: 15,
+  });
+});
+
+test("an offset across a browser DST change is wall-clock arithmetic", () => {
+  // 00:30 in New York; two hours of wall time later crosses London's
+  // spring-forward, which must not add an hour.
+  const now = new Date("2026-03-29T04:30:00Z");
+  const state = setPlannerOffset(parse(""), 120, ALL.timezone, now);
+  expect(state.time).toEqual({
+    kind: "planned",
+    at: "2026-03-29T02:30:00",
+    offsetMinutes: 120,
+  });
+  // The planned time parses back to the same offset.
+  expect(parse("at=2026-03-29T02:30:00", ALL, now).time).toEqual(state.time);
 });
 
 describe("planner chart state", () => {

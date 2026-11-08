@@ -26,9 +26,11 @@ export type PlannerCapabilities = {
 
 /**
  * The time water movement is shown for. `planned` carries the
- * location-local wall time sent to the API and its offset from now in
- * minutes; an `at` that is missing, unparsable, or outside the slider's range
- * is `now`.
+ * location-local wall time sent to the API, labelled, and used for the detail
+ * plot, plus its true offset from now in minutes. The offset moves as time
+ * passes and may leave the slider's range; the time stays planned, and only
+ * the slider position is clamped. An `at` that is missing or unparsable is
+ * `now`.
  */
 export type PlannerTime =
   | { kind: "now" }
@@ -113,15 +115,17 @@ export function setPlannerOffset(
     return { ...state, planner: "open", time: NOW };
   }
   const base = parseWallTime(formatLocationIso(now, timezone));
-  if (!base) {
-    throw new Error("formatLocationIso produced an unparsable wall time");
+  if (base === null) {
+    // Not expected: Intl always formats a parsable wall time. Never throw
+    // from an input handler.
+    return { ...state, planner: "open", time: NOW };
   }
   return {
     ...state,
     planner: "open",
     time: {
       kind: "planned",
-      at: formatLocalIso(addMinutes(base, minutes)),
+      at: formatWallTime(base + minutes * 60_000),
       offsetMinutes: minutes,
     },
   };
@@ -135,8 +139,11 @@ export function closeDetail(state: PlannerState): PlannerState {
   return { ...state, detail: "closed" };
 }
 
-/** The slider position for a planner time, snapped to the slider step. */
-export function plannerSliderMinutes(time: PlannerTime): number {
+/**
+ * The offset a planner time describes, snapped to the slider step but not
+ * clamped, for the "+/-" text beside the slider.
+ */
+export function plannerOffsetMinutes(time: PlannerTime): number {
   switch (time.kind) {
     case "now":
       return 0;
@@ -147,6 +154,17 @@ export function plannerSliderMinutes(time: PlannerTime): number {
   }
 }
 
+/**
+ * The slider position for a planner time: the snapped offset clamped to the
+ * slider's range, so a planned time past either end sits at the end stop.
+ */
+export function plannerSliderMinutes(time: PlannerTime): number {
+  return Math.min(
+    PLANNER_MAX_MINUTES,
+    Math.max(PLANNER_MIN_MINUTES, plannerOffsetMinutes(time)),
+  );
+}
+
 function parsePlannerTime(
   at: string | null,
   timezone: string,
@@ -154,15 +172,10 @@ function parsePlannerTime(
 ): PlannerTime {
   const planned = at ? parseWallTime(at) : null;
   const base = parseWallTime(formatLocationIso(now, timezone));
-  if (!at || !planned || !base) {
+  if (!at || planned === null || base === null) {
     return NOW;
   }
-  const offsetMinutes = (planned.getTime() - base.getTime()) / 60_000;
-  const snapped = snapToStep(offsetMinutes);
-  if (snapped < PLANNER_MIN_MINUTES || snapped > PLANNER_MAX_MINUTES) {
-    return NOW;
-  }
-  return { kind: "planned", at, offsetMinutes };
+  return { kind: "planned", at, offsetMinutes: (planned - base) / 60_000 };
 }
 
 function snapToStep(minutes: number) {
@@ -171,39 +184,39 @@ function snapToStep(minutes: number) {
 }
 
 /**
- * Parses a location-local `YYYY-MM-DDTHH:MM[:SS]` wall time into a Date whose
- * browser-local fields carry that wall time, or null if it is not one (for
- * example a 13th month).
+ * Parses a naive `YYYY-MM-DDTHH:MM[:SS]` wall time into milliseconds on a UTC
+ * timeline, or null if it is not one (for example a 13th month). UTC has no
+ * DST, so differences and sums of these values are pure calendar arithmetic,
+ * independent of the browser's timezone.
  */
-export function parseWallTime(value: string): Date | null {
+export function parseWallTime(value: string): number | null {
   const match = value.match(WALL_TIME_PATTERN);
   if (!match) {
     return null;
   }
-  const [, year, month, day, hour, minute, second = "00"] = match;
-  const date = new Date(
-    Number(year),
-    Number(month) - 1,
-    Number(day),
-    Number(hour),
-    Number(minute),
-    Number(second),
-  );
+  const [year, month, day, hour, minute, second] = match
+    .slice(1)
+    .map((part) => Number(part ?? "0"));
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second);
+  const date = new Date(ms);
   if (
-    date.getFullYear() !== Number(year) ||
-    date.getMonth() !== Number(month) - 1 ||
-    date.getDate() !== Number(day) ||
-    date.getHours() !== Number(hour) ||
-    date.getMinutes() !== Number(minute)
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second
   ) {
     return null;
   }
-  return date;
+  return ms;
 }
 
-export function formatLocalIso(date: Date) {
+/** Formats a `parseWallTime` value back to `YYYY-MM-DDTHH:MM:SS`. */
+export function formatWallTime(ms: number) {
+  const date = new Date(ms);
   const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
 }
 
 /** The wall time at `timezone` for an instant, as `YYYY-MM-DDTHH:MM:SS`. */
@@ -224,10 +237,6 @@ export function formatLocationIso(date: Date, timezone: string) {
   );
 
   return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}:${values.second}`;
-}
-
-function addMinutes(date: Date, minutes: number) {
-  return new Date(date.getTime() + minutes * 60_000);
 }
 
 type PlotImage = { src: string; alt: string };

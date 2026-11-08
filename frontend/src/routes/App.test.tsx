@@ -2231,9 +2231,35 @@ test("closing the planner returns to current conditions", async () => {
   expect(screen.queryByRole("button", { name: "Now" })).toBeNull();
 });
 
-test("an out-of-range at shows current conditions with the slider at now", () => {
+test("an at just past the slider range stays planned with the slider at its end stop", () => {
+  // 11:45 in New York: the 08:30 fixture is 3h 15m back, beyond the slider's
+  // 3h minimum.
+  vi.setSystemTime(new Date("2026-05-13T15:45:00Z"));
   renderLocation({
-    initialEntry: "/nyc?planner=open&at=2026-05-15T08:30:00",
+    initialEntry: "/nyc?planner=open&detail=open&at=2026-05-13T08:30:00",
+  });
+
+  // The request, label, and detail plot all use the at itself.
+  expect(screen.getByText("2.2 ft")).toBeVisible();
+  expect(screen.queryByText("1.6 ft")).not.toBeInTheDocument();
+  expect(screen.getByText("May 13, 2026, 8:30 AM")).toBeVisible();
+  expect(
+    screen.getByRole("img", {
+      name: "Current and tide detail chart for May 13, 2026, 8:30 AM",
+    }),
+  ).toHaveAttribute(
+    "src",
+    "/api/nyc/plots/current_tide?at=2026-05-13T08%3A30%3A00",
+  );
+  // The slider sits at its minimum; the text describes the true offset.
+  const panel = screen.getByRole("region", { name: "Planner mode" });
+  expect(within(panel).getByLabelText("Planner time")).toHaveValue("-180");
+  expect(within(panel).getByText("-3h 15m")).toBeVisible();
+});
+
+test("an unparsable at shows current conditions with the slider at now", () => {
+  renderLocation({
+    initialEntry: "/nyc?planner=open&at=tomorrow",
   });
 
   expect(screen.getByText("1.6 ft")).toBeVisible();

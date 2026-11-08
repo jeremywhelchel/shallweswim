@@ -50,6 +50,7 @@ import {
   type PlannerTime,
   parsePlannerState,
   parseWallTime,
+  plannerOffsetMinutes,
   plannerSliderMinutes,
   resetPlannerTime,
   setPlannerOffset,
@@ -1383,6 +1384,8 @@ function PlannerControls({
   time: PlannerTime;
 }) {
   const sliderValue = plannerSliderMinutes(time);
+  // The slider stops at its range; the text still describes the true time.
+  const offsetText = formatPlannerOffset(plannerOffsetMinutes(time));
 
   return (
     <section aria-label="Planner mode" className="mt-1">
@@ -1391,7 +1394,7 @@ function PlannerControls({
           Planner time
         </label>
         <input
-          aria-valuetext={`${label}, ${formatPlannerOffset(sliderValue)}`}
+          aria-valuetext={`${label}, ${offsetText}`}
           className="h-8 min-w-0 accent-swim-blue"
           id="planner-time-slider"
           max={PLANNER_MAX_MINUTES}
@@ -1402,7 +1405,7 @@ function PlannerControls({
           value={sliderValue}
         />
         <p className="w-20 whitespace-nowrap text-right font-mono text-xs text-swim-ink tabular-nums">
-          {formatPlannerOffset(sliderValue)}
+          {offsetText}
         </p>
       </div>
     </section>
@@ -1437,7 +1440,7 @@ function parseApiDate(value: string) {
     return parsed;
   }
 
-  return parseWallTime(value) ?? new Date();
+  return new Date();
 }
 
 function parseApiLocalWallDate(value: string) {
@@ -1460,26 +1463,18 @@ function parseApiLocalWallDate(value: string) {
 }
 
 function formatPlannerTimeLabel(at: string) {
-  const match = at.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2})?$/,
-  );
-  if (!match) {
+  const wallTime = parseWallTime(at);
+  if (wallTime === null) {
     return at;
   }
 
-  const [, year, month, day, hour, minute] = match;
-  const date = new Date(
-    Number(year),
-    Number(month) - 1,
-    Number(day),
-    Number(hour),
-    Number(minute),
-  );
-
+  // The wall time is on a UTC timeline; formatting in UTC prints it as given,
+  // without browser-local DST normalization.
   return new Intl.DateTimeFormat("en-US", {
     dateStyle: "medium",
     timeStyle: "short",
-  }).format(date);
+    timeZone: "UTC",
+  }).format(new Date(wallTime));
 }
 
 function describeWaterMovement(

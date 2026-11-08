@@ -1142,10 +1142,15 @@ not a product requirement for this milestone.
   offset, e.g. `?at=2026-05-18T15:30:00`. The location code supplies the
   timezone; backend endpoints reject `Z`, explicit offsets, DST-ambiguous
   local instants, and times outside the ±24h prediction window.
-- An `?at=` that does not parse, or lies outside the scrubber's range
-  (3 hours back to 24 hours ahead of now), is treated as "now" everywhere:
-  label, scrubber, and requests. The scrubber position is derived from `?at=`
-  relative to the current time.
+- An `?at=` that parses is always a planned time: the label, the conditions
+  request, and the detail plot URL use `?at=` itself. Only an `?at=` that does
+  not parse is treated as "now" everywhere: label, scrubber, and requests.
+- The scrubber position is derived from `?at=` relative to the current time,
+  so it moves as time passes. When that offset lies outside the scrubber's
+  range (3 hours back to 24 hours ahead of now), the scrubber sits at its end
+  stop without rewriting `?at=`, and the "+/-" text beside it still describes
+  the true offset. Offsets are wall-clock arithmetic on the location's local
+  time, independent of the browser's timezone.
 - `?planner=open` controls in-card scrubber visibility independently of `?at=`.
 - `?detail=open` controls in-card detail-panel visibility independently of
   `?planner=open` and `?at=`, and only for locations with a detail plot.

@@ -492,6 +492,33 @@ def test_tide_frame_unavailable_is_cached_for_its_version(
     assert isinstance(manager._tide_predictions.state, derived.Unavailable)
 
 
+def test_current_frame_unavailable_raises_without_rederiving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unavailable current frame short-circuits; it is never rebuilt."""
+    manager = seeded_manager()
+    calls = 0
+
+    def decline(frame: pd.DataFrame) -> pd.DataFrame:
+        nonlocal calls
+        calls += 1
+        raise manager_module.queries.DataUnavailableError("no current predictions")
+
+    monkeypatch.setattr(
+        manager_module.queries, "prepare_current_prediction_frame", decline
+    )
+    at = datetime.datetime(2026, 6, 1, 9, 0)
+
+    for _ in range(3):
+        with pytest.raises(
+            manager_module.queries.DataUnavailableError,
+            match="no current predictions",
+        ):
+            manager.predict_flow_at_time(at)
+    assert calls == 1
+    assert isinstance(manager._current_predictions.state, derived.Unavailable)
+
+
 def test_current_frame_is_not_served_stale_after_an_unexpected_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

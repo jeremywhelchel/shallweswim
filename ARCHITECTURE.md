@@ -661,7 +661,8 @@ Both derived frames use one `DerivedFrameCache`, whose state is `Empty`,
 compute-then-commit: the version and the value are written together only after
 the derivation returns. `DataUnavailableError` commits `Unavailable` for that
 version, so a frame too sparse to interpolate is not retried until the feed
-changes; any other exception commits nothing and propagates, so a frame derived
+changes, and a current prediction request against it raises that recorded
+`DataUnavailableError` without rederiving; any other exception commits nothing and propagates, so a frame derived
 from older data is never served under the new version, and the next call
 derives again.
 

@@ -850,7 +850,14 @@ class LocationDataManager:
                     return queries.predict_flow_from_precomputed_frame(
                         frame, self.config, t
                     )
-                case derived.Empty() | derived.Unavailable():
+                case derived.Unavailable(reason=reason):
+                    # The cache already learned this frame yields no
+                    # prediction; rederiving it per request would only
+                    # rediscover that.
+                    raise queries.DataUnavailableError(reason)
+                case derived.Empty():
+                    # No frame to derive from, so the query below raises the
+                    # feed's missing-data error before deriving anything.
                     pass
                 case _:
                     assert_never(state)

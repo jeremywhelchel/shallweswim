@@ -64,9 +64,8 @@ mutate global `gcloud` authentication or fall back to the application runtime
 credential.
 
 The credential can also be reached by impersonation: a principal holding
-`roles/iam.serviceAccountTokenCreator` on `shallweswim-terraform` (the local
-operator account does) leaves `GOOGLE_APPLICATION_CREDENTIALS` as its
-environment sets it and exports
+`roles/iam.serviceAccountTokenCreator` on `shallweswim-terraform` leaves
+`GOOGLE_APPLICATION_CREDENTIALS` as its environment sets it and exports
 `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=shallweswim-terraform@PROJECT_ID.iam.gserviceaccount.com`
 in place of every `GOOGLE_APPLICATION_CREDENTIALS="$SHALLWESWIM_TERRAFORM_CREDENTIALS"`
 prefix below; the provider and the state backend both honour it, and no key

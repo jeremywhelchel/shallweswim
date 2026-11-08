@@ -485,16 +485,11 @@ generation as superseded, loads nothing, and fails its
 image, and nothing ever publishes the new version. The job therefore goes
 first, in separate steps.
 
-Every deploy step goes through Cloud Build as `shallweswim-ci`, so the
-operator identity needs only to submit builds and execute the job. Pausing
-the schedule needs a Cloud Scheduler role the operator may lack; without it,
-step 1 skips the pause and step 3's job deploy is timed to start right after
-a scheduled run completes. Runs are every ten minutes and take under a
-minute, and promotion is CAS-guarded, so a straggling old run cannot
-overwrite a new generation.
+Every deploy step goes through Cloud Build as `shallweswim-ci`, the same
+identity as a normal deploy.
 
 1. Record what rollback would need: the job's current image and the service's
-   serving revision, and pause the schedule if the operator can.
+   serving revision, and pause the schedule.
 
    ```bash
    gcloud run jobs describe shallweswim-capture --region="$CLOUDSDK_RUN_REGION" \
@@ -522,8 +517,7 @@ overwrite a new generation.
 3. Deploy the job from `capture-job.yaml` on the new image and run it once.
    `--deploy-job` submits the same Cloud Build config with only the job's
    deploy step selected and the build skipped, so the job matches what any
-   deploy of this image would produce. If the schedule is not paused, start
-   this right after a scheduled run completes.
+   deploy of this image would produce.
 
    ```bash
    ./infra/build_and_deploy.sh --deploy-job "$IMAGE_TAG"
@@ -550,8 +544,8 @@ overwrite a new generation.
 
    Confirm `/api/healthy` answers 200 at the service URL and `/api/status`
    reports the new `generation_id`. The service and job now match the
-   manifests exactly as after any deploy; resume the schedule if step 1
-   paused it, and watch the next scheduled run.
+   manifests exactly as after any deploy; resume the schedule and watch the
+   next scheduled run.
 
    ```bash
    gcloud scheduler jobs resume shallweswim-capture-hourly \

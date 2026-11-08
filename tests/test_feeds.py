@@ -350,6 +350,7 @@ class TestFeedBase:
                 error="failed",
                 exception=RuntimeError("failed"),
                 due_at=util.utc_now() + datetime.timedelta(minutes=10),
+                failed_at=util.utc_now(),
             )
         )
         concrete_feed.expiration_interval = None

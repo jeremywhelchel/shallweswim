@@ -33,6 +33,7 @@ def test_builder_captures_every_feed_and_plot() -> None:
             error=str(error),
             exception=error,
             due_at=FETCHED + datetime.timedelta(minutes=2),
+            failed_at=FETCHED,
         )
     )
 
@@ -95,6 +96,7 @@ def test_builder_records_a_failing_feed_without_data_as_a_failure() -> None:
             error=str(error),
             exception=error,
             due_at=FETCHED + datetime.timedelta(minutes=5),
+            failed_at=FETCHED,
         )
     )
     # A feed that is not configured for the location stays absent entirely.
@@ -225,6 +227,7 @@ def test_builder_reports_a_location_whose_feeds_all_failed() -> None:
                 error="no data",
                 exception=RuntimeError("no data"),
                 due_at=FETCHED + datetime.timedelta(minutes=1),
+                failed_at=FETCHED,
             )
         )
     manager._plot_jobs = {}
@@ -248,6 +251,7 @@ def test_builder_rejects_a_plot_whose_feed_has_no_data() -> None:
             error="no data",
             exception=RuntimeError("no data"),
             due_at=FETCHED + datetime.timedelta(minutes=1),
+            failed_at=FETCHED,
         )
     )
 

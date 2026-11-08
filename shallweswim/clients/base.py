@@ -211,6 +211,13 @@ class BaseApiClient:
     ) -> None:
         """Log a message with standardized formatting including client type and location.
 
+        A client logs ERROR only about a provider's answer, so a record at
+        ERROR or above whose `extra` names no `component` gets
+        `failure_fields`, merged under any fields given: every such line is
+        tagged as a feed's failure without each call site remembering to.
+        tests/test_log_event_contract.py holds every ERROR in the clients to
+        this method.
+
         Args:
             message: The message to log
             level: The logging level (default: INFO)
@@ -219,7 +226,31 @@ class BaseApiClient:
         """
         prefix = f"[{location_code or 'general'}][{self.client_type}]"
         formatted_message = f"{prefix} {message}"
+        if level >= logging.ERROR and (extra is None or "component" not in extra):
+            extra = {**self.failure_fields(location_code), **(extra or {})}
         logging.log(level, formatted_message, extra=extra)
+
+    @staticmethod
+    def failure_fields(location_code: str | None) -> dict[str, object]:
+        """Structured fields for an ERROR a provider's answer caused.
+
+        Every ERROR a client logs while fetching or validating a provider's
+        response carries them: they mark it as a feed's failure, which the
+        repeated feed failures policy reports, so the application error
+        policy excludes it (infra/MONITORING.md). No `operation` is set, so
+        no metric counts the line; the feed's own `feed_update` event does.
+
+        Args:
+            location_code: The location the request was made for.
+
+        Returns:
+            The fields to pass as the log call's `extra`.
+        """
+        return {
+            "component": events.COMPONENT_CLIENT,
+            "location": location_code,
+            "outcome": events.OUTCOME_FAILED,
+        }
 
     def _log_retry(self, retry_state: tenacity.RetryCallState) -> None:
         """Log retry attempts using tenacity's state and the instance's log method."""
@@ -294,7 +325,7 @@ class BaseApiClient:
             )
             return result
         except RetryableClientError as e:
-            # Log final failure after all retries. The fields mark it as a
+            # Log final failure after all retries. `log` tags it as a
             # provider's exhausted request, which monitoring routes to the
             # per-feed failure policy rather than the application error one.
             self.log(
@@ -302,11 +333,6 @@ class BaseApiClient:
                 f"{e.__class__.__name__}: {e}",
                 level=logging.ERROR,
                 location_code=location_code,
-                extra={
-                    "component": events.COMPONENT_CLIENT,
-                    "location": location_code,
-                    "outcome": events.OUTCOME_FAILED,
-                },
             )
             raise  # Re-raise the final RetryableClientError
         except StationUnavailableError:

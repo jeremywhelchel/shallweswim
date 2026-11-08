@@ -342,9 +342,13 @@ Creating a scheduler job with `--oauth-service-account-email` requires the
 operator to hold `roles/iam.serviceAccountUser` on
 `shallweswim-capture-invoker`.
 
-Scheduler policy is what prevents overlapping executions; correctness does not
-depend on it, because the archive merge path is a conditional read-merge-write
-and tolerates an overlap.
+Nothing prevents overlapping executions: Cloud Scheduler starts a run every
+ten minutes whether or not the previous one has finished, and the 1200-second
+task timeout exceeds the cadence. An overlap is harmless. Publication keeps
+the newer of the current generation's entry and the run's own result per feed,
+so a slow run never replaces a newer fetch, promotion is conditional, and the
+archive merge path is a conditional read-merge-write
+([DATA_PIPELINE.md](../DATA_PIPELINE.md#failure-semantics)).
 
 ## Manual runs and repairs
 

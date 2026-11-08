@@ -109,6 +109,10 @@ class SnapshotStore:
         stored = await self._store.read(key)
         return None if stored is None else stored.data
 
+    async def object_exists(self, key: str) -> bool:
+        """Return whether one object is stored, with one metadata request."""
+        return await self._store.exists(key)
+
     async def write_object(self, key: str, data: bytes) -> bool:
         """Create a content-addressed object; return False if it already existed."""
         try:

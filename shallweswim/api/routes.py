@@ -13,14 +13,15 @@ import asyncio
 import dataclasses
 import datetime
 import html
-import io
 import logging
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import Executor
 from typing import Literal, assert_never
 
 # Third-party imports
 import fastapi
+import pandas as pd
 from fastapi import HTTPException
 
 # Local imports
@@ -112,27 +113,78 @@ def validate_location(loc: str) -> config_lib.LocationConfig:
     return cfg
 
 
-def _create_tide_current_plot(*args, **kwargs):  # type: ignore[no-untyped-def]
-    """Wrapper that lazily imports plot module for subprocess execution.
+def _render_tide_current_plot(
+    tides: pd.DataFrame,
+    currents: pd.DataFrame,
+    t: datetime.datetime,
+    location_config: config_lib.LocationConfig,
+) -> bytes:
+    """Draw the tide and current plot and return its SVG bytes, in a pool worker.
 
-    This avoids loading matplotlib/seaborn/scipy in the main process.
-    The heavy imports only happen in the subprocess pool worker.
+    The plot module is imported here so Matplotlib, seaborn, and SciPy load
+    only in the worker, and the figure is rendered there too: only bytes
+    cross the process boundary, and the web process never renders.
     """
     from shallweswim import plot
 
-    return plot.create_tide_current_plot(*args, **kwargs)
+    return plot.fig_to_bytes(
+        plot.create_tide_current_plot(tides, currents, t, location_config)
+    )
 
 
-def _create_tide_plot(*args, **kwargs):  # type: ignore[no-untyped-def]
-    """Wrapper that lazily imports plot module for subprocess execution."""
+def _render_tide_plot(
+    tides: pd.DataFrame,
+    t: datetime.datetime,
+    location_config: config_lib.LocationConfig,
+) -> bytes:
+    """Draw the tide-only plot and return its SVG bytes, in a pool worker."""
     from shallweswim import plot
 
-    return plot.create_tide_plot(*args, **kwargs)
+    return plot.fig_to_bytes(plot.create_tide_plot(tides, t, location_config))
 
 
 # Timeout for on-demand plot generation (seconds)
 # Shorter than background (60s) since user is waiting
 PLOT_TIMEOUT = 30.0
+
+
+def _discard_abandoned_result(future: asyncio.Future[bytes]) -> None:
+    """Retrieve an abandoned worker's outcome so asyncio never reports it."""
+    if not future.cancelled():
+        future.exception()
+
+
+async def _render_in_pool(
+    pool: Executor, worker: Callable[..., bytes], *args: object
+) -> bytes:
+    """Run one on-demand plot worker and return its bytes within PLOT_TIMEOUT.
+
+    A process pool future cannot be cancelled, so the worker is never wrapped
+    in `asyncio.wait_for`: it is awaited with `asyncio.wait`, and on timeout it
+    is abandoned rather than awaited, as the manager abandons a plot job
+    (ARCHITECTURE.md "Plot Generation"). The worker may keep running and hold
+    its pool slot until it finishes; its result is discarded. The same holds
+    when the awaiting handler is cancelled.
+
+    Raises:
+        TimeoutError: If the worker did not finish within PLOT_TIMEOUT.
+        RuntimeError: If the worker returned something other than bytes.
+        Exception: Whatever the worker raised.
+    """
+    future = asyncio.get_running_loop().run_in_executor(pool, worker, *args)
+    # Attached before any await, so a worker abandoned on any path (the
+    # timeout, or the handler cancelled by a disconnect or shutdown) never
+    # leaves an unretrieved exception for asyncio to log at ERROR.
+    future.add_done_callback(_discard_abandoned_result)
+    done, _ = await asyncio.wait({future}, timeout=PLOT_TIMEOUT)
+    if not done:
+        raise TimeoutError(f"plot worker still running after {PLOT_TIMEOUT}s")
+    result = future.result()
+    if not isinstance(result, bytes):
+        raise RuntimeError(f"plot worker returned {type(result).__name__}, not bytes")
+    return result
+
+
 APP_NAME = "shall we swim?"
 APP_SHORT_NAME = "shallweswim"
 APP_THEME_COLOR = "#000099"
@@ -431,10 +483,10 @@ def register_routes(app: fastapi.FastAPI) -> None:
 
     def timezone_name(cfg: config_lib.LocationConfig) -> str:
         """Return a stable IANA timezone name for a location config."""
-        zone = getattr(cfg.timezone, "zone", None)
-        if isinstance(zone, str):
-            return zone
-        return str(cfg.timezone)
+        # LocationConfig guarantees a named pytz zone.
+        zone = cfg.timezone.zone
+        assert zone is not None
+        return zone
 
     def presentation_link(
         link: config_lib.PresentationLinkConfig | None,
@@ -726,22 +778,18 @@ def register_routes(app: fastapi.FastAPI) -> None:
             # TODO: Cache or precompute common shift values for this plot. This
             # endpoint is the remaining user-facing path that does Matplotlib
             # work per request, even though it is offloaded to the process pool.
-            pool = app.state.process_pool
-            loop = asyncio.get_running_loop()
-            fig = await asyncio.wait_for(
-                loop.run_in_executor(
-                    pool,
-                    _create_tide_current_plot,  # Function to run (lazy imports plot)
-                    tides_data,  # Argument 1
-                    currents_data,  # Argument 2
-                    ctx.timestamp,  # Argument 3
-                    ctx.cfg,  # Argument 4
-                ),
-                timeout=PLOT_TIMEOUT,
+            svg = await _render_in_pool(
+                app.state.process_pool,
+                _render_tide_current_plot,
+                tides_data,
+                currents_data,
+                ctx.timestamp,
+                ctx.cfg,
             )
         except TimeoutError as e:
             logging.error(
-                f"[{location}] Plot generation timed out after {PLOT_TIMEOUT}s"
+                f"[{location}] Plot generation timed out after {PLOT_TIMEOUT}s;"
+                " abandoning the worker"
             )
             raise HTTPException(
                 status_code=503, detail="Plot generation timed out"
@@ -757,14 +805,7 @@ def register_routes(app: fastapi.FastAPI) -> None:
                 status_code=500, detail="Internal server error generating plot"
             ) from e
 
-        # Convert figure to SVG in a StringIO buffer
-        svg_io = io.StringIO()
-        fig.savefig(svg_io, format="svg", bbox_inches="tight", transparent=False)
-        svg_io.seek(0)
-
-        return fastapi.responses.Response(
-            content=svg_io.getvalue(), media_type="image/svg+xml"
-        )
+        return fastapi.responses.Response(content=svg, media_type="image/svg+xml")
 
     @app.get("/api/{location}/plots/tide")
     async def get_tide_plot(
@@ -789,21 +830,17 @@ def register_routes(app: fastapi.FastAPI) -> None:
                     detail=f"{ctx.cfg.name} tide data temporarily unavailable",
                 )
 
-            pool = app.state.process_pool
-            loop = asyncio.get_running_loop()
-            fig = await asyncio.wait_for(
-                loop.run_in_executor(
-                    pool,
-                    _create_tide_plot,
-                    tides_data,
-                    ctx.timestamp,
-                    ctx.cfg,
-                ),
-                timeout=PLOT_TIMEOUT,
+            svg = await _render_in_pool(
+                app.state.process_pool,
+                _render_tide_plot,
+                tides_data,
+                ctx.timestamp,
+                ctx.cfg,
             )
         except TimeoutError as e:
             logging.error(
-                f"[{location}] Tide plot generation timed out after {PLOT_TIMEOUT}s"
+                f"[{location}] Tide plot generation timed out after {PLOT_TIMEOUT}s;"
+                " abandoning the worker"
             )
             raise HTTPException(
                 status_code=503, detail="Plot generation timed out"
@@ -819,13 +856,7 @@ def register_routes(app: fastapi.FastAPI) -> None:
                 status_code=500, detail="Internal server error generating plot"
             ) from e
 
-        svg_io = io.StringIO()
-        fig.savefig(svg_io, format="svg", bbox_inches="tight", transparent=False)
-        svg_io.seek(0)
-
-        return fastapi.responses.Response(
-            content=svg_io.getvalue(), media_type="image/svg+xml"
-        )
+        return fastapi.responses.Response(content=svg, media_type="image/svg+xml")
 
     @app.get("/api/health", status_code=200)
     @app.get("/api/healthy", status_code=200)

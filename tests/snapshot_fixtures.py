@@ -36,6 +36,8 @@ FETCHED_AT = datetime.datetime(2026, 6, 1, 12, 0, 5, tzinfo=datetime.UTC)
 # The same instant as the naive UTC clock the feeds keep.
 FETCHED = FETCHED_AT.replace(tzinfo=None)
 RETRY_AT = datetime.datetime(2026, 9, 13, 16, 10, 0, tzinfo=datetime.UTC)
+# When a fixture failure happened: after FETCHED_AT, before RETRY_AT.
+FAILED_AT = datetime.datetime(2026, 9, 13, 16, 0, 0, tzinfo=datetime.UTC)
 
 
 def _naive_index(times: list[datetime.datetime]) -> pd.DatetimeIndex:
@@ -153,6 +155,7 @@ def feed_failure(
     consecutive_failures: int = 1,
     last_error: str = "station 8518750 returned no data",
     next_fetch_after: datetime.datetime | None = RETRY_AT,
+    failed_at: datetime.datetime = FAILED_AT,
 ) -> FeedFailure:
     """What one run learned about a configured feed that produced no data."""
     return FeedFailure(
@@ -160,6 +163,7 @@ def feed_failure(
         consecutive_failures=consecutive_failures,
         last_error=last_error,
         next_fetch_after=next_fetch_after,
+        failed_at=failed_at,
     )
 
 

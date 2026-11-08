@@ -175,10 +175,12 @@ def get_latest_row(df: pd.DataFrame, column: str) -> pd.Series:
     Raises:
         NoReadingError: If no row has a reading in the column
     """
-    latest = df[column].last_valid_index()
-    if latest is None:
+    valid = df[column].notna().to_numpy()
+    if not valid.any():
         raise NoReadingError(f"No row has a '{column}' reading")
-    return cast(pd.Series, df.loc[latest])
+    # Positional, so a timestamp the index repeats still yields one row: the
+    # last one holding a reading.
+    return df.iloc[int(np.flatnonzero(valid)[-1])]
 
 
 def get_row_at_time(df: pd.DataFrame, t: datetime.datetime) -> pd.Series:
@@ -194,11 +196,13 @@ def get_row_at_time(df: pd.DataFrame, t: datetime.datetime) -> pd.Series:
     # All times should be assumed to be naive
     _require_naive_datetime_index(df, "Point-in-time lookup")
 
-    row_time = df.index.asof(t)
-    if pd.isna(row_time):
+    # Positional, so a timestamp the index repeats still yields one row: the
+    # last one at or before `t`.
+    position = int(df.index.searchsorted(t, side="right")) - 1
+    if position < 0:
         raise DataUnavailableError(f"No data available at or before {t.isoformat()}")
 
-    return cast(pd.Series, df.loc[row_time])
+    return df.iloc[position]
 
 
 def _require_naive_datetime_index(df: pd.DataFrame, context: str) -> None:

@@ -149,20 +149,6 @@ class FakeNycDataManager:
         return None
 
 
-class FakeFigure:
-    """Minimal Matplotlib-like figure used by the plot endpoint."""
-
-    def __init__(self, timestamp: datetime.datetime) -> None:
-        self.timestamp = timestamp
-
-    def savefig(self, output: Any, **_kwargs: Any) -> None:
-        output.write(
-            '<svg xmlns="http://www.w3.org/2000/svg">'
-            f"<text>{self.timestamp.isoformat()}</text>"
-            "</svg>"
-        )
-
-
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -199,16 +185,20 @@ def react_stack_server(monkeypatch: pytest.MonkeyPatch) -> Generator[ReactStackS
     executor = ThreadPoolExecutor(max_workers=1)
     previous_state = dict(app.state._state)
 
-    def fake_create_tide_current_plot(
+    def fake_render_tide_current_plot(
         _tides_data: Any,
         _currents_data: Any,
         timestamp: datetime.datetime,
         _cfg: Any,
-    ) -> FakeFigure:
-        return FakeFigure(timestamp)
+    ) -> bytes:
+        return (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            f"<text>{timestamp.isoformat()}</text>"
+            "</svg>"
+        ).encode()
 
     monkeypatch.setattr(
-        routes, "_create_tide_current_plot", fake_create_tide_current_plot
+        routes, "_render_tide_current_plot", fake_render_tide_current_plot
     )
     app.state.frontend_dist = str(frontend_dist)
     # The fake answers every call the routes make; it is not a full manager.

@@ -1015,28 +1015,24 @@ def test_planner_at_is_consistent_across_time_aware_endpoints(
         range=None,
     )
 
-    class FakeFigure:
-        def savefig(self, output, **_kwargs) -> None:  # type: ignore[no-untyped-def]
-            output.write("<svg></svg>")
-
     plot_call: dict[str, object] = {}
 
-    def fake_create_tide_current_plot(
+    def fake_render_tide_current_plot(
         _tides_data: pd.DataFrame,
         _currents_data: pd.DataFrame,
         timestamp: datetime.datetime,
         _cfg: LocationConfig,
-    ) -> FakeFigure:
+    ) -> bytes:
         plot_call["timestamp"] = timestamp
-        return FakeFigure()
+        return b"<svg></svg>"
 
     test_client.app.state.process_pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=1
     )
     try:
         with patch(
-            "shallweswim.api.routes._create_tide_current_plot",
-            side_effect=fake_create_tide_current_plot,
+            "shallweswim.api.routes._render_tide_current_plot",
+            side_effect=fake_render_tide_current_plot,
         ):
             conditions_response = test_client.get(
                 "/api/nyc/conditions?at=2026-05-18T15:30:00"
@@ -1082,27 +1078,23 @@ def test_tide_only_plot_endpoint_uses_tide_data(
         values=pd.DataFrame({"prediction": [0.2, 4.8], "type": ["low", "high"]})
     )
 
-    class FakeFigure:
-        def savefig(self, output, **_kwargs) -> None:  # type: ignore[no-untyped-def]
-            output.write("<svg></svg>")
-
     plot_call: dict[str, object] = {}
 
-    def fake_create_tide_plot(
+    def fake_render_tide_plot(
         _tides_data: pd.DataFrame,
         timestamp: datetime.datetime,
         _cfg: LocationConfig,
-    ) -> FakeFigure:
+    ) -> bytes:
         plot_call["timestamp"] = timestamp
-        return FakeFigure()
+        return b"<svg></svg>"
 
     test_client.app.state.process_pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=1
     )
     try:
         with patch(
-            "shallweswim.api.routes._create_tide_plot",
-            side_effect=fake_create_tide_plot,
+            "shallweswim.api.routes._render_tide_plot",
+            side_effect=fake_render_tide_plot,
         ):
             response = test_client.get("/api/sfo/plots/tide?at=2026-05-18T08:30:00")
     finally:

@@ -145,7 +145,9 @@ such as `/api/{location}/conditions` and `/api/{location}/currents`.
 
 Known tech debt: water-movement detail plots
 (`/api/{location}/plots/current_tide` and `/api/{location}/plots/tide`) still
-render Matplotlib SVGs per request in the process pool. They should eventually
+render Matplotlib SVGs per request in the process pool; the worker returns
+the SVG bytes, and one past `PLOT_TIMEOUT` is abandoned like a plot job (see
+"Plot Generation"). They should eventually
 cache or precompute common hourly `at` / `shift` values, while preserving
 on-demand fallback behavior for less common planning times.
 
@@ -372,11 +374,21 @@ Two error types for data availability, at different layers:
   provider-specific details remain DEBUG diagnostics rather than routine
   INFO events.
 - An ERROR that restates a feed's failed update carries the fields that say
-  so, and no `operation`, so it is counted by no metric: the client's
-  exhausted request has `component=client` and `outcome=failed`, and the
-  job's interrupted cycle has `component=updater`, `outcome=failed`, and the
-  `feed` whose failure interrupted it. A cycle error with no `feed` is a
-  defect in the cycle itself.
+  so, and no `operation`, so it is counted by no metric. The shared log
+  methods attach the fields: `BaseApiClient.log` gives a record at ERROR or
+  above that names no `component` the fields of a provider's failed answer
+  (`component=client`, `location`, `outcome=failed`;
+  `BaseApiClient.failure_fields`), and `Feed.log` gives one the feed's
+  failure (`component=updater`, `location`, `feed`, `outcome=failed`;
+  `Feed._failure_fields`), merged under any fields the call passes. A line
+  that is not a feed failure names its own component: the historical
+  top-up's unexpected failure, which does not fail the feed's update, is
+  `component=archive`, so the application error policy still reports it.
+  The job's interrupted cycle has `component=updater`, `outcome=failed`, and
+  the `feed` whose failure interrupted it; a cycle error with no `feed` is a
+  defect in the cycle itself. `tests/test_log_event_contract.py` fails when
+  an ERROR in `shallweswim/clients/` or `core/feeds.py` bypasses the shared
+  log method.
 - Successful route-entry and response events rely on platform-native request
   logs rather than duplicate application INFO messages. Application logs record
   domain work, state changes, degraded availability, and failures.
@@ -726,7 +738,7 @@ Plot generation runs in a `ProcessPoolExecutor` (bounded to `os.cpu_count()` wor
 
 - **Submit**: Each serving cycle (`update_once()`) submits plot tasks to the pool via `loop.run_in_executor()` and returns immediately (no awaiting)
 - **Collect**: The capture job then calls `wait_for_plots()`, which harvests completed futures and stores the results until none are pending or the timeout passes. The event loop is never blocked by plot generation
-- **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): A worker still running after it is abandoned. Its job becomes `Failed`; the orphaned worker cannot be killed (Python limitation), its result is discarded, and the pool's shutdown waits for it
+- **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): A worker still running after it is abandoned. Its job becomes `Failed`; the orphaned worker cannot be killed (Python limitation), its result is discarded, and the pool's shutdown waits for it; the publishing job logs its run summary before that shutdown, which cancels queued work
 - **Key constraint**: `ProcessPoolExecutor` futures cannot be cancelled. Never use `asyncio.wait_for` or `asyncio.gather` on them — cancelled futures appear "done" but the worker keeps running, causing task stacking
 
 Each plotted feed has one plot job, a union in `core/plot_jobs.py` held in
@@ -915,7 +927,7 @@ frozen dataclasses in `core/feed_state.py`:
 | `Held` | `due_at`, or None | at `due_at`; never when None |
 | `HeldFailing` | `failures`, `error`, `due_at` (restored, not attempted in this process) | at `due_at` |
 | `Fetched` | `frame`, `fetched_at`, `due_at` or None | at `due_at`; never when None |
-| `Failing` | `last_good` (a `Fetched` or None), `failures`, `error`, `exception` (this process's), `due_at` | at `due_at` |
+| `Failing` | `last_good` (a `Fetched` or None), `failures`, `error`, `exception` (this process's), `due_at`, `failed_at` | at `due_at` |
 
 The transitions are pure functions that take the clock as a parameter:
 
@@ -923,8 +935,9 @@ The transitions are pure functions that take the clock as a parameter:
   due one interval later (never, for a feed without an interval).
 - `after_failure(state, error, now, interval)`: to `Failing`, keeping the
   frame of a `Fetched` or earlier `Failing` state as `last_good`, with
-  `failures` one more than the previous state's and the next attempt one
-  ladder step out (section 5, "Feed Scheduling").
+  `failures` one more than the previous state's, `failed_at` the failure's
+  instant, and the next attempt one ladder step out (section 5, "Feed
+  Scheduling").
 - `is_due(state, now)`: whether `update()` attempts a fetch.
 - `restored_state(entry, ...)`: the state a fresh feed adopts from its
   published manifest entry before a bounded run (DATA_PIPELINE.md, "Schedule
@@ -941,10 +954,10 @@ the cadence cannot turn a held feed unreached:
 
 | Result | States | Manifest | Run summary | Freshness |
 | --- | --- | --- | --- | --- |
-| `FETCHED` | `Fetched` | its frame | published | `success`, INFO |
+| `FETCHED` | `Fetched` | its frame, or the base entry when that was fetched later | published | `success`, INFO |
 | `HELD` | `Held` or `HeldFailing`, not due | base entry byte for byte | published | `held`, INFO; `carried` or `stale`, WARNING, when the base entry is `failing` |
 | `UNREACHED` | `Unfetched`, or `Held`/`HeldFailing` due, so a defect stopped the cycle first | base entry byte for byte | unpublished | `carried` or `stale`, WARNING |
-| `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields | published only with a `last_good` | `success` with a frame, else `carried` or `stale`, WARNING |
+| `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields, or the base entry unchanged when it was fetched after `failed_at` or records a later failure (DATA_PIPELINE.md "Carry-forward") | published only with a `last_good` | `success` with a frame, else `carried` or `stale`, WARNING |
 
 The snapshot builder and the run summary both match on it with one instant,
 and the builder's hold record (`FeedHold.result`) tells the freshness events

@@ -40,7 +40,7 @@ def utc_now() -> datetime.datetime:
 
 
 def local_to_utc(
-    timestamp: datetime.datetime, timezone: datetime.tzinfo
+    timestamp: datetime.datetime, timezone: pytz.BaseTzInfo
 ) -> datetime.datetime:
     """Convert a naive location-local datetime to the naive UTC clock.
 
@@ -64,11 +64,7 @@ def local_to_utc(
     if timestamp.tzinfo is not None:
         raise ValueError("Input datetime must be naive")
 
-    localize = getattr(timezone, "localize", None)
-    if callable(localize):
-        aware = localize(timestamp)
-    else:
-        aware = timestamp.replace(tzinfo=timezone)
+    aware = timezone.localize(timestamp)
     return aware.astimezone(datetime.UTC).replace(tzinfo=None)
 
 
@@ -112,7 +108,7 @@ def effective_time(
 
 
 def resolve_local_time(
-    target: datetime.datetime, timezone: datetime.tzinfo
+    target: datetime.datetime, timezone: pytz.BaseTzInfo
 ) -> datetime.datetime:
     """Resolve a naive location-local wall time to the instant it names.
 
@@ -130,24 +126,18 @@ def resolve_local_time(
     Raises:
         ValueError: If the wall time is skipped by a spring-forward.
     """
-    localize = getattr(timezone, "localize", None)
-    if callable(localize):
-        try:
-            target_aware = localize(target, is_dst=None)
-        except pytz.exceptions.AmbiguousTimeError:
-            target_aware = localize(target, is_dst=True)
-        except pytz.exceptions.NonExistentTimeError as e:
-            # A skipped spring-forward wall time names no instant.
-            raise ValueError("at must be a valid location-local timestamp") from e
-    else:
-        # Fixed-offset fallback is primarily for tests. Production locations
-        # use pytz timezones so DST gaps and repeated hours are resolved above.
-        target_aware = target.replace(tzinfo=timezone)
+    try:
+        target_aware = timezone.localize(target, is_dst=None)
+    except pytz.exceptions.AmbiguousTimeError:
+        target_aware = timezone.localize(target, is_dst=True)
+    except pytz.exceptions.NonExistentTimeError as e:
+        # A skipped spring-forward wall time names no instant.
+        raise ValueError("at must be a valid location-local timestamp") from e
     return target_aware.astimezone(datetime.UTC)
 
 
 def effective_time_query(
-    timezone: datetime.tzinfo,
+    timezone: pytz.BaseTzInfo,
     *,
     shift_minutes: int = 0,
     at: str | None = None,

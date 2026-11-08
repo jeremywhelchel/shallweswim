@@ -21,7 +21,6 @@ accessed via the Get() function using the location's 3-letter code.
 # Standard library imports
 import abc
 import datetime
-from datetime import tzinfo
 from types import MappingProxyType
 from typing import Annotated, Literal, TypedDict
 
@@ -31,6 +30,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
+    field_validator,
     model_validator,
 )
 
@@ -980,9 +981,9 @@ class LocationConfig(BaseModel, frozen=True):
         ),
     ]
     timezone: Annotated[
-        tzinfo,
+        pytz.BaseTzInfo,
         Field(
-            description="Timezone object for correctly displaying time-based data such as tide charts (e.g., pytz.timezone('US/Eastern'))"
+            description="pytz zone for correctly displaying time-based data such as tide charts (e.g., pytz.timezone('US/Eastern'))"
         ),
     ]
     default_temperature_unit: Annotated[
@@ -1035,17 +1036,23 @@ class LocationConfig(BaseModel, frozen=True):
         ),
     ] = False
 
-    @model_validator(mode="after")
-    def validate_timezone_is_pytz(self) -> "LocationConfig":
-        """Require a pytz zone, which the snapshot builder localizes through."""
-        if not isinstance(getattr(self.timezone, "zone", None), str) or not hasattr(
-            self.timezone, "localize"
-        ):
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def validate_timezone_is_pytz(
+        cls, value: object, info: ValidationInfo
+    ) -> pytz.BaseTzInfo:
+        """Require a named pytz zone: the one definition every consumer relies on.
+
+        Local-time resolution localizes through it (`util.resolve_local_time`,
+        `util.local_to_utc`), and the snapshot builder publishes its `zone`
+        name, so neither re-checks or falls back.
+        """
+        if not isinstance(value, pytz.BaseTzInfo) or not isinstance(value.zone, str):
             raise ValueError(
-                f"Location {self.code} timezone must be a pytz "
-                f"zone (pytz.timezone(...)), not {self.timezone!r}"
+                f"Location {info.data.get('code')} timezone must be a pytz "
+                f"zone (pytz.timezone(...)), not {value!r}"
             )
-        return self
+        return value
 
     @model_validator(mode="after")
     def validate_static_charts_sources(self) -> "LocationConfig":

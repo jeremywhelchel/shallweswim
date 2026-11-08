@@ -10,6 +10,7 @@ import datetime
 import json
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -526,6 +527,49 @@ def _publish_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord
 
 def _published_keys(store: MemoryObjectStore, prefix: str) -> list[str]:
     return sorted(key for key in store._objects if key.startswith(prefix))
+
+
+def test_the_run_summary_is_logged_before_the_pool_shutdown_waits(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A worker that never finishes cannot hide a completed run's summary.
+
+    The pool's shutdown blocks, as it would waiting on an abandoned plot
+    worker, until the test releases it; by then the summary is logged.
+    """
+    _install_publish_environment(monkeypatch, [TEST_CONFIG_FULL])
+    shutdown_entered = threading.Event()
+    release = threading.Event()
+    shutdown_calls: list[tuple[bool, bool]] = []
+
+    class HungWorkerPool(ThreadPoolExecutor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+            shutdown_entered.set()
+            assert release.wait(timeout=30)
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(update, "ProcessPoolExecutor", HungWorkerPool)
+    exit_codes: list[int] = []
+
+    with caplog.at_level(logging.INFO):
+        runner = threading.Thread(target=lambda: exit_codes.append(update.main([])))
+        runner.start()
+        try:
+            assert shutdown_entered.wait(timeout=30)
+            # The shutdown is still waiting, and the summary is already out.
+            summary = _summary_record(caplog)
+            assert summary.outcome == "success"
+            assert "snapshot publish success" in summary.getMessage()
+            assert exit_codes == []
+        finally:
+            release.set()
+            runner.join(timeout=30)
+
+    assert not runner.is_alive()
+    assert exit_codes == [0]
+    # Queued work is cancelled rather than extending the wait.
+    assert shutdown_calls == [(True, True)]
 
 
 def test_publish_run_writes_one_generation_with_every_feed_and_plot(

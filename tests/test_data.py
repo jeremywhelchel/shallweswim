@@ -1742,6 +1742,52 @@ def test_current_temperature_skips_trailing_blank_readings(
     assert reading.temperature == 61.4
 
 
+@freeze_time("2025-07-01 16:00:00")
+def test_current_temperature_with_a_duplicated_latest_timestamp(
+    mock_config: config_lib.LocationConfig,
+) -> None:
+    """A repeated latest timestamp still yields one reading, the last row's."""
+    index = pd.DatetimeIndex(
+        [
+            datetime.datetime(2025, 7, 1, 11, 0),
+            datetime.datetime(2025, 7, 1, 11, 6),
+            datetime.datetime(2025, 7, 1, 11, 6),
+        ]
+    )
+    frame = pd.DataFrame({"water_temp": [60.0, 61.0, 61.4]}, index=index)
+
+    row = queries.get_latest_row(frame, "water_temp")
+    reading = queries.get_current_temperature(
+        {feeds.FEED_LIVE_TEMPS: _feed_of(frame)}, mock_config
+    )
+
+    assert isinstance(row, pd.Series)
+    assert row.name == index[2]
+    assert reading.timestamp == index[2]
+    assert reading.temperature == 61.4
+
+
+def test_row_at_time_with_a_duplicated_timestamp() -> None:
+    """A repeated timestamp at the looked-up time yields one row, the last."""
+    index = pd.DatetimeIndex(
+        [
+            datetime.datetime(2025, 7, 1, 11, 0),
+            datetime.datetime(2025, 7, 1, 11, 6),
+            datetime.datetime(2025, 7, 1, 11, 6),
+            datetime.datetime(2025, 7, 1, 11, 12),
+        ]
+    )
+    frame = pd.DataFrame({"velocity": [0.1, 0.2, 0.3, 0.4]}, index=index)
+
+    row = queries.get_row_at_time(frame, datetime.datetime(2025, 7, 1, 11, 6))
+
+    assert isinstance(row, pd.Series)
+    assert row.name == index[2]
+    assert row["velocity"] == 0.3
+    with pytest.raises(DataUnavailableError):
+        queries.get_row_at_time(frame, datetime.datetime(2025, 7, 1, 10, 0))
+
+
 def test_current_temperature_all_blank_is_unavailable(
     mock_config: config_lib.LocationConfig,
 ) -> None:

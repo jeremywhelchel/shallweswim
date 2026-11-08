@@ -110,6 +110,8 @@ class Failing:
         error: Message of the last failure.
         exception: The live exception of the last failure.
         due_at: Naive UTC instant of the next retry.
+        failed_at: Naive UTC instant of the last failure, which publication
+            compares with a newer publisher's fetch of the same feed.
     """
 
     last_good: Fetched | None
@@ -117,6 +119,7 @@ class Failing:
     error: str
     exception: Exception
     due_at: datetime.datetime
+    failed_at: datetime.datetime
 
 
 type FeedState = Unfetched | Held | HeldFailing | Fetched | Failing
@@ -243,6 +246,7 @@ def after_failure(
         error=str(error),
         exception=error,
         due_at=now + retry_delay(failures, interval),
+        failed_at=now,
     )
 
 

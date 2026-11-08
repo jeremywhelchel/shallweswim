@@ -53,12 +53,11 @@ def build_location_snapshot(
         The location's feeds, failures, and plots ready for serialization.
 
     Raises:
-        ValueError: If the location timezone has no IANA name, or a plot exists
-            for a feed that has no data.
+        ValueError: If a plot exists for a feed that has no data.
     """
-    timezone = getattr(manager.config.timezone, "zone", None)
-    if not isinstance(timezone, str):
-        raise ValueError(f"Location {manager.config.code} timezone has no zone name")
+    # LocationConfig guarantees a named pytz zone.
+    timezone = manager.config.timezone.zone
+    assert timezone is not None
 
     status = manager.status
     snapshot_feeds: dict[feeds.FeedName, FeedSnapshot] = {}
@@ -88,6 +87,7 @@ def build_location_snapshot(
                 consecutive_failures=state.failures,
                 last_error=state.error,
                 next_fetch_after=_as_utc(state.due_at),
+                failed_at=_as_utc(state.failed_at),
             )
             continue
         assert feed_status.fetch_timestamp is not None

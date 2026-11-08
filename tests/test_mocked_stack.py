@@ -651,7 +651,10 @@ async def test_all_feeds_expired_but_have_stale_data(
         if feed is not None:
             assert feed.is_expired is True
 
-    # Publish the expired state; the manifest carries the stale timestamps
+    # Publish the expired state into a fresh store; the manifest carries the
+    # stale timestamps. Over the fixture's generation, publication would keep
+    # its newer entries, since a late run never regresses a feed.
+    app.state.snapshot_store = None
     await serve_manager(app, manager)
 
     # /conditions should still return 200 (serves stale data)

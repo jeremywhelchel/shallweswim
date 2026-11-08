@@ -248,6 +248,13 @@ which is the platform's execution name when it provides one. A publishing run
 names the publish outcome in its message. Exit code is 0 for `success` and
 `partial`, 1 for `failed` or a run that raised.
 
+The summary is logged before the plot process pool shuts down, and the
+shutdown cancels queued work. A plot worker abandoned after
+`PLOT_HARD_TIMEOUT` keeps running and the shutdown waits for it, so the
+platform's task timeout may kill the process there; the summary of a run that
+published is already in the log, and the heartbeat does not read it as a run
+that never happened. There is no cycle timeout of its own.
+
 ## The bundle
 
 A generation is an immutable manifest referencing immutable content-addressed
@@ -263,7 +270,7 @@ objects, written into the store under `published/`:
 Objects are named by their content, so writing one is create-only and an
 identical key already present is reuse. Objects are written first, the
 manifest second, and the pointer last, replaced conditionally against the
-version the publisher observed when it started, so a reader sees either the
+version the publisher read when publication began, so a reader sees either the
 whole previous generation or the whole new one, and two publishers cannot move
 the pointer backward. A manifest whose locations equal the current manifest's
 is not written at all: the publish outcome is `unchanged`. A run in which no
@@ -336,9 +343,22 @@ it, and what rollback then requires, are in
 ### Carry-forward
 
 Every configured feed of every enabled location is reported. Assembly
-resolves each feed against the base generation, the one the publisher
-observed when it started:
+resolves each feed against the base generation, the one current when
+publication began. Because the job's task timeout (1200 s) is longer than its
+cadence (600 s), a run that started later may have published that generation
+while this run was still fetching, so the base can hold newer data than the
+run itself, and the rules below never let a late run regress a feed. One
+comparison recurs in them: a `failing` base entry records a **later failure**
+than the run's own when its `consecutive_failures` is greater, or equal with
+a later `next_fetch_after` (failures only climb the retry ladder; a missing
+retry time is never later, and the run's own count is zero when its entry is
+`fetched`).
 
+- A feed this run **fetched**, whose entry has a frame from this process,
+  keeps the base entry for the same source instead when the base entry's
+  `fetch_timestamp` is later than its own. On equal timestamps it keeps a
+  `failing` base entry that records a later failure; otherwise its own entry
+  is published.
 - A **held** feed, one the run did not attempt because it is not due
   (including a restored failing feed whose next retry is not due), keeps the
   base entry byte for byte, failure fields included.
@@ -355,33 +375,53 @@ observed when it started:
   starts, so none is due at that instant; judged at the cycle's end, a cycle
   that outlasted the cadence would turn a held feed unreached.
 - A **failed** feed, one whose attempt this run failed with no frame in this
-  process, keeps the base entry published for the same source: the object,
-  its fetch timestamp, and its record count stay, while the entry becomes
-  `failing` and the failure count, last error, and next retry become the
-  feed's own. The count is
-  authoritative, restored from the base entry and advanced by this run's
-  failure. A transient provider failure never
-  drops last-known-good data from a generation.
-- A **plot** this run did not produce keeps the base generation's, but only
-  while the feed it was drawn from is still in the assembled manifest.
+  process, keeps the base entry published for the same source. When that
+  entry is `fetched` and its `fetch_timestamp` is later than the failure's
+  time (`FeedFailure.failed_at`, the instant the attempt failed), a newer
+  publisher fetched the feed after this run failed, and the entry is kept
+  unchanged. When that entry is `failing` and records a later failure, a
+  newer publisher failed further up the ladder, and it is kept unchanged too.
+  Otherwise the object, its fetch timestamp, and its record count stay,
+  while the entry becomes `failing` and the failure count, last error, and
+  next retry become the feed's own. The count is authoritative, restored
+  from the base entry and advanced by this run's failure. A transient
+  provider failure never drops last-known-good data from a generation.
+- A **plot** is this run's or the base generation's, whichever has the later
+  `feed_fetch_timestamp`, this run's on a tie; a base plot is a candidate only
+  while the feed it was drawn from is in the assembled manifest. A plot this
+  run did not produce therefore keeps the base generation's.
 - Nothing is carried for a feed the base generation lacks or published from a
   different source, and a feed or location no longer configured is absent.
 
 Carried objects are referenced by key, never reread or rewritten, so a
-repeatedly failing feed publishes a manifest and no object.
+repeatedly failing feed publishes a manifest and no object, and an object
+this run serialized that assembly set aside for a newer base entry is not
+written at all. Each carried key is checked first with one metadata request
+to the store (about thirty a run, issued concurrently),
+because a generation naming a missing object fails every load, and every
+later generation would inherit the key while the feed stays held or failing.
+A feed whose base object is missing has no base: it is resolved as if the
+base generation lacked it, so a held or failed feed is absent and its plots
+go with it, and a WARNING names the location, feed, and key. A missing plot
+object is not carried, with the same WARNING. A store error during the check
+fails the publish like any other store error.
 
 ### Freshness events
 
 After assembly, whether or not the generation is promoted, the job logs one
 `component=snapshot` `operation=freshness` event per location and configured
 feed with `outcome` `success` (fetched), `held` (not due, as carry-forward
-classifies it, with a `fetched` entry), `carried` (attempted and failed,
+classifies it, with a `fetched` entry, or failed this run but published on
+a newer publisher's `fetched` entry kept over the failure), `carried`
+(attempted and failed,
 unreached, or held with a `failing` entry, a restored failing feed waiting on
 its ladder retry), `stale`, or `absent` and the served frame's
 `age_seconds`. A held failing feed still counts as published in the run
 summary, but its source failed when last attempted, so between ladder
 retries its freshness says so on every run rather than only on the runs
-that retry it. A carried feed becomes `stale`
+that retry it. A failed feed kept on a newer `fetched` entry is classified
+from that entry: its frame is current, so it is `held`, not `carried`, and
+the stale rule still applies to it. A carried feed becomes `stale`
 once its age passes its own interval plus `HEALTH_CHECK_BUFFER`, the rule
 `/api/status` applies, so the verdict comes from the feed's own interval and
 the one alert policy on it needs no thresholds. Fetched and held are INFO;
@@ -472,7 +512,11 @@ for the locations the generation carries.
 
 The only per-request work that is not a lookup is the on-demand tide and
 current detail plot (`/api/{location}/plots/current_tide` and `/plots/tide`),
-drawn in the web server's process pool from the loaded frames.
+drawn and rendered to SVG bytes in the web server's process pool from the
+loaded frames, so the event loop only relays bytes. A worker still running
+after `PLOT_TIMEOUT` (30 s) is abandoned, not awaited, as the manager abandons
+a plot job: the request gets a 503, and the worker finishes in its pool slot
+with its result discarded.
 
 ### Freshness of what is served
 
@@ -743,9 +787,14 @@ how soon a due feed is noticed, not how often a feed is fetched.
   conditions; infra/MONITORING.md owns the policies.
 - Health reports service health and data freshness separately, so one missing
   upstream series is never total application failure.
-- Overlapping job executions are safe: conditional promotion and the base
-  generation observed at start mean a later publisher cannot move the pointer
-  backward, and merges are conditional writes.
+- Overlapping job executions are safe. Cloud Scheduler does not prevent them,
+  and the 1200-second task timeout exceeds the 600-second cadence, so a slow
+  run can publish after a run that started later. Promotion is conditional on
+  the pointer version read when publication began, so no publisher moves the
+  pointer past a generation it did not read, and assembly keeps the newer of
+  the base entry and the run's own result per feed (see "Carry-forward"), so
+  the late run never replaces a newer fetch with an older one. Merges are
+  conditional writes.
 - Rollback of a bad deploy that keeps the schema version is routing traffic
   to the previous revision. The store needs no change, and the job keeps
   publishing throughout. Rollback across a schema version change needs the
@@ -849,8 +898,11 @@ variables from the environment. What the suite pins:
   backward; generation ids stay unique in the same second.
 - Carry-forward: a failed feed keeps the base entry with its own failure
   count, a held feed keeps it unchanged, a plot outlives nothing, and nothing is
-  carried across a source change or for an unconfigured feed. One freshness
-  event per configured feed per run.
+  carried across a source change or for an unconfigured feed. Per feed the
+  newer of the base entry and the run's result is published, including a
+  failure against a newer fetched entry. A carried object missing from the
+  store leaves its feed with no base. One freshness event per configured feed
+  per run.
 - Loading is incremental, a failed check waits a full interval, concurrent
   requests never duplicate a check, and a request in flight during a swap
   finishes on one whole generation. The web lifespan constructs no fetching

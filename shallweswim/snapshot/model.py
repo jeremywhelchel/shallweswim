@@ -229,8 +229,10 @@ class FeedFailure:
 
     It records the feed's failure state: its failure count, restored from the
     base generation and advanced by this run's failure, its last error, and
-    its next retry. A restored failing feed the run did not attempt is a
-    `FeedHold`, not a failure. Manifest assembly resolves everything else against the
+    its next retry, and when the failure happened (`failed_at`, timezone-aware
+    UTC), which assembly compares with the base entry's fetch timestamp. A
+    restored failing feed the run did not attempt is a `FeedHold`, not a
+    failure. Manifest assembly resolves everything else against the
     base generation, requiring the base entry's `source_identity` to match
     before carrying it forward.
     """
@@ -239,6 +241,7 @@ class FeedFailure:
     consecutive_failures: int
     last_error: str
     next_fetch_after: datetime.datetime | None
+    failed_at: datetime.datetime
 
 
 @dataclasses.dataclass(frozen=True)

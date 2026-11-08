@@ -7,9 +7,12 @@ Verifies routes.py handles missing/partial data gracefully:
 These tests emulate the conditions from production bugs to prevent regressions.
 """
 
+import asyncio
 import concurrent.futures
 import datetime
+import gc
 import logging
+import threading
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +24,7 @@ from fastapi.testclient import TestClient
 from freezegun import freeze_time
 
 from shallweswim import types as sw_types
-from shallweswim.api import register_routes
+from shallweswim.api import register_routes, routes
 from shallweswim.config import (
     CoopsCurrentsFeedConfig,
     CoopsTempFeedConfig,
@@ -487,6 +490,174 @@ def test_current_tide_plot_handles_window_without_tide_extrema(
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/svg+xml"
     assert b"<svg" in response.content
+
+
+def _plot_frames() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A tide and current frame the detail plots render for 2026-05-24."""
+    tides = pd.DataFrame(
+        {
+            "prediction": [0.2, 5.0],
+            "type": [sw_types.TideCategory.LOW.value, sw_types.TideCategory.HIGH.value],
+        },
+        index=pd.DatetimeIndex(
+            [
+                datetime.datetime(2026, 5, 24, 6, 0, 0),
+                datetime.datetime(2026, 5, 24, 18, 0, 0),
+            ]
+        ),
+    )
+    current_index = pd.date_range("2026-05-24T06:00:00", periods=13, freq="h")
+    currents = pd.DataFrame(
+        {"velocity": np.sin(np.linspace(-np.pi, np.pi, len(current_index)))},
+        index=current_index,
+    )
+    return tides, currents
+
+
+class _RecordingExecutor(concurrent.futures.ThreadPoolExecutor):
+    """A thread pool that records what each worker returned across the boundary."""
+
+    def __init__(self) -> None:
+        super().__init__(max_workers=1)
+        self.returned: list[object] = []
+
+    def submit(self, fn, /, *args, **kwargs):  # type: ignore[no-untyped-def, override]
+        def recorded():  # type: ignore[no-untyped-def]
+            result = fn(*args, **kwargs)
+            self.returned.append(result)
+            return result
+
+        return super().submit(recorded)
+
+
+@pytest.mark.parametrize(
+    ("path", "feeds_needed"),
+    [
+        ("/api/nyc/plots/current_tide", (FEED_TIDES, FEED_CURRENTS)),
+        ("/api/nyc/plots/tide", (FEED_TIDES,)),
+    ],
+)
+@freeze_time("2026-05-24T16:00:00Z")
+def test_detail_plots_are_rendered_to_bytes_in_the_worker(
+    app_with_mock_manager: Any, path: str, feeds_needed: tuple[str, ...]
+) -> None:
+    """Only SVG bytes cross the pool boundary; no Figure reaches the web process."""
+    app, mock_manager = app_with_mock_manager
+    mock_manager.has_data = True
+    mock_manager.has_feed_data.side_effect = lambda name: name in feeds_needed
+    tides, currents = _plot_frames()
+    mock_manager.get_feed_values.side_effect = lambda name: (
+        tides if name == FEED_TIDES else currents
+    )
+    executor = _RecordingExecutor()
+    app.state.process_pool = executor
+    try:
+        response = TestClient(app).get(path, params={"at": "2026-05-24T12:00:00"})
+    finally:
+        executor.shutdown(wait=True)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/svg+xml"
+    assert len(executor.returned) == 1
+    assert isinstance(executor.returned[0], bytes)
+    assert response.content == executor.returned[0]
+    assert b"<svg" in response.content
+
+
+@pytest.mark.parametrize(
+    ("path", "worker"),
+    [
+        ("/api/nyc/plots/current_tide", "_render_tide_current_plot"),
+        ("/api/nyc/plots/tide", "_render_tide_plot"),
+    ],
+)
+def test_a_timed_out_detail_plot_is_abandoned_not_awaited(
+    app_with_mock_manager: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+    worker: str,
+) -> None:
+    """The route answers 503 at the timeout while the worker is still running."""
+    app, mock_manager = app_with_mock_manager
+    mock_manager.has_data = True
+    mock_manager.has_feed_data.return_value = True
+    tides, currents = _plot_frames()
+    mock_manager.get_feed_values.side_effect = lambda name: (
+        tides if name == FEED_TIDES else currents
+    )
+    release = threading.Event()
+    finished = threading.Event()
+
+    def hung_worker(*_args: object) -> bytes:
+        release.wait(timeout=30)
+        finished.set()
+        return b"<svg/>"
+
+    monkeypatch.setattr(routes, worker, hung_worker)
+    monkeypatch.setattr(routes, "PLOT_TIMEOUT", 0.05)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    app.state.process_pool = executor
+    try:
+        client = TestClient(app)
+        with caplog.at_level(logging.ERROR):
+            response = client.get(path)
+        # The worker is still running: the route returned without awaiting it,
+        # and the app keeps answering other requests meanwhile.
+        assert not finished.is_set()
+        assert client.get("/api/healthy").status_code == 200
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Plot generation timed out"
+    assert any("timed out" in record.getMessage() for record in caplog.records)
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_plot_request_leaves_no_unretrieved_worker_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A handler cancelled mid-render abandons a worker whose failure is silent.
+
+    Without the discard callback, the worker's exception would reach asyncio's
+    "never retrieved" handler, an ERROR the application error policy pages on.
+    """
+    release = threading.Event()
+    raised = threading.Event()
+
+    def failing_worker() -> bytes:
+        release.wait(timeout=30)
+        try:
+            raise RuntimeError("worker failed after its request went away")
+        finally:
+            raised.set()
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        with caplog.at_level(logging.ERROR):
+            task = asyncio.create_task(routes._render_in_pool(executor, failing_worker))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            assert await asyncio.to_thread(raised.wait, 30)
+            # Let the loop deliver the result, then collect the abandoned future.
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+            del task
+            gc.collect()
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert not [
+        record for record in caplog.records if "never retrieved" in record.getMessage()
+    ]
 
 
 # =============================================================================

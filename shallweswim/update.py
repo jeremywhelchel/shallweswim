@@ -571,6 +571,12 @@ def _summary_fields(
 async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
     """Capture every enabled location concurrently and emit one summary event.
 
+    The publishing path's process pool is shut down only after the summary is
+    logged, and with its queued work cancelled: an abandoned plot worker can
+    outlive the run, and the platform's task timeout may kill the process
+    while the shutdown waits for it. The summary must already be in the log
+    then, or a run that published would read as one that never ran.
+
     Args:
         full_history: Whether the historical feed serves the full configured
             year range instead of only the current UTC year. The publishing
@@ -578,6 +584,26 @@ async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
             "ignore the published schedule", so every feed fetches.
         publish_snapshot: Whether to run the full serving cycle and publish a
             snapshot instead of updating only the archivable feeds.
+
+    Returns:
+        Process exit code: 0 for success and partial runs, 1 for failed runs.
+    """
+    if not publish_snapshot:
+        return await _run_cycle(full_history=full_history, pool=None)
+    pool = ProcessPoolExecutor(max_workers=os.cpu_count())
+    try:
+        return await _run_cycle(full_history=full_history, pool=pool)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+async def _run_cycle(*, full_history: bool, pool: Executor | None) -> int:
+    """Run the capture or publishing cycle and log its summary event.
+
+    Args:
+        full_history: As for `_run`.
+        pool: The plot executor when publishing, or None for the capture-only
+            path. The caller shuts it down after this returns.
 
     Returns:
         Process exit code: 0 for success and partial runs, 1 for failed runs.
@@ -595,20 +621,16 @@ async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
     try:
         async with aiohttp.ClientSession() as session:
             clients = create_api_clients(session)
-            if publish_snapshot:
-                pool = ProcessPoolExecutor(max_workers=os.cpu_count())
-                try:
-                    results, publish_outcome = await publish_locations(
-                        clients,
-                        run_id,
-                        pool=pool,
-                        locator=os.environ[ARCHIVE_BUCKET_ENV_VAR],
-                        full_history=full_history,
-                        # Read at call time so tests can shorten the cadence.
-                        cadence=JOB_CADENCE,
-                    )
-                finally:
-                    pool.shutdown(wait=True)
+            if pool is not None:
+                results, publish_outcome = await publish_locations(
+                    clients,
+                    run_id,
+                    pool=pool,
+                    locator=os.environ[ARCHIVE_BUCKET_ENV_VAR],
+                    full_history=full_history,
+                    # Read at call time so tests can shorten the cadence.
+                    cadence=JOB_CADENCE,
+                )
                 publish_note = f"; snapshot publish {publish_outcome}"
             else:
                 results = await asyncio.gather(

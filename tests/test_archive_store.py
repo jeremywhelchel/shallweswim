@@ -256,6 +256,43 @@ async def test_gcs_store_lists_creation_times_and_deletes() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store_kind", ["memory", "filesystem"])
+async def test_exists_reports_presence_without_reading(
+    store_kind: str, tmp_path
+) -> None:
+    store = (
+        MemoryObjectStore()
+        if store_kind == "memory"
+        else FilesystemObjectStore(tmp_path)
+    )
+    key = "published/objects/sha256-abc.parquet"
+
+    assert await store.exists(key) is False
+    await store.compare_and_swap(key, expected_version=None, data=b"x")
+    assert await store.exists(key) is True
+    # A directory prefix is not an object.
+    assert await store.exists("published/objects") is False
+    await store.delete(key)
+    assert await store.exists(key) is False
+    with pytest.raises(ValueError, match="Invalid object key"):
+        await store.exists("../escape")
+
+
+@pytest.mark.asyncio
+async def test_gcs_exists_is_a_metadata_request() -> None:
+    client = MagicMock()
+    blob = client.bucket.return_value.blob.return_value
+    blob.exists.return_value = True
+    store = GcsObjectStore("archive-bucket", client=client)
+
+    assert await store.exists("published/objects/one") is True
+
+    client.bucket.return_value.blob.assert_called_once_with("published/objects/one")
+    blob.exists.assert_called_once_with()
+    blob.download_as_bytes.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_list_and_delete_reject_nonportable_keys(tmp_path) -> None:
     for store in (MemoryObjectStore(), FilesystemObjectStore(tmp_path)):
         with pytest.raises(ValueError, match="Invalid object key"):

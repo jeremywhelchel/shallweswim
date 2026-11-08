@@ -1,5 +1,6 @@
 """Publication and load of snapshot generations on the memory store."""
 
+import asyncio
 import dataclasses
 import datetime
 import logging
@@ -14,6 +15,7 @@ from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
+    FailingFeedMetadata,
     FailingFeedObject,
     FetchedFeedObject,
     Manifest,
@@ -880,3 +882,486 @@ async def test_a_superseded_current_generation_is_no_base(caplog) -> None:
         and "superseded schema version 1" in record.getMessage()
         for record in caplog.records
     )
+
+
+# =============================================================================
+# Carried objects are checked at publish
+# =============================================================================
+
+
+async def _base_manifest(store: SnapshotStore) -> Manifest:
+    current = await store.read_current()
+    assert current is not None
+    manifest = await store.read_manifest(current[0].manifest_key)
+    assert isinstance(manifest, Manifest)
+    return manifest
+
+
+@pytest.mark.asyncio
+async def test_a_carried_object_that_exists_is_carried_unchanged() -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    base = await _base_manifest(store)
+    held = sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
+    checked: list[str] = []
+    original = SnapshotStore.object_exists
+
+    async def recording(self: SnapshotStore, key: str) -> bool:
+        checked.append(key)
+        return await original(self, key)
+
+    with patch.object(SnapshotStore, "object_exists", recording):
+        result = await publish(store, held, run_id="run-2", now=LATER)
+
+    assert result.outcome == "unchanged"
+    # Only what the run carries is checked: the held feed and its plot.
+    base_location = base.locations["nyc"]
+    assert sorted(checked) == sorted(
+        [
+            base_location.feeds[FeedName.LIVE_TEMPS].key,
+            base_location.plots[PlotName.LIVE_TEMPS].key,
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [True, False], ids=["held", "failed"])
+async def test_a_missing_carried_object_means_the_feed_has_no_base(
+    caplog: pytest.LogCaptureFixture, held: bool
+) -> None:
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    base = await _base_manifest(store)
+    missing_key = base.locations["nyc"].feeds[FeedName.LIVE_TEMPS].key
+    await objects.delete(missing_key)
+
+    snapshot = (
+        sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
+        if held
+        else sample_snapshot(
+            failures={FeedName.LIVE_TEMPS: feed_failure(FeedName.LIVE_TEMPS)}
+        )
+    )
+    with caplog.at_level(logging.INFO):
+        result = await publish(store, snapshot, run_id="run-2", now=LATER)
+
+    # Published as with no prior generation for the feed: absent, and its plot
+    # with it, while every other entry is unchanged.
+    assert result.outcome == "success"
+    manifest = await _base_manifest(store)
+    location = manifest.locations["nyc"]
+    assert FeedName.LIVE_TEMPS not in location.feeds
+    assert PlotName.LIVE_TEMPS not in location.plots
+    for feed_name in (FeedName.TIDES, FeedName.CURRENTS, FeedName.HISTORIC_TEMPS):
+        assert location.feeds[feed_name] == base.locations["nyc"].feeds[feed_name]
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and missing_key in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].feed == FeedName.LIVE_TEMPS
+    assert _freshness(caplog)[FeedName.LIVE_TEMPS].outcome == "absent"
+    # The generation loads, which the bad key would have prevented.
+    assert isinstance(await load_current(store), LoadedSnapshot)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_carried_plot_is_not_carried(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    base = await _base_manifest(store)
+    missing_key = base.locations["nyc"].plots[PlotName.LIVE_TEMPS].key
+    await objects.delete(missing_key)
+    held = sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
+
+    with caplog.at_level(logging.WARNING):
+        result = await publish(store, held, run_id="run-2", now=LATER)
+
+    assert result.outcome == "success"
+    location = (await _base_manifest(store)).locations["nyc"]
+    assert (
+        location.feeds[FeedName.LIVE_TEMPS]
+        == (base.locations["nyc"].feeds[FeedName.LIVE_TEMPS])
+    )
+    assert PlotName.LIVE_TEMPS not in location.plots
+    assert any(missing_key in record.getMessage() for record in caplog.records)
+    assert isinstance(await load_current(store), LoadedSnapshot)
+
+
+@pytest.mark.asyncio
+async def test_a_store_error_checking_a_carried_object_propagates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    held = sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
+
+    async def broken(self: SnapshotStore, key: str) -> bool:
+        raise RuntimeError("bucket offline")
+
+    with (
+        patch.object(SnapshotStore, "object_exists", broken),
+        caplog.at_level(logging.INFO),
+        pytest.raises(RuntimeError, match="bucket offline"),
+    ):
+        await publish(store, held, run_id="run-2", now=LATER)
+
+    events = _publish_events(caplog)
+    assert [event.outcome for event in events] == ["failed"]
+    assert events[0].levelno == logging.ERROR
+    current = await store.read_current()
+    assert current is not None
+    assert current[0].generation_id == first.generation_id
+
+
+# =============================================================================
+# A late run never regresses a feed
+# =============================================================================
+
+NEWER_FETCH = FETCHED_AT + datetime.timedelta(minutes=10)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_base_entry_is_kept_over_an_older_fetch() -> None:
+    """A run that overtook this one published a later fetch; it stays."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        sample_snapshot(live_offset=1.0, live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-2",
+        now=NOW,
+    )
+    base = await _base_manifest(store)
+
+    result = await publish(store, sample_snapshot(), run_id="run-1", now=LATER)
+
+    assert result.outcome == "unchanged"
+    location = (await _base_manifest(store)).locations["nyc"]
+    assert location == base.locations["nyc"]
+    assert location.feeds[FeedName.LIVE_TEMPS].fetch_timestamp == NEWER_FETCH
+    assert location.plots[PlotName.LIVE_TEMPS].feed_fetch_timestamp == NEWER_FETCH
+
+
+@pytest.mark.asyncio
+async def test_a_newer_own_fetch_replaces_the_base_entry() -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+
+    result = await publish(
+        store,
+        sample_snapshot(live_offset=1.0, live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-2",
+        now=LATER,
+    )
+
+    assert result.outcome == "success"
+    location = (await _base_manifest(store)).locations["nyc"]
+    assert location.feeds[FeedName.LIVE_TEMPS].fetch_timestamp == NEWER_FETCH
+    assert location.plots[PlotName.LIVE_TEMPS].feed_fetch_timestamp == NEWER_FETCH
+
+
+@pytest.mark.asyncio
+async def test_an_equal_fetch_timestamp_publishes_the_own_entry() -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    base = await _base_manifest(store)
+
+    result = await publish(
+        store, sample_snapshot(live_offset=1.0), run_id="run-2", now=LATER
+    )
+
+    assert result.outcome == "success"
+    live = (await _base_manifest(store)).locations["nyc"].feeds[FeedName.LIVE_TEMPS]
+    assert live.fetch_timestamp == FETCHED_AT
+    assert live.key != base.locations["nyc"].feeds[FeedName.LIVE_TEMPS].key
+
+
+@pytest.mark.asyncio
+async def test_a_failure_never_displaces_a_newer_fetched_base_entry() -> None:
+    """The overtaking run fetched after this run failed, so its entry stands."""
+    store = SnapshotStore(MemoryObjectStore())
+    failed_at = FETCHED_AT + datetime.timedelta(minutes=5)
+    await publish(
+        store,
+        sample_snapshot(live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-2",
+        now=NOW,
+    )
+    base = await _base_manifest(store)
+
+    result = await publish(
+        store,
+        sample_snapshot(
+            failures={
+                FeedName.LIVE_TEMPS: feed_failure(
+                    FeedName.LIVE_TEMPS, failed_at=failed_at
+                )
+            }
+        ),
+        run_id="run-1",
+        now=LATER,
+    )
+
+    assert result.outcome == "unchanged"
+    location = (await _base_manifest(store)).locations["nyc"]
+    assert isinstance(location.feeds[FeedName.LIVE_TEMPS], FetchedFeedObject)
+    assert location == base.locations["nyc"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_later_than_the_base_fetch_marks_it_failing() -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        sample_snapshot(live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-1",
+        now=NOW,
+    )
+
+    await publish(
+        store,
+        sample_snapshot(
+            failures={
+                FeedName.LIVE_TEMPS: feed_failure(
+                    FeedName.LIVE_TEMPS,
+                    failed_at=NEWER_FETCH + datetime.timedelta(minutes=10),
+                )
+            }
+        ),
+        run_id="run-2",
+        now=LATER,
+    )
+
+    live = (await _base_manifest(store)).locations["nyc"].feeds[FeedName.LIVE_TEMPS]
+    assert isinstance(live, FailingFeedObject)
+    assert live.fetch_timestamp == NEWER_FETCH
+
+
+def _with_failing_live_frame(
+    snapshot: Snapshot,
+    *,
+    consecutive_failures: int,
+    next_fetch_after: datetime.datetime,
+) -> Snapshot:
+    """The snapshot with live_temps failing over the frame it fetched earlier."""
+    location = snapshot.locations["nyc"]
+    live = location.feeds[FeedName.LIVE_TEMPS]
+    metadata = FailingFeedMetadata(
+        **live.metadata.model_dump(exclude={"state", "next_fetch_after"}),
+        next_fetch_after=next_fetch_after,
+        consecutive_failures=consecutive_failures,
+        last_error=f"failure {consecutive_failures}",
+    )
+    return Snapshot(
+        locations={
+            "nyc": dataclasses.replace(
+                location,
+                feeds={
+                    **location.feeds,
+                    FeedName.LIVE_TEMPS: dataclasses.replace(live, metadata=metadata),
+                },
+            )
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("own_failures", "own_retry", "base_kept"),
+    [
+        (1, RETRY_AT - datetime.timedelta(minutes=5), True),
+        (2, RETRY_AT - datetime.timedelta(minutes=5), True),
+        (2, RETRY_AT, False),
+        (2, RETRY_AT + datetime.timedelta(minutes=5), False),
+        (3, RETRY_AT - datetime.timedelta(minutes=5), False),
+    ],
+    ids=[
+        "lower-count",
+        "equal-count-earlier-retry",
+        "equal-count-equal-retry",
+        "equal-count-later-retry",
+        "higher-count",
+    ],
+)
+async def test_a_failure_keeps_a_failing_base_entry_with_a_later_failure(
+    own_failures: int, own_retry: datetime.datetime, base_kept: bool
+) -> None:
+    """A late run's failure never drops a rung a newer publisher climbed."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-0", now=NOW)
+    await publish(
+        store,
+        sample_snapshot(
+            failures={
+                FeedName.LIVE_TEMPS: feed_failure(
+                    FeedName.LIVE_TEMPS,
+                    consecutive_failures=2,
+                    last_error="newer",
+                    next_fetch_after=RETRY_AT,
+                )
+            }
+        ),
+        run_id="run-2",
+        now=NOW + datetime.timedelta(minutes=10),
+    )
+    base = await _base_manifest(store)
+
+    await publish(
+        store,
+        sample_snapshot(
+            failures={
+                FeedName.LIVE_TEMPS: feed_failure(
+                    FeedName.LIVE_TEMPS,
+                    consecutive_failures=own_failures,
+                    last_error="late",
+                    next_fetch_after=own_retry,
+                )
+            }
+        ),
+        run_id="run-1",
+        now=LATER,
+    )
+
+    live = (await _base_manifest(store)).locations["nyc"].feeds[FeedName.LIVE_TEMPS]
+    assert isinstance(live, FailingFeedObject)
+    if base_kept:
+        assert live == base.locations["nyc"].feeds[FeedName.LIVE_TEMPS]
+    else:
+        assert (live.consecutive_failures, live.last_error, live.next_fetch_after) == (
+            own_failures,
+            "late",
+            own_retry,
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_equal_fetch_keeps_a_failing_base_with_a_higher_count() -> None:
+    """On a tie, a failing base entry ahead on the ladder beats the run's own."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        _with_failing_live_frame(
+            sample_snapshot(), consecutive_failures=2, next_fetch_after=RETRY_AT
+        ),
+        run_id="run-2",
+        now=NOW,
+    )
+    base = await _base_manifest(store)
+
+    result = await publish(
+        store,
+        _with_failing_live_frame(
+            sample_snapshot(),
+            consecutive_failures=1,
+            next_fetch_after=RETRY_AT - datetime.timedelta(minutes=5),
+        ),
+        run_id="run-1",
+        now=LATER,
+    )
+
+    assert result.outcome == "unchanged"
+    assert (await _base_manifest(store)).locations == base.locations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age", "outcome", "level"),
+    [
+        (datetime.timedelta(minutes=1), "held", logging.INFO),
+        (datetime.timedelta(hours=2), "stale", logging.WARNING),
+    ],
+)
+async def test_a_failed_feed_kept_on_a_newer_fetch_reports_that_entry(
+    caplog: pytest.LogCaptureFixture,
+    age: datetime.timedelta,
+    outcome: str,
+    level: int,
+) -> None:
+    """Freshness follows the entry published: a current fetched one is held."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        sample_snapshot(live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-2",
+        now=NOW,
+    )
+
+    with caplog.at_level(logging.INFO):
+        await publish(
+            store,
+            sample_snapshot(
+                failures={
+                    FeedName.LIVE_TEMPS: feed_failure(
+                        FeedName.LIVE_TEMPS,
+                        failed_at=NEWER_FETCH - datetime.timedelta(minutes=5),
+                    )
+                }
+            ),
+            run_id="run-1",
+            now=NEWER_FETCH + age,
+        )
+
+    live = _freshness(caplog)[FeedName.LIVE_TEMPS]
+    assert live.outcome == outcome
+    assert live.levelno == level
+
+
+@pytest.mark.asyncio
+async def test_objects_that_lose_to_a_newer_base_are_not_written() -> None:
+    """A late run stores only what its manifest references, and counts only that."""
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    await publish(
+        store,
+        sample_snapshot(live_offset=1.0, live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-2",
+        now=NOW,
+    )
+    before = set(objects._objects)
+
+    # The late run's live frame loses to the newer one; a tides failure makes
+    # the manifest change, so the write path runs.
+    result = await publish(
+        store,
+        sample_snapshot(failures={FeedName.TIDES: feed_failure(FeedName.TIDES)}),
+        run_id="run-1",
+        now=LATER,
+    )
+
+    assert result.outcome == "success"
+    assert set(objects._objects) - before == {manifest_key(result.generation_id)}
+    assert result.objects_written == 0
+    # Every feed and plot object but the losing live frame and the failed
+    # tides frame, all already stored.
+    assert result.objects_reused == SAMPLE_OBJECT_COUNT - 2
+    assert result.bytes_written == len(
+        objects._objects[manifest_key(result.generation_id)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_carried_objects_are_checked_concurrently() -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    in_flight = 0
+    peak = 0
+
+    async def slow(self: SnapshotStore, key: str) -> bool:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return True
+
+    held = sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
+    with patch.object(SnapshotStore, "object_exists", slow):
+        await publish(store, held, run_id="run-2", now=LATER)
+
+    # The held feed's frame and its plot are checked at once.
+    assert peak == 2

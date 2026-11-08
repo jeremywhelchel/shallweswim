@@ -746,6 +746,40 @@ def test_live_temp_plot_frame_requires_two_rows_inside_the_window() -> None:
         plot.live_temp_plot_frame(live_temps)
 
 
+def test_live_temp_plot_frame_counts_readings_not_blank_rows() -> None:
+    """Blank rows do not count: a blank last 48 hours over sparse older
+    readings, one per 48 hours, is too little to plot rather than a blank plot."""
+    old = pd.DatetimeIndex(["2025-06-28 00:00", "2025-07-01 00:00"])
+    blank = pd.date_range("2025-07-03 00:00", "2025-07-05 00:00", freq="6min")
+    live_temps = pd.DataFrame(
+        {"water_temp": [60.0] * len(old) + [np.nan] * len(blank)},
+        index=old.append(blank),
+    )
+
+    with pytest.raises(ValueError, match="Insufficient temperature data"):
+        plot.live_temp_plot_frame(live_temps)
+
+
+def test_a_trailing_blank_hour_does_not_shift_the_live_window() -> None:
+    """The window ends at the latest reading, not at the blank rows after it."""
+    index = pd.date_range("2025-07-01 00:00", "2025-07-04 00:00", freq="6min")
+    readings = pd.DataFrame(
+        {"water_temp": np.linspace(60.0, 70.0, len(index))}, index=index
+    )
+    blank_hour = pd.DataFrame(
+        {"water_temp": [np.nan] * 10},
+        index=pd.date_range(
+            index[-1] + pd.Timedelta(minutes=6), periods=10, freq="6min"
+        ),
+    )
+
+    windowed = plot.live_temp_plot_frame(pd.concat([readings, blank_hour]))
+
+    pd.testing.assert_frame_equal(windowed, plot.live_temp_plot_frame(readings))
+    assert windowed.index[0] == index[-1] - plot.LIVE_TEMP_PLOT_WINDOW
+    assert windowed.index[-1] == index[-1]
+
+
 def test_generate_live_temp_plot_does_not_log_insufficient_data_as_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

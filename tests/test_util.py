@@ -33,7 +33,7 @@ def test_now() -> None:
 
 def test_effective_time_query_resolves_local_at_to_location_time() -> None:
     """Location-local planner times resolve to naive timestamps and shift minutes."""
-    timezone = datetime.timezone(datetime.timedelta(hours=-4))
+    timezone = pytz.timezone("Etc/GMT+4")
     now_utc = datetime.datetime(2026, 5, 18, 18, 0, tzinfo=datetime.UTC)
 
     result = util.effective_time_query(
@@ -58,7 +58,7 @@ def test_effective_time_query_resolves_local_at_to_location_time() -> None:
 )
 def test_effective_time_query_rejects_offset_for_at(at: str) -> None:
     """Planner times are location-local and must not carry offsets."""
-    timezone = datetime.timezone(datetime.timedelta(hours=-4))
+    timezone = pytz.timezone("Etc/GMT+4")
     now_utc = datetime.datetime(2026, 5, 18, 18, 0, tzinfo=datetime.UTC)
 
     with pytest.raises(ValueError, match="must not include a timezone offset"):
@@ -74,7 +74,7 @@ def test_effective_time_query_rejects_offset_for_at(at: str) -> None:
 )
 def test_effective_time_query_rejects_at_outside_prediction_window(at: str) -> None:
     """Planner times must stay within the shift-aware prediction window."""
-    timezone = datetime.timezone(datetime.timedelta(hours=-4))
+    timezone = pytz.timezone("Etc/GMT+4")
     now_utc = datetime.datetime(2026, 5, 18, 18, 0, tzinfo=datetime.UTC)
 
     with pytest.raises(ValueError, match="within 24 hours"):

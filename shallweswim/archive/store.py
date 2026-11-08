@@ -78,6 +78,10 @@ class ObjectStore(Protocol):
         """Create if absent or replace only the expected current version."""
         ...
 
+    async def exists(self, key: str) -> bool:
+        """Return whether an object is stored at `key`, without reading it."""
+        ...
+
     async def list(self, prefix: str) -> list[ListedObject]:
         """Return every object under `prefix` with its creation time."""
         ...
@@ -125,6 +129,11 @@ class MemoryObjectStore:
             if data is None:
                 return None
             return StoredObject(data=data, version=_content_version(data))
+
+    async def exists(self, key: str) -> bool:
+        _validate_key(key)
+        async with self._lock:
+            return key in self._objects
 
     async def compare_and_swap(
         self,
@@ -189,6 +198,9 @@ class FilesystemObjectStore:
         except FileNotFoundError:
             return None
         return StoredObject(data=data, version=_content_version(data))
+
+    async def exists(self, key: str) -> bool:
+        return await asyncio.to_thread(self._path(key).is_file)
 
     async def compare_and_swap(
         self,
@@ -306,6 +318,11 @@ class GcsObjectStore:
                 continue
             return StoredObject(data=data, version=str(generation))
         raise RuntimeError(f"GCS object changed during repeated reads: {key}")
+
+    async def exists(self, key: str) -> bool:
+        _validate_key(key)
+        # A metadata request; the object's content is never downloaded.
+        return await asyncio.to_thread(self._bucket.blob(key).exists)
 
     async def compare_and_swap(
         self,

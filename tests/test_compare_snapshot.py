@@ -100,6 +100,7 @@ def _clear_feed(manager: LocationDataManager, feed_name: FeedName) -> None:
             error="station returned no data",
             exception=RuntimeError("station returned no data"),
             due_at=FETCHED + datetime.timedelta(minutes=1),
+            failed_at=FETCHED,
         )
     )
 

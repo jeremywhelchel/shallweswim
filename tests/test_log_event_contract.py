@@ -16,16 +16,20 @@ import json
 import logging
 import re
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 from shallweswim import events
+from shallweswim.clients.base import BaseApiClient
+from shallweswim.clients.coops import CoopsApi
 from shallweswim.core.feeds import FeedName
 from shallweswim.logging_utils import (
     LOG_FORMAT_ENV_VAR,
     STRUCTURED_FIELDS,
     setup_logging,
 )
+from tests.snapshot_fixtures import fresh_manager
 
 ROOT = Path(__file__).resolve().parents[1]
 MONITORING = ROOT / "infra" / "monitoring"
@@ -175,3 +179,216 @@ def test_the_manifests_log_format_emits_every_field_terraform_reads(
     payload = json.loads(lines[0])
     assert payload["message"] == "event"
     assert {field: payload.get(field) for field in fields} == fields
+
+
+# The application error policy's exclusion of a feed's failure: an ERROR with
+# these fields is reported by the repeated feed failures policy instead.
+_FEED_FAILURE_EXCLUSION = (
+    'NOT (jsonPayload.outcome=\\"failed\\" AND ((jsonPayload.component=\\"updater\\"'
+    ' AND jsonPayload.feed:*) OR jsonPayload.component=\\"client\\"))'
+)
+
+
+def _excluded_from_application_errors(fields: dict[str, object]) -> bool:
+    """The exclusion above, restated over one record's structured fields."""
+    return fields.get("outcome") == events.OUTCOME_FAILED and (
+        (fields.get("component") == events.COMPONENT_UPDATER and "feed" in fields)
+        or fields.get("component") == events.COMPONENT_CLIENT
+    )
+
+
+def _is_error_level(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr in {"ERROR", "CRITICAL"}
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "logging"
+    )
+
+
+def _is_error_log_call(call: ast.Call) -> bool:
+    """A logging call at ERROR or above: `error(`, `exception(`, `critical(`,
+    or a `log(` call naming `logging.ERROR` or `logging.CRITICAL`."""
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    if call.func.attr in {"error", "exception", "critical"}:
+        # A log call has a message; `future.exception()` has none.
+        return bool(call.args)
+    if call.func.attr == "log":
+        return any(
+            _is_error_level(value)
+            for value in (*call.args, *(keyword.value for keyword in call.keywords))
+        )
+    return False
+
+
+def _is_shared_log_method(call: ast.Call) -> bool:
+    """`self.log(...)`: `BaseApiClient.log` in a client, `Feed.log` in a feed."""
+    return (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "log"
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "self"
+    )
+
+
+def _fetch_path_error_calls() -> list[tuple[str, ast.Call]]:
+    """Every ERROR log call in the clients and the feeds."""
+    paths = [
+        *sorted((ROOT / "shallweswim" / "clients").glob("*.py")),
+        ROOT / "shallweswim" / "core" / "feeds.py",
+    ]
+    found = []
+    for path in paths:
+        relative = str(path.relative_to(ROOT))
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.Call) and _is_error_log_call(node):
+                found.append((relative, node))
+    return found
+
+
+def test_the_parser_finds_the_fetch_path_errors() -> None:
+    calls = _fetch_path_error_calls()
+    assert len(calls) >= 15
+    assert {
+        "shallweswim/clients/base.py",
+        "shallweswim/clients/coops.py",
+        "shallweswim/clients/ndbc.py",
+        "shallweswim/clients/nwis.py",
+        "shallweswim/core/feeds.py",
+    } <= {path for path, _ in calls}
+    # A raw logging call is recognised, so the check below can fail.
+    raw = ast.parse('logging.error("boom")\nlogger.exception("boom")')
+    assert all(
+        _is_error_log_call(node) and not _is_shared_log_method(node)
+        for node in ast.walk(raw)
+        if isinstance(node, ast.Call)
+    )
+
+
+def test_every_fetch_path_error_goes_through_the_shared_log_method() -> None:
+    """No ERROR in the clients or the feeds bypasses the tagging `log` method.
+
+    `BaseApiClient.log` and `Feed.log` tag every ERROR that names no
+    component of its own as a feed's failure, which the application error
+    policy excludes; a raw `logging.error` would skip that.
+    """
+    bypassing = sorted(
+        f"{path}:{call.lineno}"
+        for path, call in _fetch_path_error_calls()
+        if not _is_shared_log_method(call)
+    )
+    assert not bypassing, "ERROR logged without the shared log method: " + ", ".join(
+        bypassing
+    )
+
+
+def _logged_extra(caplog: pytest.LogCaptureFixture) -> dict[str, object]:
+    (record,) = caplog.records
+    return {
+        field: getattr(record, field)
+        for field in ("component", "location", "feed", "outcome", "source_identity")
+        if hasattr(record, field)
+    }
+
+
+@pytest.mark.parametrize(
+    ("level", "extra", "expected"),
+    [
+        (
+            logging.ERROR,
+            None,
+            {"component": "client", "location": "nyc", "outcome": "failed"},
+        ),
+        (
+            logging.CRITICAL,
+            {"source_identity": "coops:1"},
+            {
+                "component": "client",
+                "location": "nyc",
+                "outcome": "failed",
+                "source_identity": "coops:1",
+            },
+        ),
+        (
+            logging.ERROR,
+            {"component": "archive", "outcome": "failed"},
+            {"component": "archive", "outcome": "failed"},
+        ),
+        (logging.WARNING, None, {}),
+    ],
+)
+def test_the_client_log_method_tags_errors(
+    caplog: pytest.LogCaptureFixture,
+    level: int,
+    extra: dict[str, object] | None,
+    expected: dict[str, object],
+) -> None:
+    client = CoopsApi(session=MagicMock())
+    with caplog.at_level(logging.DEBUG):
+        client.log("message", level=level, location_code="nyc", extra=extra)
+    assert _logged_extra(caplog) == expected
+
+
+@pytest.mark.parametrize(
+    ("level", "extra", "expected"),
+    [
+        (
+            logging.ERROR,
+            None,
+            {
+                "component": "updater",
+                "location": "tst",
+                "feed": "CoopsTidesFeed",
+                "outcome": "failed",
+            },
+        ),
+        (
+            logging.ERROR,
+            {"feed": "tides"},
+            {
+                "component": "updater",
+                "location": "tst",
+                "feed": "tides",
+                "outcome": "failed",
+            },
+        ),
+        (
+            logging.ERROR,
+            {"component": "archive", "outcome": "failed"},
+            {"component": "archive", "outcome": "failed"},
+        ),
+        (logging.INFO, None, {}),
+    ],
+)
+def test_the_feed_log_method_tags_errors(
+    caplog: pytest.LogCaptureFixture,
+    level: int,
+    extra: dict[str, object] | None,
+    expected: dict[str, object],
+) -> None:
+    feed = fresh_manager()._feeds[FeedName.TIDES]
+    assert feed is not None
+    with caplog.at_level(logging.DEBUG):
+        feed.log("message", level, extra=extra)
+    if "location" in expected:
+        expected = {**expected, "location": feed.location_config.code}
+    assert _logged_extra(caplog) == expected
+
+
+def test_the_failure_fields_match_the_application_error_exclusion() -> None:
+    assert _FEED_FAILURE_EXCLUSION in TERRAFORM
+    feed = fresh_manager()._feeds[FeedName.TIDES]
+    assert feed is not None
+    helper_fields = [
+        BaseApiClient.failure_fields("nyc"),
+        feed._failure_fields(),
+        feed._failure_fields(FeedName.CURRENTS),
+    ]
+    for fields in helper_fields:
+        assert _excluded_from_application_errors(fields), fields
+        # The restating lines name no operation, so no metric counts them.
+        assert "operation" not in fields
+    assert _excluded_from_application_errors(
+        feed._update_event_fields(FeedName.TIDES, events.OUTCOME_FAILED, 0.0)
+    )

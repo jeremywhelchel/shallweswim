@@ -457,10 +457,11 @@ resource "google_monitoring_alert_policy" "snapshot_feed_stale" {
 # page: it is the catch-all for failures no specific policy anticipated. Cloud
 # Run's request logs also carry ERROR for every 5xx response; those are
 # excluded here and covered by the request 5xx policy below. A feed's failed
-# update is excluded too, with the two lines that restate it (the client's
-# exhausted request and the cycle error naming the feed): the repeated feed
-# failures policy owns those, one incident per location and feed, so a
-# provider outage does not hold this policy open and bury a defect.
+# update is excluded too, with every line that restates it (a client's error
+# about a provider's answer, a feed's error validating a fetch, and the cycle
+# error naming the feed): the repeated feed failures policy owns those, one
+# incident per location and feed, so a provider outage or format change does
+# not hold this policy open and bury a defect.
 resource "google_monitoring_alert_policy" "application_errors" {
   display_name          = "[Terraform] Application error"
   combiner              = "OR"

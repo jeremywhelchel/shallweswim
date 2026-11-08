@@ -401,13 +401,41 @@ class Feed(BaseModel, abc.ABC):
     ) -> None:
         """Log a message with standardized formatting including location code.
 
+        A record at ERROR or above whose `extra` names no `component` gets
+        `_failure_fields`, merged under any fields given, so an ERROR a feed
+        logs while fetching or validating is tagged as that feed's failure
+        without each call site remembering to. A line that is not a feed
+        failure names its own component. tests/test_log_event_contract.py
+        holds every ERROR in this module to this method.
+
         Args:
             message: The message to log
             level: The logging level (default: INFO)
             extra: Approved structured fields to attach to the log record
         """
         log_message = f"[{self.location_config.code}] {message}"
+        if level >= logging.ERROR and (extra is None or "component" not in extra):
+            extra = {**self._failure_fields(), **(extra or {})}
         logging.log(level, log_message, extra=extra)
+
+    def _failure_fields(self, feed_name: FeedName | None = None) -> dict[str, object]:
+        """Structured fields for an ERROR a feed logs while fetching or validating.
+
+        They name the feed whose update the error fails, as the update's own
+        failed event does, so the application error policy excludes the line
+        and the repeated feed failures policy reports it. No `operation` is
+        set, so no metric counts the line twice. Without `feed_name` the feed
+        is named by its class, as the update event names a feed updated
+        without one.
+        """
+        return {
+            "component": events.COMPONENT_UPDATER,
+            "location": self.location_config.code,
+            "feed": feed_name.value
+            if feed_name is not None
+            else self.__class__.__name__,
+            "outcome": events.OUTCOME_FAILED,
+        }
 
     def _update_event_fields(
         self, feed_name: FeedName | None, outcome: str, started_at: float
@@ -1691,7 +1719,11 @@ class NwisCurrentFeed(CurrentsFeed):
         # Guard clause: Check if the expected column is missing
         if "velocity_fps" not in df.columns:
             error_msg = f"Expected 'velocity_fps' column not found in NWIS data. Columns: {df.columns.tolist()}"
-            self.log(error_msg, level=logging.ERROR)
+            self.log(
+                error_msg,
+                level=logging.ERROR,
+                extra=self._failure_fields(FeedName.CURRENTS),
+            )
             raise ValueError(error_msg)
 
         # Convert fps to knots and assign to 'velocity' column
@@ -1946,9 +1978,18 @@ class HistoricalTempsFeed(CompositeFeed):
             )
             return (), {year: f"{error.__class__.__name__}: {error}"}
         except Exception as error:
+            # Not a failure of the feed's update, which goes on to serve the
+            # archive, so no feed failure policy sees it: it names the archive
+            # capture it is, which the application error policy reports.
             self.log(
                 f"Historical temperature top-up failed for {year}: {error}",
                 logging.ERROR,
+                extra={
+                    "component": events.COMPONENT_ARCHIVE,
+                    "location": self.location_config.code,
+                    "source_identity": self.feed_config.citation_key,
+                    "outcome": events.OUTCOME_FAILED,
+                },
             )
             return (), {year: f"{error.__class__.__name__}: {error}"}
 

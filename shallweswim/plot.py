@@ -699,16 +699,23 @@ LIVE_TEMP_TREND_WINDOW = pd.Timedelta(hours=2)
 
 
 def _live_temp_window(live_temps: pd.DataFrame) -> pd.Series:
-    """Return the water temperatures inside the plot window, at least two rows.
+    """Return the water temperatures inside the plot window, at least two readings.
+
+    The window ends at the latest row holding a reading, not the latest row:
+    providers leave blank rows at the tail, which must neither push real
+    readings out of the window nor stretch it over empty hours. Blank rows
+    inside the window stay, so the plot shows the gap.
 
     Raises:
-        ValueError: If fewer than two rows fall inside the window
+        ValueError: If fewer than two readings fall inside the window
     """
     raw = live_temps["water_temp"].sort_index()
-    if len(raw) >= 1:
+    readings = raw.dropna()
+    if len(readings) >= 1:
+        end = cast(pd.DatetimeIndex, readings.index)[-1]
         index = cast(pd.DatetimeIndex, raw.index)
-        raw = raw[index >= index[-1] - LIVE_TEMP_PLOT_WINDOW].copy()
-    if len(raw) < 2:
+        raw = raw[(index >= end - LIVE_TEMP_PLOT_WINDOW) & (index <= end)].copy()
+    if raw.notna().sum() < 2:
         raise ValueError("Insufficient temperature data for plotting")
     return raw
 
@@ -729,7 +736,7 @@ def live_temp_plot_frame(live_temps: pd.DataFrame) -> pd.DataFrame:
         "2-hour MA" columns
 
     Raises:
-        ValueError: If fewer than two rows fall inside the window
+        ValueError: If fewer than two readings fall inside the window
     """
     raw = _live_temp_window(live_temps)
     index = cast(pd.DatetimeIndex, raw.index)

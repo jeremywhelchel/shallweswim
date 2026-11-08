@@ -111,7 +111,7 @@ def test_success_from_any_state_is_fetched_due_one_interval_later(
         (Unfetched(), 1, None, MINUTE),
         (Held(due_at=NOW), 1, None, MINUTE),
         (GOOD, 1, GOOD, MINUTE),
-        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW), 2, GOOD, 2 * MINUTE),
+        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW, NOW), 2, GOOD, 2 * MINUTE),
         # A count restored from the manifest keeps climbing the ladder.
         (_failing(3), 4, None, TEN_MINUTES),
         (_failing(5), 6, None, 30 * MINUTE),
@@ -164,8 +164,8 @@ def test_failure_retry_is_capped_at_the_interval() -> None:
         (_failing(1, NOW + MINUTE), False),
         (_failing(1, NOW), True),
         (_failing(1, NOW - MINUTE), True),
-        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE), False),
-        (Failing(None, 1, "x", RuntimeError("x"), NOW), True),
+        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE, NOW), False),
+        (Failing(None, 1, "x", RuntimeError("x"), NOW, NOW), True),
     ],
     ids=[
         "unfetched",
@@ -392,8 +392,14 @@ def test_a_restored_failure_climbs_the_ladder_on_the_next_failure() -> None:
         (_failing(2, NOW), FeedRunResult.UNREACHED),
         (Held(due_at=NOW), FeedRunResult.UNREACHED),
         (GOOD, FeedRunResult.FETCHED),
-        (Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE), FeedRunResult.FAILED),
-        (Failing(GOOD, 1, "x", RuntimeError("x"), NOW + MINUTE), FeedRunResult.FAILED),
+        (
+            Failing(None, 1, "x", RuntimeError("x"), NOW + MINUTE, NOW),
+            FeedRunResult.FAILED,
+        ),
+        (
+            Failing(GOOD, 1, "x", RuntimeError("x"), NOW + MINUTE, NOW),
+            FeedRunResult.FAILED,
+        ),
     ],
     ids=[
         "unfetched",

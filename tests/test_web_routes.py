@@ -846,3 +846,13 @@ def test_public_embed_serves_react_shell(tmp_path, monkeypatch, code) -> None:
     redirect = client.get("/legacy/embed", follow_redirects=False)
     assert redirect.status_code == 301
     assert redirect.headers["location"] == "/legacy/nyc/embed"
+
+
+def test_start_app_rejects_empty_asset_manifest(tmp_path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+
+    with pytest.raises(RuntimeError, match="empty") as excinfo:
+        start_app(asset_manifest=str(manifest))
+
+    assert str(manifest) in str(excinfo.value)

@@ -911,9 +911,11 @@ def start_app(
             # Fail fast and loud - never silently fall back
             raise RuntimeError(f"Failed to load asset manifest: {asset_manifest}")
 
-        # Create an AssetManager and store it in app.state
-        app.state.asset_manager = AssetManager()
-        app.state.asset_manager.manifest = manifest
+        if not manifest:
+            # An empty manifest would silently disable fingerprinting
+            raise RuntimeError(f"Asset manifest is empty: {asset_manifest}")
+
+        app.state.asset_manager = AssetManager(manifest)
         logging.info("Asset fingerprinting enabled")
 
     if frontend_dist:

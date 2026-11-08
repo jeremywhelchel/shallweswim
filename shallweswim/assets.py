@@ -21,7 +21,8 @@ def load_asset_manifest(manifest_path: str) -> dict[str, str] | None:
 
     Returns:
         Dictionary mapping original file paths to fingerprinted file paths,
-        or None if the manifest could not be loaded
+        or None if the manifest could not be loaded. An empty manifest is
+        returned as-is; callers that require fingerprinting must reject it.
     """
     logging.info(f"Loading asset manifest from {manifest_path}")
 
@@ -58,9 +59,14 @@ def load_asset_manifest(manifest_path: str) -> dict[str, str] | None:
 class AssetManager:
     """Manages static assets and provides fingerprinting functionality."""
 
-    def __init__(self) -> None:
-        """Initialize the asset manager with an empty manifest."""
-        self.manifest: dict[str, str] = {}
+    def __init__(self, manifest: dict[str, str] | None = None) -> None:
+        """Initialize the asset manager.
+
+        Args:
+            manifest: Mapping of original to fingerprinted paths. Omit (or pass
+                an empty mapping) to serve plain paths without fingerprinting.
+        """
+        self.manifest: dict[str, str] = manifest or {}
 
     def get_fingerprinted_path(self, file_path: str) -> str:
         """Get the fingerprinted path for a static file.

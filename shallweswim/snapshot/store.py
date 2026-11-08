@@ -12,7 +12,13 @@ import hashlib
 from typing import Literal
 
 from shallweswim.archive.store import ListedObject, ObjectStore, VersionConflictError
-from shallweswim.snapshot.model import CurrentPointer, Manifest
+from shallweswim.snapshot.model import (
+    SCHEMA_VERSION,
+    CurrentPointer,
+    Manifest,
+    ManifestHeader,
+    SupersededManifest,
+)
 
 # The bucket whose `published/` prefix a reader loads generations from. The web
 # service and the comparison command both require it. It is read-only and
@@ -51,11 +57,35 @@ class SnapshotStore:
             return None
         return CurrentPointer.model_validate_json(stored.data), stored.version
 
-    async def read_manifest(self, key: str) -> Manifest | None:
-        """Return the manifest stored at `key`, or None if it is absent."""
+    async def read_manifest(self, key: str) -> Manifest | SupersededManifest | None:
+        """Return the manifest stored at `key`, by the schema version it has.
+
+        The version is read before the full parse, from the header every
+        version carries, so a manifest an older version wrote is reported as
+        superseded rather than failing the strict model.
+
+        Args:
+            key: The manifest's object key.
+
+        Returns:
+            None if it is absent; a `SupersededManifest` if an older schema
+            version wrote it; otherwise the parsed manifest.
+
+        Raises:
+            ValueError: If it does not parse, including a manifest a newer
+                schema version wrote, which this code cannot read.
+        """
         stored = await self._store.read(key)
         if stored is None:
             return None
+        header = ManifestHeader.model_validate_json(stored.data)
+        if header.schema_version < SCHEMA_VERSION:
+            return SupersededManifest(header=header)
+        if header.schema_version > SCHEMA_VERSION:
+            raise ValueError(
+                f"Manifest {key} has schema version {header.schema_version},"
+                f" newer than this code's {SCHEMA_VERSION}"
+            )
         return Manifest.model_validate_json(stored.data)
 
     async def list_manifests(self) -> list[ListedObject]:

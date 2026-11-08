@@ -26,9 +26,19 @@ deletion.
 A manifest it cannot parse is retained and, because its object references are
 then unknown, so is every object. A manifest is never parsable on a later
 sweep either, so the block lasts until someone removes it: the sweep returns
-outcome `blocked` and logs its event at ERROR naming the manifest. Because the
-manifest model forbids extra fields, a manifest a newer schema wrote is
-unparsable here too.
+outcome `blocked` and logs its event at ERROR naming the manifest. A manifest
+a newer schema version wrote is unparsable here too: its references are
+unknown, and it may be the generation a newer build serves.
+
+A manifest an older schema version wrote (`SupersededManifest`) does not
+block. Schema upgrades are cutovers: this build neither reads nor serves such
+a generation, so the sweep reads only its header, retains and deletes it by
+the same age rule as any generation (and keeps it while the current pointer
+names it), and lets it protect none of its objects. Those objects stay
+protected by `OBJECT_SAFETY_AGE` and by every parsable retained manifest that
+references them, which includes a generation of this version that reuses one,
+so only objects that nothing but superseded generations references become
+collectable.
 
 The sweep deletes nothing it did not list in the same run, so a manifest or an
 object written while it works is out of reach until the next one. It runs
@@ -42,7 +52,7 @@ import datetime
 import logging
 import time
 
-from shallweswim.snapshot.model import Manifest
+from shallweswim.snapshot.model import Manifest, SupersededManifest
 from shallweswim.snapshot.store import CURRENT_KEY, SnapshotStore
 
 # The rollback window, and the window a slow instance could still be loading a
@@ -98,13 +108,14 @@ def _referenced_keys(manifest: Manifest) -> set[str]:
 
 async def _read_or_flag(
     store: SnapshotStore, key: str, unparsable: list[str]
-) -> Manifest | None:
+) -> Manifest | SupersededManifest | None:
     """Read one listed manifest, recording its key if it will not parse.
 
     Returns None for an unparsable manifest and for one deleted since the
     listing. An unparsable manifest is retained: the sweep cannot tell whether
     it is the rollback target, and deleting it would lose the only record of
-    what its objects are.
+    what its objects are. A manifest an older schema version wrote is returned
+    as superseded, not flagged.
     """
     try:
         return await store.read_manifest(key)
@@ -151,11 +162,19 @@ async def collect_generations(
             manifest = await _read_or_flag(store, listed.key, unparsable)
             if manifest is None:
                 continue
+            published_at = (
+                manifest.header.published_at
+                if isinstance(manifest, SupersededManifest)
+                else manifest.published_at
+            )
             if (
                 listed.key == current_manifest_key
-                or now - manifest.published_at <= RETAINED_GENERATION_AGE
+                or now - published_at <= RETAINED_GENERATION_AGE
             ):
-                referenced |= _referenced_keys(manifest)
+                # A superseded manifest's references are not this code's to
+                # read, so retaining one protects none of its objects.
+                if isinstance(manifest, Manifest):
+                    referenced |= _referenced_keys(manifest)
                 continue
             expired_keys.append(listed.key)
 
@@ -174,7 +193,7 @@ async def collect_generations(
             if listed.key == CURRENT_KEY or listed.key in first_keys:
                 continue
             manifest = await _read_or_flag(store, listed.key, unparsable)
-            if manifest is not None:
+            if isinstance(manifest, Manifest):
                 referenced |= _referenced_keys(manifest)
 
         # A retained manifest whose references are unknown makes every object

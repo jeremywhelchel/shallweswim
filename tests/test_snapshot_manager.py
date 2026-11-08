@@ -18,13 +18,14 @@ from shallweswim.core.manager import LocationDataManager
 from shallweswim.core.queries import DataUnavailableError
 from shallweswim.core.serving import LocationServing
 from shallweswim.snapshot.build import build_location_snapshot
-from shallweswim.snapshot.load import load_current
+from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.manager import (
     SnapshotLocationManager,
     feed_status_from_manifest,
 )
 from shallweswim.snapshot.model import (
-    FeedObject,
+    FailingFeedObject,
+    FetchedFeedObject,
     LocationManifest,
     Snapshot,
 )
@@ -56,7 +57,7 @@ async def _load_manager(manager: LocationDataManager) -> SnapshotLocationManager
     result = await publish(store, snapshot, run_id="run-1", now=LOADED_AT)
     assert result.outcome == "success"
     loaded = await load_current(store)
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     return SnapshotLocationManager(
         TEST_CONFIG_FULL,
         loaded.manifest.locations["nyc"],
@@ -78,10 +79,8 @@ def _feed_object(
     next_fetch_after: datetime.datetime | None = FETCHED_AT
     + datetime.timedelta(minutes=10),
     expiration_seconds: float | None = 600.0,
-    consecutive_failures: int = 0,
-    last_error: str | None = None,
-) -> FeedObject:
-    return FeedObject(
+) -> FetchedFeedObject:
+    return FetchedFeedObject(
         key="published/objects/sha256-abc.parquet",
         size_bytes=1,
         source_identity="coops:tides:1234567",
@@ -89,10 +88,21 @@ def _feed_object(
         next_fetch_after=next_fetch_after,
         expiration_seconds=expiration_seconds,
         record_count=4,
-        consecutive_failures=consecutive_failures,
-        last_error=last_error,
         timezone="US/Eastern",
         historical=None,
+    )
+
+
+def _failing_feed_object(
+    *,
+    next_fetch_after: datetime.datetime | None,
+    consecutive_failures: int,
+    last_error: str,
+) -> FailingFeedObject:
+    return FailingFeedObject(
+        **_feed_object(next_fetch_after=next_fetch_after).model_dump(exclude={"state"}),
+        consecutive_failures=consecutive_failures,
+        last_error=last_error,
     )
 
 
@@ -252,7 +262,7 @@ def test_status_applies_the_feed_rules_to_manifest_metadata() -> None:
     carried = feed_status_from_manifest(
         FeedName.TIDES,
         "nyc",
-        _feed_object(
+        _failing_feed_object(
             next_fetch_after=FETCHED_AT + datetime.timedelta(hours=2, minutes=1),
             consecutive_failures=3,
             last_error="boom",

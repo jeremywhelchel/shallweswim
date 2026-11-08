@@ -5,10 +5,12 @@ import datetime
 from shallweswim.core import feed_state, feeds, plot_jobs
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.snapshot.model import (
+    FailingFeedMetadata,
     FeedFailure,
     FeedHold,
     FeedMetadata,
     FeedSnapshot,
+    FetchedFeedMetadata,
     LocationSnapshot,
     PlotSnapshot,
 )
@@ -31,14 +33,15 @@ def build_location_snapshot(
     `feed_state.run_result`: one the run did not attempt, whether held (not
     due, including restored failing and not due) or unreached (due but never
     reached by the cycle), as a hold recording which; one that holds a frame
-    (fetched, or failing with a frame fetched earlier in this process) with
-    its served frame and status metadata; and one whose attempt this run
-    failed with no frame as a failure carrying its own failure count, error,
-    and retry time, so manifest assembly can carry the last published entry
-    forward in either case. Feeds that are not configured for
-    the location are absent. Every generated plot is published with the fetch
-    timestamp of the feed frame it was actually drawn from, which is older than
-    the published frame when the feed refreshed after the plot was submitted.
+    with its served frame and metadata, a fetched entry when fetched and a
+    failing one when failing with a frame fetched earlier in this process;
+    and one whose attempt this run failed with no frame as a failure carrying
+    its own failure count, error, and retry time, so manifest assembly can
+    carry the last published entry forward in either case. Feeds that are not
+    configured for the location are absent. Every generated plot is published
+    with the fetch timestamp of the feed frame it was actually drawn from,
+    which is older than the published frame when the feed refreshed after the
+    plot was submitted.
 
     Args:
         manager: The location's data manager.
@@ -89,27 +92,40 @@ def build_location_snapshot(
             continue
         assert feed_status.fetch_timestamp is not None
         frame = manager.get_feed_values(feed_name)
-        snapshot_feeds[feed_name] = FeedSnapshot(
-            frame=frame,
-            metadata=FeedMetadata(
-                # The feed's own citation key names what capture archives for
-                # it, and identifies the source a carried-forward entry must
-                # still match.
-                source_identity=feed.feed_config.citation_key,
-                fetch_timestamp=_as_utc(feed_status.fetch_timestamp),
-                next_fetch_after=(
-                    None
-                    if feed_status.next_fetch_after is None
-                    else _as_utc(feed_status.next_fetch_after)
-                ),
+        # The feed's own citation key names what capture archives for it, and
+        # identifies the source a carried-forward entry must still match.
+        source_identity = feed.feed_config.citation_key
+        fetch_timestamp = _as_utc(feed_status.fetch_timestamp)
+        next_fetch_after = (
+            None
+            if feed_status.next_fetch_after is None
+            else _as_utc(feed_status.next_fetch_after)
+        )
+        metadata: FeedMetadata
+        if isinstance(state, feed_state.Failing):
+            # Failing with the frame this process fetched before the failure.
+            metadata = FailingFeedMetadata(
+                source_identity=source_identity,
+                fetch_timestamp=fetch_timestamp,
+                next_fetch_after=next_fetch_after,
                 expiration_seconds=feed_status.expiration_seconds,
                 record_count=len(frame),
-                consecutive_failures=feed_status.consecutive_failures,
-                last_error=feed_status.error,
+                consecutive_failures=state.failures,
+                last_error=state.error,
                 timezone=timezone,
                 historical=feed_status.historical_temp_status,
-            ),
-        )
+            )
+        else:
+            metadata = FetchedFeedMetadata(
+                source_identity=source_identity,
+                fetch_timestamp=fetch_timestamp,
+                next_fetch_after=next_fetch_after,
+                expiration_seconds=feed_status.expiration_seconds,
+                record_count=len(frame),
+                timezone=timezone,
+                historical=feed_status.historical_temp_status,
+            )
+        snapshot_feeds[feed_name] = FeedSnapshot(frame=frame, metadata=metadata)
 
     snapshot_plots: dict[feeds.PlotName, PlotSnapshot] = {}
     for plot_name, source_feed in PLOT_SOURCE_FEEDS.items():

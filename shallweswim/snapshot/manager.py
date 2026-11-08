@@ -17,6 +17,7 @@ path and this class is the only implementation the routes see.
 
 import datetime
 import logging
+from typing import assert_never
 
 import pandas as pd
 
@@ -24,7 +25,13 @@ from shallweswim import api_types
 from shallweswim import config as config_lib
 from shallweswim.core import queries
 from shallweswim.core.feeds import HEALTH_CHECK_BUFFER, FeedName, PlotName
-from shallweswim.snapshot.model import FeedMetadata, FeedSnapshot, LocationManifest
+from shallweswim.snapshot.model import (
+    FailingFeedMetadata,
+    FeedMetadata,
+    FeedSnapshot,
+    FetchedFeedMetadata,
+    LocationManifest,
+)
 from shallweswim.types import (
     DataSourceType,
     LegacyChartInfo,
@@ -87,6 +94,13 @@ def feed_status_from_manifest(
         is_healthy = age <= (
             datetime.timedelta(seconds=feed.expiration_seconds) + HEALTH_CHECK_BUFFER
         )
+    match feed:
+        case FailingFeedMetadata():
+            consecutive_failures, error = feed.consecutive_failures, feed.last_error
+        case FetchedFeedMetadata():
+            consecutive_failures, error = 0, None
+        case _:
+            assert_never(feed)
     return api_types.FeedStatus(
         name=feed_name.value,
         location=location_code,
@@ -94,12 +108,12 @@ def feed_status_from_manifest(
         next_fetch_after=next_fetch_after,
         age_seconds=age.total_seconds(),
         seconds_until_next_fetch=seconds_until_next_fetch,
-        consecutive_failures=feed.consecutive_failures,
+        consecutive_failures=consecutive_failures,
         is_expired=is_expired,
         is_healthy=is_healthy,
         expiration_seconds=feed.expiration_seconds,
         data_summary=summarize_dataframe(frame),
-        error=feed.last_error,
+        error=error,
         historical_temp_status=feed.historical,
     )
 

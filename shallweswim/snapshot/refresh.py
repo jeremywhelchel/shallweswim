@@ -30,7 +30,7 @@ from typing import assert_never
 from shallweswim import config as config_lib
 from shallweswim.snapshot.load import LoadedSnapshot, load_generation, read_pointer
 from shallweswim.snapshot.manager import SnapshotLocationManager
-from shallweswim.snapshot.model import CurrentPointer
+from shallweswim.snapshot.model import CurrentPointer, SupersededManifest
 from shallweswim.snapshot.store import SnapshotStore
 
 # How long a loaded generation is served before an arriving request is elected
@@ -167,19 +167,20 @@ class SnapshotState:
     ) -> None:
         """Load the current generation once, bounded by `timeout`.
 
-        A failure, a timeout, or a store with no current pointer leaves the
-        instance with the generation it already held, if any, and does not
-        raise: the instance starts anyway and an elected request tries again a
-        check interval later. A failure or timeout is logged at ERROR rather
-        than the refresh path's WARNING, because an instance that has loaded no
+        A failure, a timeout, or a store with no current pointer (or one
+        naming a manifest an older schema version wrote) leaves the instance
+        with the generation it already held, if any, and does not raise: the
+        instance starts anyway and an elected request tries again a check
+        interval later. A failure or timeout is logged at ERROR rather than the
+        refresh path's WARNING, because an instance that has loaded no
         generation has nothing to serve.
 
         Args:
             timeout: Seconds to bound the load by.
-            empty_severity: Level a store with no current pointer is logged
-                at. ERROR by default, for the same reason; a caller that
-                expects an empty store, because it is about to publish into
-                it, passes a lower one.
+            empty_severity: Level a store with no current pointer, or one
+                naming a superseded manifest, is logged at. ERROR by default,
+                for the same reason; a caller that expects an empty store,
+                because it is about to publish into it, passes a lower one.
         """
         async with self._lock:
             await self._check(
@@ -219,7 +220,8 @@ class SnapshotState:
         Args:
             timeout: Seconds to bound the whole check by.
             severity: Level a failed attempt is logged at.
-            empty_severity: Level a store with no current pointer is logged at.
+            empty_severity: Level a store with no current pointer, or one
+                naming a superseded manifest, is logged at.
         """
         started = time.monotonic()
         held = held_snapshot(self._state)
@@ -239,6 +241,9 @@ class SnapshotState:
                     )
                     return
                 snapshot = await load_generation(self._store, pointer, held)
+                if isinstance(snapshot, SupersededManifest):
+                    _log_superseded(snapshot, held, empty_severity)
+                    return
             new_state = loaded_state(snapshot, datetime.datetime.now(datetime.UTC))
         except Exception as error:
             # The readiness-blocking startup load is ERROR, because an instance
@@ -286,6 +291,28 @@ def _log_no_pointer(held: LoadedSnapshot | None, severity: int) -> None:
             "[snapshot] current pointer is missing; still serving generation"
             f" {held.manifest.generation_id}",
         )
+
+
+def _log_superseded(
+    superseded: SupersededManifest, held: LoadedSnapshot | None, severity: int
+) -> None:
+    """Log a pointer naming a manifest an older schema version wrote.
+
+    It is treated as no generation published: with nothing loaded the
+    instance has nothing to serve until the job publishes one of this
+    version, and over a loaded one the instance keeps serving what it holds.
+    """
+    header = superseded.header
+    serving = (
+        "nothing to serve"
+        if held is None
+        else f"still serving generation {held.manifest.generation_id}"
+    )
+    logging.log(
+        severity,
+        f"[snapshot] current generation {header.generation_id} has superseded"
+        f" schema version {header.schema_version}; {serving}",
+    )
 
 
 def _log_failure(

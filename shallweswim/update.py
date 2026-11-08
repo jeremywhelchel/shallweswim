@@ -20,7 +20,8 @@ The current generation is also the job's persisted feed schedule: before each
 location's cycle the run restores every matching feed's next fetch time from
 the current manifest, so a feed that is not yet due is not fetched and its
 published entry and plots are carried forward. Each feed therefore keeps its
-own interval whatever the job cadence is.
+own interval whatever the job cadence is. A current manifest an older schema
+version wrote is superseded and restores nothing, so every feed fetches.
 
 ``--backfill-from`` switches the run to a third mode, the deep-history walk in
 ``shallweswim.core.backfill``: every year each selected location's historical
@@ -63,7 +64,12 @@ from shallweswim.core.manager import (
 )
 from shallweswim.snapshot.build import build_location_snapshot
 from shallweswim.snapshot.gc import collect_generations
-from shallweswim.snapshot.model import LocationManifest, Manifest, Snapshot
+from shallweswim.snapshot.model import (
+    LocationManifest,
+    Manifest,
+    Snapshot,
+    SupersededManifest,
+)
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.store import SnapshotStore
 from shallweswim.types import DataSourceType
@@ -316,15 +322,33 @@ async def _current_manifest(store: SnapshotStore) -> Manifest | None:
     Args:
         store: The snapshot store the run publishes into.
 
+    A manifest an older schema version wrote is superseded: the run treats
+    it as no generation, logged at WARNING, so every feed starts unfetched
+    and fetches, exactly as on an empty store.
+
     Returns:
-        The current manifest, or None when no generation is published or the
-        pointer names a manifest that is gone.
+        The current manifest, or None when no generation is published, the
+        pointer names a manifest that is gone, or an older schema version
+        wrote it.
+
+    Raises:
+        ValueError: If the current manifest does not parse, including one a
+            newer schema version wrote.
     """
     current = await store.read_current()
     if current is None:
         return None
     pointer, _version = current
-    return await store.read_manifest(pointer.manifest_key)
+    match await store.read_manifest(pointer.manifest_key):
+        case SupersededManifest(header=header):
+            logging.warning(
+                f"[snapshot] Current generation {header.generation_id} has superseded"
+                f" schema version {header.schema_version}; restoring no schedule,"
+                " so every feed fetches"
+            )
+            return None
+        case manifest:
+            return manifest
 
 
 async def serve_location(manager: LocationDataManager) -> None:

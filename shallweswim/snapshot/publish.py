@@ -7,9 +7,9 @@ current one is not published at all.
 
 A feed that failed this run keeps its last published entry: assembly copies it
 from the base generation, the generation the publisher observed when it
-started, and updates only the failure fields. The manifest then says both when
-the served frame was fetched and that its source is failing now, which the
-per-feed freshness event reports.
+started, as a `failing` entry with this run's failure fields. The manifest
+then says both when the served frame was fetched and that its source is
+failing now, which the per-feed freshness event reports.
 
 A feed the run did not attempt keeps its base entry byte for byte, failure
 fields included, and its plots come with it. One held because its restored
@@ -18,6 +18,11 @@ retry is not due) is the normal state of a feed whose own interval is longer
 than the job cadence, so its freshness is `held` at INFO. One the cycle never
 reached, because a defect stopped the cycle first, is reported like a failed
 feed: `carried`, or `stale` by the age rule, at WARNING.
+
+A current generation an older schema version wrote is superseded
+(`SupersededManifest`): assembly logs a WARNING and proceeds with no base
+generation, so nothing is carried forward, and the new generation still names
+it as its previous one.
 """
 
 import asyncio
@@ -25,18 +30,24 @@ import dataclasses
 import datetime
 import logging
 import time
+from typing import assert_never
 
 from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import HEALTH_CHECK_BUFFER, FeedName, PlotName
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
+    FailingFeedMetadata,
+    FailingFeedObject,
     FeedObject,
+    FetchedFeedMetadata,
+    FetchedFeedObject,
     LocationManifest,
     LocationSnapshot,
     Manifest,
     PlotObject,
     Snapshot,
+    SupersededManifest,
     generation_id,
 )
 from shallweswim.snapshot.serialize import frame_to_parquet
@@ -54,6 +65,14 @@ FRESHNESS_CARRIED = "carried"
 # the feed's own interval, so the one alert policy on it needs no thresholds.
 FRESHNESS_STALE = "stale"
 FRESHNESS_ABSENT = "absent"
+
+# The fields a failed feed's own failure replaces on the base entry it keeps.
+_REPLACED_ON_FAILURE = {
+    "state",
+    "consecutive_failures",
+    "last_error",
+    "next_fetch_after",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,9 +122,18 @@ async def _serialize(
             data = await asyncio.to_thread(frame_to_parquet, feed.frame)
             key = object_key(data, "parquet")
             objects[key] = data
-            feed_objects[feed_name] = FeedObject(
-                key=key, size_bytes=len(data), **feed.metadata.model_dump()
-            )
+            metadata = feed.metadata
+            match metadata:
+                case FetchedFeedMetadata():
+                    feed_objects[feed_name] = FetchedFeedObject(
+                        key=key, size_bytes=len(data), **metadata.model_dump()
+                    )
+                case FailingFeedMetadata():
+                    feed_objects[feed_name] = FailingFeedObject(
+                        key=key, size_bytes=len(data), **metadata.model_dump()
+                    )
+                case _:
+                    assert_never(metadata)
         plot_objects: dict[PlotName, PlotObject] = {}
         for plot_name, plot in location.plots.items():
             key = object_key(plot.data, "svg")
@@ -130,9 +158,10 @@ def _carry_forward(
     A feed the run did not attempt, held or unreached, keeps the base entry exactly as
     published: the run learned nothing about it, so nothing about it changes.
     A failed feed keeps the entry the base generation published for the same
-    source, with the feed's own failure count, error, and scheduled retry
-    replacing the base entry's. The count is authoritative: the feed restored
-    it from the base entry and advanced it by this run's failure. A restored
+    source, now a failing entry, with the feed's own failure count, error,
+    and scheduled retry replacing any the base entry had. The count is
+    authoritative: the feed restored it from the base entry and advanced it
+    by this run's failure. A restored
     failing feed that was not due is a hold, not a failure. A plot this run
     did not produce keeps the base
     generation's, whose `feed_fetch_timestamp` states which feed state it
@@ -163,12 +192,12 @@ def _carry_forward(
         base_feed = base.feeds.get(feed_name)
         if base_feed is None or base_feed.source_identity != failure.source_identity:
             continue
-        feed_objects[feed_name] = base_feed.model_copy(
-            update={
-                "consecutive_failures": failure.consecutive_failures,
-                "last_error": failure.last_error,
-                "next_fetch_after": failure.next_fetch_after,
-            }
+        # Whatever the base entry's state, the feed is failing now.
+        feed_objects[feed_name] = FailingFeedObject(
+            **base_feed.model_dump(exclude=_REPLACED_ON_FAILURE),
+            consecutive_failures=failure.consecutive_failures,
+            last_error=failure.last_error,
+            next_fetch_after=failure.next_fetch_after,
         )
     plot_objects = dict(location.plots)
     for plot_name, base_plot in base.plots.items():
@@ -284,7 +313,16 @@ async def publish(
         if current is not None:
             pointer, current_version = current
             previous_generation_id = pointer.generation_id
-            current_manifest = await store.read_manifest(pointer.manifest_key)
+            match await store.read_manifest(pointer.manifest_key):
+                case SupersededManifest(header=header):
+                    # The cutover to a new schema carries nothing forward.
+                    logging.warning(
+                        f"[snapshot] Current generation {header.generation_id} has"
+                        f" superseded schema version {header.schema_version};"
+                        " assembling with no base generation"
+                    )
+                case read:
+                    current_manifest = read
 
         locations, objects = await _serialize(snapshot)
         manifest = Manifest(

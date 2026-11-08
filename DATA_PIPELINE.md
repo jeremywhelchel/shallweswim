@@ -133,22 +133,23 @@ derives from the manifest entry naming the same `source_identity`:
 
 - A feed the manifest does not describe, or describes from a different
   source, stays unfetched and fetches as a fresh feed does.
-- A successful entry (no failures) is due at its next fetch time, but never
+- A `fetched` entry is due at its next fetch time, but never
   later than the frame's fetch time plus the feed's current interval, so a
   changed interval takes effect on the next run rather than after the old one
   elapses. Due before the next run starts (now plus the cadence), it stays
   unfetched and fetches now; due later, it is **held**: it is not fetched, and
   the new manifest keeps its entry and its plots exactly as published. An
   entry with no next fetch time from a feed with no interval is held for good.
-- A failing entry restores as held failing (`HeldFailing`), with its failure
+- A `failing` entry restores as held failing (`HeldFailing`), with its failure
   count and last error, so its next failure climbs the retry ladder rather
   than restarting it. Its due time has no interval ceiling, because the ladder
   already caps it. Due
   before the next run starts, it fetches now; due later, it is **held** like a
-  successful entry that is not due: the run does not attempt it, and the new
+  fetched entry that is not due: the run does not attempt it, and the new
   manifest keeps its entry byte for byte.
 
-`--full-history` skips restoration, so every feed fetches.
+`--full-history` skips restoration, so every feed fetches. So does a current
+manifest an older schema version wrote ("What a manifest carries").
 
 Why: a fresh feed is always due, so without restoration a bounded run would
 refetch everything every ten minutes. With it each feed keeps its own
@@ -273,7 +274,7 @@ and unique across publishers starting in the same second.
 
 ### What a manifest carries
 
-A manifest has a `schema_version` (`SCHEMA_VERSION`, 1), the generation id,
+A manifest has a `schema_version` (`SCHEMA_VERSION`, 2), the generation id,
 `published_at`, the previous generation id, and one entry per location. A
 location entry has one `FeedObject` per served feed and one `PlotObject` per
 plot:
@@ -285,8 +286,8 @@ plot:
 | `fetch_timestamp` | when the served frame was fetched |
 | `next_fetch_after`, `expiration_seconds` | the feed's schedule, restored by the next run |
 | `record_count` | rows in the served frame |
-| `state` | `fetched` or `failing`, the discriminator restoration matches on, with the failure fields present only on a failing entry (pending: TODO.md, "Manifest feed state discriminator") |
-| `consecutive_failures`, `last_error` | the source's failure state |
+| `state` | `fetched` or `failing`, the discriminator restoration matches on |
+| `consecutive_failures`, `last_error` | on a `failing` entry only, and required there: the failed attempts since the last success (at least one) and the last failure's message |
 | `timezone` | the location's timezone |
 | `historical` | the historical feed's year diagnostics, when it is one |
 
@@ -295,6 +296,34 @@ A plot object carries its key, size, the feed it was drawn from, and the
 state the plot shows. The manager's plot job records that frame at submit
 time, so a plot drawn before the feed's latest refresh carries the older
 timestamp.
+
+A feed entry is a `fetched` entry when the feed's last attempt succeeded and a
+`failing` entry when it failed, serving the last good frame; the model is a
+discriminated union, so a fetched entry carrying failure fields, or an entry
+with no `state`, does not parse. A failed feed's carried entry becomes
+`failing` whatever the base entry was (see "Carry-forward").
+
+Every reader learns a manifest's version first, from the header fields every
+version carries (`schema_version`, `generation_id`, `published_at`), before
+the strict parse (`SnapshotStore.read_manifest`). A change to the manifest
+contract bumps `SCHEMA_VERSION` and is a cutover, not a migration: a manifest
+an older version wrote is superseded (`SupersededManifest`), and nothing
+reads its entries.
+
+- The job restores no schedule from it, so every feed fetches as on an empty
+  store, and publishes with no base generation, so nothing is carried forward;
+  each logs a WARNING. The new generation still names it as previous.
+- A web server treats a pointer naming it as no generation published: with
+  nothing loaded it has nothing to serve, at the severity of a missing
+  pointer, and over a loaded generation it keeps serving that one.
+- The sweep collects it by the same age rule as any generation, and it
+  protects none of its objects (see "Garbage collection and retention").
+
+A manifest a newer version wrote, or one that does not parse at all, is an
+error for every reader: the job's run fails, a web load fails, and the sweep
+blocks. A deployed build of an older version therefore cannot read what a
+newer one publishes; the cutover is one-way, and the first run of the new
+build replaces the current generation.
 
 ### Carry-forward
 
@@ -316,8 +345,9 @@ observed when it started:
   the hold record (`FeedHold.result`) snapshot building wrote.
 - A **failed** feed, one whose attempt this run failed with no frame in this
   process, keeps the base entry published for the same source: the object,
-  its fetch timestamp, and its record count stay, while the failure count,
-  last error, and next retry become the feed's own. The count is
+  its fetch timestamp, and its record count stay, while the entry becomes
+  `failing` and the failure count, last error, and next retry become the
+  feed's own. The count is
   authoritative, restored from the base entry and advanced by this run's
   failure. A transient provider failure never
   drops last-known-good data from a generation.
@@ -385,7 +415,8 @@ generation, or nothing has been published yet. If it names a new one, the
 instance reads that manifest and only the objects whose keys it does not
 already hold, `MAX_CONCURRENT_READS` (8) at a time, checks each against the
 size and key the manifest recorded, validates every frame through its feed
-model, rejects a manifest whose `schema_version` is not its own, builds the
+model, rejects a manifest a newer schema version wrote, treats one an older
+version wrote as no generation ("What a manifest carries"), builds the
 read-only per-location managers, and swaps in the new `Loaded` with one
 assignment, so a request running during the swap finishes on the generation it
 started with. A failed or timed-out check schedules the next one a full
@@ -637,9 +668,15 @@ publication and whatever publication's outcome:
 - A manifest the sweep cannot parse is retained, and because its references
   are then unknown, every object is kept. It will not parse on a later sweep
   either, so object deletion stays blocked until someone removes it; a
-  manifest a newer schema wrote is unparsable here, because the model forbids
-  extra fields. The sweep reports outcome `blocked` and logs at ERROR naming
-  the manifest.
+  manifest a newer schema version wrote is unparsable here too. The sweep
+  reports outcome `blocked` and logs at ERROR naming the manifest.
+- A manifest an older schema version wrote is superseded and does not block.
+  The sweep reads only its header, keeps or deletes it by the rules above,
+  and lets it protect none of its objects: those stay protected by
+  `OBJECT_SAFETY_AGE` and by every parsable retained manifest that
+  references them, including a current-version generation that reuses one,
+  so only objects nothing but superseded generations references become
+  collectable.
 - The sweep deletes nothing it did not list in the same run and never touches
   `archive/`.
 

@@ -7,6 +7,7 @@ in-memory object store rather than mocked out.
 
 import asyncio
 import datetime
+import json
 import logging
 import os
 from collections.abc import Iterator
@@ -40,10 +41,13 @@ from shallweswim.config import (
 from shallweswim.core import backfill, feed_state, feeds
 from shallweswim.core import manager as manager_module
 from shallweswim.core.manager import build_feeds
-from shallweswim.snapshot.load import load_current
+from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.model import (
+    SCHEMA_VERSION,
     CurrentPointer,
+    FailingFeedObject,
     FeedObject,
+    FetchedFeedObject,
     LocationManifest,
     Manifest,
 )
@@ -542,7 +546,7 @@ def test_publish_run_writes_one_generation_with_every_feed_and_plot(
     assert len(_archived_rows(store, CURRENTS_KEY, CURRENTS_UNIT)) == 24
 
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     assert loaded.pointer.generation_id.endswith("-shallweswim-capture-pub01")
     assert len(_published_keys(store, "published/manifests/")) == 1
     assert set(loaded.manifest.locations) == {"obs", "nyc"}
@@ -579,9 +583,9 @@ def _manifest_entry(
     *,
     next_fetch_after: datetime.datetime | None,
     source_identity: str | None = None,
-) -> FeedObject:
+) -> FetchedFeedObject:
     """A published entry for one feed, carrying only its schedule and source."""
-    return FeedObject(
+    return FetchedFeedObject(
         key="published/objects/sha256-0.parquet",
         size_bytes=1,
         source_identity=source_identity or feed.feed_config.citation_key,
@@ -595,8 +599,6 @@ def _manifest_entry(
         next_fetch_after=next_fetch_after,
         expiration_seconds=600.0,
         record_count=1,
-        consecutive_failures=0,
-        last_error=None,
         timezone="US/Eastern",
         historical=None,
     )
@@ -622,17 +624,21 @@ def _edit_published_feed(
     """Rewrite one feed entry of the published manifest the next run restores.
 
     The manifest object is replaced in place, under the key the current
-    pointer already names, so the next run reads the edited schedule.
+    pointer already names, so the next run reads the edited schedule. The
+    edited entry is validated again, so turning it failing takes
+    `state="failing"` with the failure fields.
     """
     pointer = CurrentPointer.model_validate_json(store._objects[CURRENT_KEY])
-    manifest = Manifest.model_validate_json(store._objects[pointer.manifest_key])
-    location_manifest = manifest.locations[location]
-    feed_objects = dict(location_manifest.feeds)
-    feed_objects[feed_name] = feed_objects[feed_name].model_copy(update=updates)
-    locations = dict(manifest.locations)
-    locations[location] = location_manifest.model_copy(update={"feeds": feed_objects})
+    payload = json.loads(store._objects[pointer.manifest_key])
+    entry = payload["locations"][location]["feeds"][feed_name]
+    entry.update(
+        {
+            field: value.isoformat() if isinstance(value, datetime.datetime) else value
+            for field, value in updates.items()
+        }
+    )
     store._objects[pointer.manifest_key] = (
-        manifest.model_copy(update={"locations": locations}).model_dump_json().encode()
+        Manifest.model_validate_json(json.dumps(payload)).model_dump_json().encode()
     )
 
 
@@ -681,6 +687,73 @@ def test_second_publish_run_holds_every_feed_and_changes_nothing(
     assert summary.new_count == 0
 
 
+def _downgrade_current_manifest_to_schema_v1(store: MemoryObjectStore) -> str:
+    """Rewrite the current manifest as schema version 1 wrote it, in place.
+
+    Its feed entries lose `state` and carry the failure fields unconditionally,
+    the shape the current model rejects. Returns the generation id.
+    """
+    pointer = CurrentPointer.model_validate_json(store._objects[CURRENT_KEY])
+    payload = json.loads(store._objects[pointer.manifest_key])
+    payload["schema_version"] = 1
+    for location in payload["locations"].values():
+        for entry in location["feeds"].values():
+            entry.pop("state")
+            entry.setdefault("consecutive_failures", 0)
+            entry.setdefault("last_error", None)
+    store._objects[pointer.manifest_key] = json.dumps(payload).encode()
+    return pointer.generation_id
+
+
+def test_a_superseded_current_manifest_restores_nothing_so_every_feed_fetches(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The schema cutover: an older version's generation is no base at all.
+
+    With the one-minute cadence every feed would be held by its restored
+    schedule; restoring nothing instead, the run fetches every feed as on an
+    empty store and publishes a generation of the current version.
+    """
+    coops_client, nwis_client, store = _install_publish_environment(
+        monkeypatch, [TEST_CONFIG_OBSERVATION_CURRENTS]
+    )
+    monkeypatch.setattr(update, "JOB_CADENCE", datetime.timedelta(minutes=1))
+    assert update.main([]) == 0
+    superseded_id = _downgrade_current_manifest_to_schema_v1(store)
+    calls_after_first = _provider_calls(coops_client, nwis_client)
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO):
+        assert update.main([]) == 0
+
+    # Every provider the first run on an empty store called is called again.
+    calls = _provider_calls(coops_client, nwis_client)
+    assert all(
+        after > before
+        for after, before in zip(calls, calls_after_first, strict=True)
+        if before > 0
+    )
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "superseded schema version 1" in record.getMessage()
+    ]
+    assert warnings
+    (publish_event,) = _publish_records(caplog)
+    assert publish_event.outcome == "success"
+    loaded = asyncio.run(load_current(SnapshotStore(store)))
+    assert isinstance(loaded, LoadedSnapshot)
+    assert loaded.manifest.schema_version == SCHEMA_VERSION
+    assert loaded.manifest.previous_generation_id == superseded_id
+    assert all(
+        isinstance(entry, FetchedFeedObject)
+        for entry in loaded.manifest.locations["obs"].feeds.values()
+    )
+    events = {record.feed: record for record in _freshness_records(caplog)}
+    assert {record.outcome for record in events.values()} == {"success"}
+
+
 def test_a_due_feed_fetches_while_the_rest_are_held(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -690,7 +763,7 @@ def test_a_due_feed_fetches_while_the_rest_are_held(
 
     assert update.main([]) == 0
     base = asyncio.run(load_current(SnapshotStore(store)))
-    assert base is not None
+    assert isinstance(base, LoadedSnapshot)
     calls_after_first = _provider_calls(coops_client, nwis_client)
     # Live temperature came due; the daily feeds did not.
     _edit_published_feed(
@@ -712,7 +785,7 @@ def test_a_due_feed_fetches_while_the_rest_are_held(
     assert nwis_client.currents_calls == calls_after_first[4] + 1
 
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     assert loaded.manifest.generation_id != base.manifest.generation_id
     held = loaded.manifest.locations["obs"].feeds[feeds.FeedName.HISTORIC_TEMPS]
     assert held == base.manifest.locations["obs"].feeds[feeds.FeedName.HISTORIC_TEMPS]
@@ -755,13 +828,14 @@ def test_a_restored_failing_feed_not_due_is_held(
         store,
         "obs",
         feeds.FeedName.HISTORIC_TEMPS,
+        state="failing",
         consecutive_failures=3,
         last_error="station returned no data",
         next_fetch_after=utc_now().replace(tzinfo=datetime.UTC)
         + datetime.timedelta(hours=1),
     )
     base = asyncio.run(load_current(SnapshotStore(store)))
-    assert base is not None
+    assert isinstance(base, LoadedSnapshot)
     calls_after_first = _provider_calls(coops_client, nwis_client)
     caplog.clear()
     with caplog.at_level(logging.INFO):
@@ -770,7 +844,7 @@ def test_a_restored_failing_feed_not_due_is_held(
     # The failing feed was not attempted.
     assert _provider_calls(coops_client, nwis_client)[3] == calls_after_first[3]
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     assert (
         loaded.manifest.locations["obs"].feeds[feeds.FeedName.HISTORIC_TEMPS]
         == base.manifest.locations["obs"].feeds[feeds.FeedName.HISTORIC_TEMPS]
@@ -808,13 +882,14 @@ def test_a_feed_the_cycle_never_reached_is_carried_and_unpublished(
         store,
         "obs",
         feeds.FeedName.LIVE_TEMPS,
+        state="failing",
         consecutive_failures=2,
         last_error="station returned no data",
         next_fetch_after=utc_now().replace(tzinfo=datetime.UTC)
         - datetime.timedelta(minutes=1),
     )
     base = asyncio.run(load_current(SnapshotStore(store)))
-    assert base is not None
+    assert isinstance(base, LoadedSnapshot)
     calls_after_first = _provider_calls(coops_client, nwis_client)
 
     async def broken_cycle(self: manager_module.LocationDataManager) -> None:
@@ -827,7 +902,7 @@ def test_a_feed_the_cycle_never_reached_is_carried_and_unpublished(
 
     assert _provider_calls(coops_client, nwis_client) == calls_after_first
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     for feed_name in feeds.FeedName:
         assert (
             loaded.manifest.locations["obs"].feeds[feed_name]
@@ -1103,7 +1178,7 @@ def test_publish_run_with_one_failing_feed_is_partial_and_still_publishes(
     assert summary.outcome == "partial"
     assert "3 of 4 feeds published; snapshot publish success" in summary.getMessage()
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     assert set(loaded.manifest.locations["obs"].feeds) == {
         feeds.FeedName.TIDES,
         feeds.FeedName.CURRENTS,
@@ -1145,7 +1220,7 @@ def test_publish_run_includes_a_location_whose_feeds_all_failed(
     assert exit_code == 0
     assert nwis_client.currents_calls == 1
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     assert set(loaded.manifest.locations) == {"obs", "nyc"}
     assert loaded.manifest.locations["nyc"].feeds == {}
     assert loaded.manifest.locations["nyc"].plots == {}
@@ -2057,7 +2132,7 @@ RUN_CLOCK_START = datetime.datetime(2026, 6, 1, 12, 0)
 def _published_entry(store: MemoryObjectStore, feed_name: feeds.FeedName) -> FeedObject:
     """The current generation's entry for one feed of location "obs"."""
     loaded = asyncio.run(load_current(SnapshotStore(store)))
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     return loaded.manifest.locations["obs"].feeds[feed_name]
 
 
@@ -2074,6 +2149,7 @@ def test_a_published_failing_entry_that_is_due_fails_again_up_the_ladder(
         store,
         "obs",
         feeds.FeedName.LIVE_TEMPS,
+        state="failing",
         consecutive_failures=2,
         last_error="station returned no data",
         next_fetch_after=(clock.run_start + datetime.timedelta(minutes=1)).replace(
@@ -2087,6 +2163,8 @@ def test_a_published_failing_entry_that_is_due_fails_again_up_the_ladder(
     assert update.main([]) == 0
 
     entry = _published_entry(store, feeds.FeedName.LIVE_TEMPS)
+    assert isinstance(base, FailingFeedObject)
+    assert isinstance(entry, FailingFeedObject)
     assert entry.consecutive_failures == base.consecutive_failures + 1
     assert entry.last_error == "still down"
     # The third failure's ladder step is five minutes, inside the interval.
@@ -2110,6 +2188,7 @@ def test_a_restored_failing_entry_that_succeeds_clears_its_failure(
         store,
         "obs",
         feeds.FeedName.LIVE_TEMPS,
+        state="failing",
         consecutive_failures=4,
         last_error="station returned no data",
         next_fetch_after=(clock.run_start + datetime.timedelta(minutes=5)).replace(
@@ -2123,8 +2202,7 @@ def test_a_restored_failing_entry_that_succeeds_clears_its_failure(
 
     assert coops_client.live_temperature_calls == calls_before + 1
     entry = _published_entry(store, feeds.FeedName.LIVE_TEMPS)
-    assert entry.consecutive_failures == 0
-    assert entry.last_error is None
+    assert isinstance(entry, FetchedFeedObject)
     assert entry.fetch_timestamp == clock.attempt_time().replace(tzinfo=datetime.UTC)
 
 
@@ -2164,4 +2242,6 @@ def test_a_long_interval_feed_that_keeps_failing_skips_runs_up_the_ladder(
         clock.next_run()
 
     assert attempted_runs == [1, 2, 3, 4, 5, 7, 10, 13]
-    assert _published_entry(store, feeds.FeedName.TIDES).consecutive_failures == 8
+    entry = _published_entry(store, feeds.FeedName.TIDES)
+    assert isinstance(entry, FailingFeedObject)
+    assert entry.consecutive_failures == 8

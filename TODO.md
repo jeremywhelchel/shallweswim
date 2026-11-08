@@ -347,17 +347,6 @@ Notes:
   if the current naming keeps causing confusion.
 - Remove defensive `hasattr` patterns and similar dynamic checks where typed
   interfaces or explicit protocols would make the boundary clearer.
-- Manifest feed state discriminator. `FeedObject` carries no state: a failing
-  entry is implied by `consecutive_failures > 0` plus nullable fields, and
-  `feed_state.restored_state` rebuilds the state from them, which the
-  ARCHITECTURE.md State standard says a persisted form should not require.
-  Add a `state` discriminator (DATA_PIPELINE.md, "What a manifest carries",
-  marks it pending). The manifest model forbids extra fields, so a reader
-  that predates the field cannot parse a manifest that has it, and the sweep
-  then blocks on it (`snapshot/gc.py` module docstring). Roll it out in two
-  phases: first deploy readers (web service and job) that accept the field as
-  optional and infer it when absent, and only after every reader runs that
-  build deploy the writer that emits it and bump `SCHEMA_VERSION`.
 - Plot retry within one run. `LocationDataManager._cycle` increments on every
   `update_once()`, and `update.serve_location` re-enters `update_once()` up to
   once per feed after a feed failure, so a plot job that failed can be

@@ -3,7 +3,7 @@
 A feed is always in exactly one of five states:
 
 - `Unfetched`: this process has never attempted a fetch, and it is due now.
-- `Held`: restored from a successful manifest entry, not yet due, and holding
+- `Held`: restored from a fetched manifest entry, not yet due, and holding
   no frame in this process; the published generation keeps serving its frame.
 - `HeldFailing`: restored from a failing manifest entry and not attempted in
   this process; it keeps the restored failure count so the ladder climbs
@@ -27,7 +27,7 @@ Lifecycle", and DATA_PIPELINE.md, "Schedule restoration".
 import dataclasses
 import datetime
 import enum
-from typing import Protocol, assert_never
+from typing import Literal, Protocol, assert_never
 
 import pandas as pd
 
@@ -122,8 +122,11 @@ class Failing:
 type FeedState = Unfetched | Held | HeldFailing | Fetched | Failing
 
 
-class ScheduleEntry(Protocol):
-    """What restoration reads from a published feed entry (`FeedObject`)."""
+class FetchedEntry(Protocol):
+    """What restoration reads from a fetched published entry (`FetchedFeedObject`)."""
+
+    @property
+    def state(self) -> Literal["fetched"]: ...
 
     @property
     def source_identity(self) -> str: ...
@@ -134,11 +137,28 @@ class ScheduleEntry(Protocol):
     @property
     def next_fetch_after(self) -> datetime.datetime | None: ...
 
+
+class FailingEntry(Protocol):
+    """What restoration reads from a failing published entry (`FailingFeedObject`)."""
+
+    @property
+    def state(self) -> Literal["failing"]: ...
+
+    @property
+    def source_identity(self) -> str: ...
+
+    @property
+    def next_fetch_after(self) -> datetime.datetime | None: ...
+
     @property
     def consecutive_failures(self) -> int: ...
 
     @property
-    def last_error(self) -> str | None: ...
+    def last_error(self) -> str: ...
+
+
+# A published feed entry, discriminated by its `state` as the manifest is.
+type ScheduleEntry = FetchedEntry | FailingEntry
 
 
 def retry_delay(
@@ -321,13 +341,14 @@ def restored_state(
 ) -> FeedState:
     """Return the state a fresh feed adopts from its published manifest entry.
 
-    A failing entry restores as `HeldFailing` with its failure count and
-    error, so the next failure climbs the ladder rather than restarting it, and its due time has no
-    interval ceiling: the ladder already caps it. One due before the next run
-    starts is due now. A successful entry is held until its due time, which is
+    The entry's `state` decides. A failing entry restores as `HeldFailing`
+    with its failure count and error, so the next failure climbs the ladder
+    rather than restarting it, and its due time has no interval ceiling: the
+    ladder already caps it. One due before the next run starts is due now. A
+    fetched entry is held until its due time, which is
     never later than its fetch time plus the feed's current interval, so a
     changed interval takes effect on the next run; one due before the next run
-    starts is unfetched, so it fetches. A successful entry that names no due
+    starts is unfetched, so it fetches. A fetched entry that names no due
     time from a feed with no interval never refreshes.
 
     Args:
@@ -347,21 +368,25 @@ def restored_state(
     next_fetch_after = (
         None if entry.next_fetch_after is None else _naive_utc(entry.next_fetch_after)
     )
-    if entry.consecutive_failures > 0:
-        due_at = now if next_fetch_after is None else next_fetch_after
-        if due_at <= next_run:
-            due_at = min(due_at, now)
-        return HeldFailing(
-            failures=entry.consecutive_failures,
-            error=entry.last_error or "",
-            due_at=due_at,
-        )
-    candidates = [] if next_fetch_after is None else [next_fetch_after]
-    if interval is not None:
-        candidates.append(_naive_utc(entry.fetch_timestamp) + interval)
-    if not candidates:
-        return Held(due_at=None)
-    due_at = min(candidates)
-    if due_at <= next_run:
-        return Unfetched()
-    return Held(due_at=due_at)
+    match entry.state:
+        case "failing":
+            due_at = now if next_fetch_after is None else next_fetch_after
+            if due_at <= next_run:
+                due_at = min(due_at, now)
+            return HeldFailing(
+                failures=entry.consecutive_failures,
+                error=entry.last_error,
+                due_at=due_at,
+            )
+        case "fetched":
+            candidates = [] if next_fetch_after is None else [next_fetch_after]
+            if interval is not None:
+                candidates.append(_naive_utc(entry.fetch_timestamp) + interval)
+            if not candidates:
+                return Held(due_at=None)
+            due_at = min(candidates)
+            if due_at <= next_run:
+                return Unfetched()
+            return Held(due_at=due_at)
+        case _:
+            assert_never(entry)

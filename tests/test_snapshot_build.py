@@ -9,8 +9,12 @@ from shallweswim.archive.store import MemoryObjectStore
 from shallweswim.clients.base import StationUnavailableError
 from shallweswim.core import feed_state, feeds
 from shallweswim.snapshot.build import build_location_snapshot
-from shallweswim.snapshot.load import load_current
-from shallweswim.snapshot.model import Snapshot
+from shallweswim.snapshot.load import LoadedSnapshot, load_current
+from shallweswim.snapshot.model import (
+    FailingFeedMetadata,
+    FetchedFeedMetadata,
+    Snapshot,
+)
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.store import SnapshotStore
 from tests.snapshot_fixtures import FETCHED, fresh_manager, seeded_manager
@@ -48,14 +52,14 @@ def test_builder_captures_every_feed_and_plot() -> None:
         assert metadata.expiration_seconds == feed.status.expiration_seconds
 
     tides_metadata = snapshot.feeds[feeds.FeedName.TIDES].metadata
+    assert isinstance(tides_metadata, FailingFeedMetadata)
     assert tides_metadata.consecutive_failures == 2
     assert tides_metadata.last_error == "station 1234567 returned no data"
     assert tides_metadata.next_fetch_after == (
         FETCHED + datetime.timedelta(minutes=2)
     ).replace(tzinfo=datetime.UTC)
     live_metadata = snapshot.feeds[feeds.FeedName.LIVE_TEMPS].metadata
-    assert live_metadata.consecutive_failures == 0
-    assert live_metadata.last_error is None
+    assert isinstance(live_metadata, FetchedFeedMetadata)
     assert live_metadata.next_fetch_after == (
         FETCHED + datetime.timedelta(minutes=10)
     ).replace(tzinfo=datetime.UTC)
@@ -268,7 +272,7 @@ async def test_built_snapshot_publishes_and_loads_equivalently() -> None:
     loaded = await load_current(store)
 
     assert result.outcome == "success"
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     for feed_name in feeds.FeedName:
         pd.testing.assert_frame_equal(
             manager.get_feed_values(feed_name),

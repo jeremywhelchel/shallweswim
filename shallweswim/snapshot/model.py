@@ -5,12 +5,18 @@ strictly and unknown fields are rejected, so a manifest written by one version
 of the publisher cannot be silently misread by another. The in-memory models
 hold the same metadata next to the frames and plot bytes they describe, before
 serialization on publish and after deserialization on load.
+
+A feed entry carries its own `state` discriminator, `fetched` or `failing`,
+and only a failing entry has the failure fields, so restoring a feed's state
+from it is a match on the variant. `SCHEMA_VERSION` names this contract; a
+manifest an older version wrote is a `SupersededManifest` (see
+`store.SnapshotStore.read_manifest`).
 """
 
 import dataclasses
 import datetime
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 import pandas as pd
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -19,7 +25,7 @@ from shallweswim.api_types import HistoricalTempStatus
 from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import FeedName, PlotName
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # A run id becomes a manifest key segment, so it is limited to characters that
 # every object store accepts verbatim.
@@ -53,8 +59,8 @@ class _ManifestModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class FeedMetadata(_ManifestModel):
-    """Per-feed serving state that lives in the manifest rather than an object."""
+class _FeedMetadataFields(_ManifestModel):
+    """The per-feed serving state every entry carries, whatever its state."""
 
     source_identity: str = Field(..., description="The feed's citation_key")
     fetch_timestamp: AwareDatetime = Field(
@@ -67,12 +73,6 @@ class FeedMetadata(_ManifestModel):
         ..., description="Configured refresh cadence in seconds, if any"
     )
     record_count: int = Field(..., ge=0, description="Rows in the served frame")
-    consecutive_failures: int = Field(
-        ..., ge=0, description="Failed fetch attempts since the last success"
-    )
-    last_error: str | None = Field(
-        ..., description="Sanitized message of the last failed attempt, if any"
-    )
     timezone: str = Field(
         ..., description="IANA zone name of the naive station-local time index"
     )
@@ -85,11 +85,47 @@ class FeedMetadata(_ManifestModel):
     )
 
 
-class FeedObject(FeedMetadata):
-    """One served feed frame: its content-addressed object plus metadata."""
+class FetchedFeedMetadata(_FeedMetadataFields):
+    """A feed whose last attempt succeeded: it carries no failure fields."""
+
+    state: Literal["fetched"] = "fetched"
+
+
+class FailingFeedMetadata(_FeedMetadataFields):
+    """A feed whose last attempts failed; the served frame is its last good one."""
+
+    state: Literal["failing"] = "failing"
+    consecutive_failures: int = Field(
+        ..., ge=1, description="Failed fetch attempts since the last success"
+    )
+    last_error: str = Field(
+        ..., description="Sanitized message of the last failed attempt"
+    )
+
+
+# Per-feed serving state that lives in the manifest rather than an object,
+# discriminated by `state`.
+type FeedMetadata = FetchedFeedMetadata | FailingFeedMetadata
+
+
+class _StoredObjectFields(_ManifestModel):
+    """The content-addressed object a feed entry serves its frame from."""
 
     key: str = Field(..., description="Content-addressed Parquet object key")
     size_bytes: int = Field(..., ge=0, description="Object size in bytes")
+
+
+class FetchedFeedObject(FetchedFeedMetadata, _StoredObjectFields):
+    """One served feed frame of a fetched feed: its object plus metadata."""
+
+
+class FailingFeedObject(FailingFeedMetadata, _StoredObjectFields):
+    """One served feed frame of a failing feed: its object plus metadata."""
+
+
+# One served feed frame, discriminated by `state`: a failing entry carries the
+# failure fields and a fetched entry cannot.
+type FeedObject = FetchedFeedObject | FailingFeedObject
 
 
 class PlotObject(_ManifestModel):
@@ -106,7 +142,10 @@ class PlotObject(_ManifestModel):
 class LocationManifest(_ManifestModel):
     """Every published feed and plot of one location."""
 
-    feeds: dict[FeedName, FeedObject]
+    feeds: dict[
+        FeedName,
+        Annotated[FetchedFeedObject | FailingFeedObject, Field(discriminator="state")],
+    ]
     plots: dict[PlotName, PlotObject]
 
 
@@ -125,6 +164,32 @@ class CurrentPointer(_ManifestModel):
 
     manifest_key: str
     generation_id: str
+
+
+class ManifestHeader(BaseModel):
+    """The fields every schema version of a manifest carries.
+
+    It ignores everything else, so it parses a manifest of any version and a
+    reader can learn the version before committing to the full model.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    schema_version: int = Field(..., ge=1)
+    generation_id: str
+    published_at: AwareDatetime
+
+
+@dataclasses.dataclass(frozen=True)
+class SupersededManifest:
+    """A manifest an older schema version wrote, which this code does not read.
+
+    The upgrade to a new schema version is a cutover: such a manifest is
+    superseded, never migrated. The job publishes as if no generation existed,
+    the web serves nothing from it, and the sweep collects it by its age.
+    """
+
+    header: ManifestHeader
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,7 +237,7 @@ class FeedFailure:
 
     source_identity: str
     consecutive_failures: int
-    last_error: str | None
+    last_error: str
     next_fetch_after: datetime.datetime | None
 
 

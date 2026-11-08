@@ -10,8 +10,16 @@ import pytest
 
 from shallweswim.archive.store import MemoryObjectStore
 from shallweswim.core.feeds import FeedName, PlotName
-from shallweswim.snapshot.load import load_current
-from shallweswim.snapshot.model import SCHEMA_VERSION, CurrentPointer, Snapshot
+from shallweswim.snapshot.load import LoadedSnapshot, load_current
+from shallweswim.snapshot.model import (
+    SCHEMA_VERSION,
+    CurrentPointer,
+    FailingFeedObject,
+    FetchedFeedObject,
+    Manifest,
+    Snapshot,
+    SupersededManifest,
+)
 from shallweswim.snapshot.publish import PublishResult, publish
 from shallweswim.snapshot.store import CURRENT_KEY, SnapshotStore, manifest_key
 from tests.snapshot_fixtures import (
@@ -21,6 +29,7 @@ from tests.snapshot_fixtures import (
     feed_failure,
     feed_hold,
     sample_snapshot,
+    schema_v1_manifest,
 )
 
 NOW = datetime.datetime(2026, 9, 13, 15, 0, 0, tzinfo=datetime.UTC)
@@ -92,7 +101,7 @@ async def test_first_publish_writes_every_object_and_promotes(caplog) -> None:
         generation_id=result.generation_id,
     )
     manifest = await store.read_manifest(current[0].manifest_key)
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert manifest.schema_version == SCHEMA_VERSION
     assert manifest.published_at == NOW
     assert manifest.previous_generation_id is None
@@ -154,10 +163,10 @@ async def test_changed_frame_writes_one_object_and_reuses_the_rest() -> None:
         before[key] == objects._objects[key] for key in before if key != CURRENT_KEY
     )
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert manifest.previous_generation_id == first.generation_id
     previous = await store.read_manifest(manifest_key(first.generation_id))
-    assert previous is not None
+    assert isinstance(previous, Manifest)
     changed = {
         name
         for name, feed in manifest.locations["nyc"].feeds.items()
@@ -274,7 +283,7 @@ async def test_generation_ids_differ_within_one_second() -> None:
     assert first.generation_id == "20260913T150000Z-run-a"
     assert second.generation_id == "20260913T150000Z-run-b"
     manifest = await store.read_manifest(manifest_key(second.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert manifest.previous_generation_id == first.generation_id
 
 
@@ -290,7 +299,7 @@ async def test_missing_current_manifest_still_publishes() -> None:
     assert result.outcome == "success"
     assert result.objects_written == 0
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert manifest.previous_generation_id == first.generation_id
 
 
@@ -303,7 +312,7 @@ async def test_load_current_restores_frames_and_plots() -> None:
 
     loaded = await load_current(store)
 
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     assert loaded.pointer.generation_id == result.generation_id
     assert loaded.manifest.generation_id == result.generation_id
     location = snapshot.locations["nyc"]
@@ -323,7 +332,7 @@ async def test_load_current_rejects_objects_that_differ_from_the_manifest() -> N
     store = SnapshotStore(objects)
     await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
     loaded = await load_current(store)
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     plot_key = loaded.manifest.locations["nyc"].plots[PlotName.LIVE_TEMPS].key
 
     objects._objects[plot_key] = b"<svg>tampered</svg>"
@@ -355,7 +364,7 @@ async def test_failed_feed_carries_the_base_entry_forward(caplog) -> None:
     store = SnapshotStore(objects)
     first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
     base = await store.read_manifest(manifest_key(first.generation_id))
-    assert base is not None
+    assert isinstance(base, Manifest)
     before = dict(objects._objects)
 
     failing = sample_snapshot(
@@ -374,15 +383,16 @@ async def test_failed_feed_carries_the_base_entry_forward(caplog) -> None:
     assert result.objects_reused == SAMPLE_OBJECT_COUNT - 2
     assert set(objects._objects) - set(before) == {manifest_key(result.generation_id)}
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     base_feed = base.locations["nyc"].feeds[FeedName.LIVE_TEMPS]
     carried = manifest.locations["nyc"].feeds[FeedName.LIVE_TEMPS]
-    assert carried == base_feed.model_copy(
-        update={
-            "consecutive_failures": 2,
-            "last_error": "boom",
-            "next_fetch_after": RETRY_AT,
-        }
+    # The fetched base entry becomes a failing one with this run's failure.
+    assert isinstance(base_feed, FetchedFeedObject)
+    assert carried == FailingFeedObject(
+        **base_feed.model_dump(exclude={"state", "next_fetch_after"}),
+        consecutive_failures=2,
+        last_error="boom",
+        next_fetch_after=RETRY_AT,
     )
     assert carried.key == base_feed.key
     assert carried.size_bytes == base_feed.size_bytes
@@ -392,7 +402,7 @@ async def test_failed_feed_carries_the_base_entry_forward(caplog) -> None:
     assert manifest.locations["nyc"].plots == base.locations["nyc"].plots
 
     loaded = await load_current(store)
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     pd.testing.assert_frame_equal(
         loaded.frames["nyc"][FeedName.LIVE_TEMPS],
         sample_snapshot().locations["nyc"].feeds[FeedName.LIVE_TEMPS].frame,
@@ -451,8 +461,9 @@ async def test_the_carried_entry_takes_the_feeds_own_failure_count() -> None:
 
     assert result.outcome == "success"
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     carried = manifest.locations["nyc"].feeds[FeedName.LIVE_TEMPS]
+    assert isinstance(carried, FailingFeedObject)
     assert carried.consecutive_failures == 3
     assert carried.last_error == "still failing"
     assert carried.next_fetch_after is None
@@ -498,7 +509,7 @@ async def test_nothing_is_carried_when_the_base_lacks_the_feed(caplog) -> None:
     assert first.outcome == "success"
     assert result.outcome == "unchanged"
     manifest = await store.read_manifest(manifest_key(first.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert FeedName.LIVE_TEMPS not in manifest.locations["nyc"].feeds
     assert PlotName.LIVE_TEMPS not in manifest.locations["nyc"].plots
     live = _freshness(caplog)[FeedName.LIVE_TEMPS]
@@ -526,7 +537,7 @@ async def test_nothing_is_carried_when_the_source_identity_differs() -> None:
     )
 
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert FeedName.LIVE_TEMPS not in manifest.locations["nyc"].feeds
 
 
@@ -556,7 +567,7 @@ async def test_feeds_and_locations_no_longer_configured_are_dropped() -> None:
     )
 
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert set(manifest.locations) == {"nyc"}
     assert set(manifest.locations["nyc"].feeds) == {FeedName.TIDES, FeedName.CURRENTS}
     # Every base plot was drawn from a feed that is no longer published, and a
@@ -569,7 +580,7 @@ async def test_a_plot_this_run_did_not_produce_is_copied_from_the_base() -> None
     store = SnapshotStore(MemoryObjectStore())
     first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
     base = await store.read_manifest(manifest_key(first.generation_id))
-    assert base is not None
+    assert isinstance(base, Manifest)
 
     # Every feed refreshed, but one plot did not complete in time.
     refetched = FETCHED_AT + datetime.timedelta(minutes=10)
@@ -589,7 +600,7 @@ async def test_a_plot_this_run_did_not_produce_is_copied_from_the_base() -> None
     assert result.outcome == "success"
     assert result.objects_written == 0
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     # The feed the plot was drawn from is still published, so the plot is too.
     assert set(manifest.locations["nyc"].plots) == set(PlotName)
     carried = manifest.locations["nyc"].plots[PlotName.LIVE_TEMPS]
@@ -607,7 +618,7 @@ async def test_a_plot_is_carried_only_while_its_feed_is_published() -> None:
     store = SnapshotStore(MemoryObjectStore())
     first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
     base = await store.read_manifest(manifest_key(first.generation_id))
-    assert base is not None
+    assert isinstance(base, Manifest)
 
     # live_temps fails and is carried forward, so its plot comes with it;
     # historic_temps is no longer configured, so both of its plots are dropped.
@@ -629,7 +640,7 @@ async def test_a_plot_is_carried_only_while_its_feed_is_published() -> None:
     )
 
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert set(manifest.locations["nyc"].feeds) == {
         FeedName.LIVE_TEMPS,
         FeedName.TIDES,
@@ -675,7 +686,7 @@ async def test_held_feed_keeps_its_base_entry_and_plots_exactly(caplog) -> None:
     store = SnapshotStore(objects)
     first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
     base = await store.read_manifest(manifest_key(first.generation_id))
-    assert base is not None
+    assert isinstance(base, Manifest)
 
     # live_temps was not due this run; every other feed refetched.
     held = sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
@@ -685,7 +696,7 @@ async def test_held_feed_keeps_its_base_entry_and_plots_exactly(caplog) -> None:
     # Nothing about the held feed changed, so the generation is identical.
     assert result.outcome == "unchanged"
     manifest = await store.read_manifest(manifest_key(first.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert (
         manifest.locations["nyc"].feeds[FeedName.LIVE_TEMPS]
         == (base.locations["nyc"].feeds[FeedName.LIVE_TEMPS])
@@ -761,7 +772,7 @@ async def test_a_held_feed_whose_source_identity_differs_is_not_carried() -> Non
     )
 
     manifest = await store.read_manifest(manifest_key(result.generation_id))
-    assert manifest is not None
+    assert isinstance(manifest, Manifest)
     assert FeedName.LIVE_TEMPS not in manifest.locations["nyc"].feeds
     assert PlotName.LIVE_TEMPS not in manifest.locations["nyc"].plots
 
@@ -790,3 +801,38 @@ async def test_carried_feed_within_its_interval_is_carried_not_stale(caplog) -> 
     assert live.outcome == "carried"
     assert live.levelno == logging.WARNING
     assert live.age_seconds == 600
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_current_generation_is_no_base(caplog) -> None:
+    """The schema cutover carries nothing forward from an older version."""
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    superseded_key = manifest_key("gen-v1")
+    await objects.compare_and_swap(
+        superseded_key,
+        expected_version=None,
+        data=schema_v1_manifest("gen-v1", NOW, ["published/objects/sha256-0.parquet"]),
+    )
+    await store.promote(
+        CurrentPointer(manifest_key=superseded_key, generation_id="gen-v1"), None
+    )
+    assert isinstance(await load_current(store), SupersededManifest)
+
+    snapshot = sample_snapshot(
+        failures={FeedName.LIVE_TEMPS: feed_failure(FeedName.LIVE_TEMPS)}
+    )
+    with caplog.at_level(logging.INFO):
+        result = await publish(store, snapshot, run_id="run-2", now=LATER)
+
+    assert result.outcome == "success"
+    manifest = await store.read_manifest(manifest_key(result.generation_id))
+    assert isinstance(manifest, Manifest)
+    assert manifest.previous_generation_id == "gen-v1"
+    # The failed feed has no base entry to carry, so it is absent.
+    assert FeedName.LIVE_TEMPS not in manifest.locations["nyc"].feeds
+    assert any(
+        record.levelno == logging.WARNING
+        and "superseded schema version 1" in record.getMessage()
+        for record in caplog.records
+    )

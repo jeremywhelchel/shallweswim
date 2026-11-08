@@ -21,7 +21,11 @@ from shallweswim.core.feed_state import (
     retry_delay,
     run_result,
 )
-from shallweswim.snapshot.model import FeedObject
+from shallweswim.snapshot.model import (
+    FailingFeedObject,
+    FeedObject,
+    FetchedFeedObject,
+)
 
 NOW = datetime.datetime(2026, 6, 1, 12, 0)
 MINUTE = datetime.timedelta(minutes=1)
@@ -183,31 +187,44 @@ def test_is_due(state: FeedState, due: bool) -> None:
     assert is_due(state, NOW) is due
 
 
+def _aware(instant: datetime.datetime) -> datetime.datetime:
+    return instant.replace(tzinfo=datetime.UTC)
+
+
 def _entry(
     *,
     fetched_at: datetime.datetime,
     next_fetch_after: datetime.datetime | None,
-    consecutive_failures: int = 0,
-    last_error: str | None = None,
     source_identity: str = SOURCE,
-) -> FeedObject:
-    """A published entry; times are given as naive UTC and stored aware."""
-
-    def aware(instant: datetime.datetime) -> datetime.datetime:
-        return instant.replace(tzinfo=datetime.UTC)
-
-    return FeedObject(
+) -> FetchedFeedObject:
+    """A fetched published entry; times are given as naive UTC and stored aware."""
+    return FetchedFeedObject(
         key="published/objects/sha256-0.parquet",
         size_bytes=1,
         source_identity=source_identity,
-        fetch_timestamp=aware(fetched_at),
-        next_fetch_after=None if next_fetch_after is None else aware(next_fetch_after),
+        fetch_timestamp=_aware(fetched_at),
+        next_fetch_after=None if next_fetch_after is None else _aware(next_fetch_after),
         expiration_seconds=600.0,
         record_count=1,
-        consecutive_failures=consecutive_failures,
-        last_error=last_error,
         timezone="US/Eastern",
         historical=None,
+    )
+
+
+def _failing_entry(
+    *,
+    fetched_at: datetime.datetime,
+    next_fetch_after: datetime.datetime | None,
+    consecutive_failures: int,
+    last_error: str,
+) -> FailingFeedObject:
+    """A failing published entry; times are given as naive UTC and stored aware."""
+    return FailingFeedObject(
+        **_entry(fetched_at=fetched_at, next_fetch_after=next_fetch_after).model_dump(
+            exclude={"state"}
+        ),
+        consecutive_failures=consecutive_failures,
+        last_error=last_error,
     )
 
 
@@ -270,7 +287,7 @@ def _entry(
         ),
         # Failing entries keep their count and error.
         pytest.param(
-            _entry(
+            _failing_entry(
                 fetched_at=NOW - DAY,
                 next_fetch_after=NOW + 20 * MINUTE,
                 consecutive_failures=5,
@@ -281,7 +298,7 @@ def _entry(
             id="failing-not-due",
         ),
         pytest.param(
-            _entry(
+            _failing_entry(
                 fetched_at=NOW - 2 * DAY,
                 next_fetch_after=NOW + 20 * MINUTE,
                 consecutive_failures=5,
@@ -293,7 +310,7 @@ def _entry(
             id="failing-no-ceiling",
         ),
         pytest.param(
-            _entry(
+            _failing_entry(
                 fetched_at=NOW - DAY,
                 next_fetch_after=NOW + 5 * MINUTE,
                 consecutive_failures=3,
@@ -305,7 +322,7 @@ def _entry(
             id="failing-due-before-next-run",
         ),
         pytest.param(
-            _entry(
+            _failing_entry(
                 fetched_at=NOW - DAY,
                 next_fetch_after=NOW - 5 * MINUTE,
                 consecutive_failures=3,
@@ -316,15 +333,15 @@ def _entry(
             id="failing-overdue",
         ),
         pytest.param(
-            _entry(
+            _failing_entry(
                 fetched_at=NOW - DAY,
                 next_fetch_after=None,
                 consecutive_failures=2,
-                last_error=None,
+                last_error="station returned no data",
             ),
             DAY,
-            HeldFailing(2, "", NOW),
-            id="failing-without-due-time-or-error",
+            HeldFailing(2, "station returned no data", NOW),
+            id="failing-without-due-time",
         ),
     ],
 )
@@ -346,7 +363,7 @@ def test_restored_state(
 
 def test_a_restored_failure_climbs_the_ladder_on_the_next_failure() -> None:
     """The count survives the process boundary, so retries back off."""
-    entry = _entry(
+    entry = _failing_entry(
         fetched_at=NOW - DAY,
         next_fetch_after=NOW - MINUTE,
         consecutive_failures=4,

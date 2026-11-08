@@ -5,6 +5,11 @@ a previously loaded generation names byte-identical content: the decoded frame
 or plot bytes are reused and the object is never read again. Only the keys a
 load has not seen are fetched, with bounded concurrency, and every fetched
 object is checked against the size and key the manifest recorded.
+
+A pointer naming a manifest an older schema version wrote loads nothing: the
+load returns the `SupersededManifest` instead of a generation, and the caller
+treats it as nothing to serve yet, as it treats a store with no pointer, until
+the job publishes a generation of this version.
 """
 
 import asyncio
@@ -15,11 +20,11 @@ import pandas as pd
 
 from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.snapshot.model import (
-    SCHEMA_VERSION,
     CurrentPointer,
     FeedObject,
     Manifest,
     PlotObject,
+    SupersededManifest,
 )
 from shallweswim.snapshot.serialize import parquet_to_frame
 from shallweswim.snapshot.store import SnapshotStore, object_key
@@ -113,7 +118,7 @@ async def read_pointer(store: SnapshotStore) -> CurrentPointer | None:
 
 async def load_current(
     store: SnapshotStore, previous: LoadedSnapshot | None = None
-) -> LoadedSnapshot | None:
+) -> LoadedSnapshot | SupersededManifest | None:
     """Load the generation the current pointer names.
 
     This is `read_pointer` followed by `load_generation`, for callers that do
@@ -127,7 +132,9 @@ async def load_current(
     Returns:
         None if no generation is published; `previous` itself, unchanged, when
         the current pointer still names the generation `previous` holds, which
-        callers detect by identity; otherwise the newly loaded generation.
+        callers detect by identity; the `SupersededManifest` when an older
+        schema version wrote the current one; otherwise the newly loaded
+        generation.
 
     Raises:
         ValueError: As `load_generation` does.
@@ -144,7 +151,7 @@ async def load_generation(
     store: SnapshotStore,
     pointer: CurrentPointer,
     previous: LoadedSnapshot | None = None,
-) -> LoadedSnapshot:
+) -> LoadedSnapshot | SupersededManifest:
     """Load the generation `pointer` names.
 
     Args:
@@ -154,21 +161,21 @@ async def load_generation(
             reused by key rather than read again.
 
     Returns:
-        The loaded generation. `objects_read` counts the objects this load
-        read, which is fewer than the manifest names when `previous` held some.
+        The loaded generation, whose `objects_read` counts the objects this
+        load read, fewer than the manifest names when `previous` held some; or
+        the `SupersededManifest`, reading no object, when an older schema
+        version wrote the manifest.
 
     Raises:
-        ValueError: If the manifest is missing, has a schema version this code
-            does not read, or references an object that is missing or differs
-            from what it recorded.
+        ValueError: If the manifest is missing, does not parse (including one
+            a newer schema version wrote), or references an object that is
+            missing or differs from what it recorded.
     """
     manifest = await store.read_manifest(pointer.manifest_key)
     if manifest is None:
         raise ValueError(f"Snapshot manifest missing: {pointer.manifest_key}")
-    if manifest.schema_version != SCHEMA_VERSION:
-        raise ValueError(
-            f"Snapshot schema version {manifest.schema_version} is not {SCHEMA_VERSION}"
-        )
+    if isinstance(manifest, SupersededManifest):
+        return manifest
 
     held_frames = _held_frames(previous)
     held_plots = _held_plots(previous)

@@ -915,10 +915,10 @@ The transitions are pure functions that take the clock as a parameter:
 - `is_due(state, now)`: whether `update()` attempts a fetch.
 - `restored_state(entry, ...)`: the state a fresh feed adopts from its
   published manifest entry before a bounded run (DATA_PIPELINE.md, "Schedule
-  restoration"). A failing entry restores as `HeldFailing` with its count and
-  error but no frame, whose frame stays in the store; a successful entry
-  restores as `Held` until it is due, or `Unfetched` when it is due before
-  the next run.
+  restoration"), matching on the entry's `state` discriminator. A `failing`
+  entry restores as `HeldFailing` with its count and error but no frame,
+  whose frame stays in the store; a `fetched` entry restores as `Held` until
+  it is due, or `Unfetched` when it is due before the next run.
 
 `Feed.update()` runs the transitions, and `Feed.restore(state)` is the only
 way code outside the feed sets its state. `run_result(state, now)` is the

@@ -1,5 +1,8 @@
 """Snapshot store semantics over the conditional object stores."""
 
+import datetime
+import json
+
 import pytest
 
 from shallweswim.archive.store import (
@@ -8,13 +11,20 @@ from shallweswim.archive.store import (
     ObjectStore,
     VersionConflictError,
 )
-from shallweswim.snapshot.model import CurrentPointer
+from shallweswim.snapshot.model import (
+    SCHEMA_VERSION,
+    CurrentPointer,
+    ManifestHeader,
+    SupersededManifest,
+)
 from shallweswim.snapshot.store import (
     CURRENT_KEY,
     PromotionConflictError,
     SnapshotStore,
+    manifest_key,
     object_key,
 )
+from tests.snapshot_fixtures import schema_v1_manifest
 
 
 def _object_store(kind: str, tmp_path) -> ObjectStore:
@@ -73,3 +83,52 @@ async def test_manifest_reads_absent_as_none_and_writes_once() -> None:
     assert await store.read_object(key) == data
     with pytest.raises(VersionConflictError):
         await store.write_manifest(manifest)
+
+
+@pytest.mark.asyncio
+async def test_a_manifest_an_older_schema_wrote_reads_as_superseded() -> None:
+    """Its version is read from the header before the strict model rejects it."""
+    published_at = datetime.datetime(2026, 9, 13, 14, 5, 9, tzinfo=datetime.UTC)
+    memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
+    key = manifest_key("gen-v1")
+    await memory.compare_and_swap(
+        key,
+        expected_version=None,
+        data=schema_v1_manifest("gen-v1", published_at, [object_key(b"x", "svg")]),
+    )
+
+    assert await store.read_manifest(key) == SupersededManifest(
+        header=ManifestHeader(
+            schema_version=1, generation_id="gen-v1", published_at=published_at
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "match"),
+    [
+        pytest.param(
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION + 1,
+                    "generation_id": "gen-next",
+                    "published_at": "2026-09-13T14:05:09Z",
+                }
+            ).encode(),
+            "newer than",
+            id="newer-schema",
+        ),
+        pytest.param(b"{not json", "Invalid JSON", id="garbage"),
+        pytest.param(b'{"generation_id": "g"}', "schema_version", id="no-version"),
+    ],
+)
+async def test_a_manifest_this_code_cannot_read_raises(data: bytes, match: str) -> None:
+    memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
+    key = manifest_key("gen-x")
+    await memory.compare_and_swap(key, expected_version=None, data=data)
+
+    with pytest.raises(ValueError, match=match):
+        await store.read_manifest(key)

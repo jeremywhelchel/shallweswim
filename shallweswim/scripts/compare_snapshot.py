@@ -44,7 +44,7 @@ from shallweswim.core.manager import LocationDataManager
 from shallweswim.core.serving import LocationServing
 from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.manager import SnapshotLocationManager
-from shallweswim.snapshot.model import LocationManifest
+from shallweswim.snapshot.model import LocationManifest, SupersededManifest
 from shallweswim.snapshot.store import SNAPSHOT_READ_BUCKET_ENV_VAR, SnapshotStore
 from shallweswim.types import DataSourceType
 
@@ -675,6 +675,12 @@ async def _run(
     loaded = await load_current(store)
     if loaded is None:
         logging.error(f"No published generation in {bucket}")
+        return 1
+    if isinstance(loaded, SupersededManifest):
+        logging.error(
+            f"Current generation in {bucket} has superseded schema version"
+            f" {loaded.header.schema_version}"
+        )
         return 1
     loaded_at = datetime.datetime.now(datetime.UTC)
     comparisons = [

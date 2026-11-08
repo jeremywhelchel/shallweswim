@@ -7,6 +7,7 @@ pins one of the contract's safety rules.
 """
 
 import datetime
+import json
 import logging
 
 import pytest
@@ -21,7 +22,7 @@ from shallweswim.snapshot.gc import (
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
-    FeedObject,
+    FetchedFeedObject,
     LocationManifest,
     Manifest,
 )
@@ -31,6 +32,7 @@ from shallweswim.snapshot.store import (
     SnapshotStore,
     manifest_key,
 )
+from tests.snapshot_fixtures import schema_v1_manifest
 
 NOW = datetime.datetime(2026, 9, 14, 12, 0, 0, tzinfo=datetime.UTC)
 
@@ -44,9 +46,9 @@ def _object_key(name: str) -> str:
     return f"{OBJECTS_PREFIX}/sha256-{name}.parquet"
 
 
-def _feed_object(key: str) -> FeedObject:
+def _feed_object(key: str) -> FetchedFeedObject:
     """A manifest entry naming one object; only its key matters here."""
-    return FeedObject(
+    return FetchedFeedObject(
         key=key,
         size_bytes=1,
         source_identity="coops:live_temps:8518750",
@@ -54,8 +56,6 @@ def _feed_object(key: str) -> FeedObject:
         next_fetch_after=None,
         expiration_seconds=None,
         record_count=1,
-        consecutive_failures=0,
-        last_error=None,
         timezone="US/Eastern",
         historical=None,
     )
@@ -366,3 +366,106 @@ async def test_a_store_failure_logs_one_failed_event_and_does_not_raise(
     assert event.levelno == logging.ERROR
     assert event.outcome == "failed"
     assert event.record_count == 0
+
+
+async def _write_v1_generation(
+    memory: MemoryObjectStore,
+    generation_id: str,
+    published_at: datetime.datetime,
+    keys: list[str],
+) -> str:
+    """Write a manifest as schema version 1 wrote it, without promoting it."""
+    key = manifest_key(generation_id)
+    await memory.compare_and_swap(
+        key,
+        expected_version=None,
+        data=schema_v1_manifest(generation_id, published_at, keys),
+    )
+    return key
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_manifest_is_collected_by_age_and_protects_nothing() -> None:
+    """An older schema's generation never blocks, and its objects are not kept.
+
+    A current generation that reuses one of its objects still keeps it; an
+    object only a superseded generation names is swept like any unreferenced
+    one, inside the window or not, but never inside the safety age.
+    """
+    memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
+    reused, superseded_only, too_young = (
+        _object_key("reused"),
+        _object_key("superseded-only"),
+        _object_key("too-young"),
+    )
+    for key in (reused, superseded_only):
+        await _write_object(store, memory, key, created_at=SWEEPABLE)
+    await _write_object(store, memory, too_young, created_at=RECENTLY)
+    expired = await _write_v1_generation(
+        memory, "gen-v1-expired", LONG_AGO, [reused, superseded_only, too_young]
+    )
+    recent = await _write_v1_generation(
+        memory, "gen-v1-recent", RECENTLY, [superseded_only]
+    )
+    current = await _write_generation(store, "gen-current", NOW, [reused], promote=True)
+
+    result = await collect_generations(store, now=NOW)
+
+    assert result.outcome == "success"
+    assert result.manifests_deleted == 1
+    assert expired not in memory._objects
+    # Inside the window it is kept like any generation, but protects nothing.
+    assert recent in memory._objects
+    assert current in memory._objects
+    assert _keys(memory, OBJECTS_PREFIX) == sorted([reused, too_young])
+
+
+@pytest.mark.asyncio
+async def test_a_current_superseded_manifest_is_kept_but_protects_nothing() -> None:
+    """The pointer still names it until the job publishes this version."""
+    memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
+    served = _object_key("served")
+    await _write_object(store, memory, served, created_at=SWEEPABLE)
+    stale_current = await _write_v1_generation(memory, "gen-v1", LONG_AGO, [served])
+    await store.promote(
+        CurrentPointer(manifest_key=stale_current, generation_id="gen-v1"), None
+    )
+
+    result = await collect_generations(store, now=NOW)
+
+    assert result.outcome == "success"
+    assert result.manifests_deleted == 0
+    assert stale_current in memory._objects
+    assert served not in memory._objects
+
+
+@pytest.mark.asyncio
+async def test_a_newer_schema_manifest_still_blocks_beside_a_superseded_one() -> None:
+    """A newer build's generation has unknown references, so nothing is swept."""
+    memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
+    orphan = _object_key("orphan")
+    await _write_object(store, memory, orphan, created_at=SWEEPABLE)
+    superseded = await _write_v1_generation(memory, "gen-v1", LONG_AGO, [orphan])
+    newer = manifest_key("gen-next")
+    await memory.compare_and_swap(
+        newer,
+        expected_version=None,
+        data=json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION + 1,
+                "generation_id": "gen-next",
+                "published_at": NOW.isoformat(),
+            }
+        ).encode(),
+    )
+
+    result = await collect_generations(store, now=NOW)
+
+    assert result.outcome == "blocked"
+    assert result.reason is not None and newer in result.reason
+    assert superseded not in memory._objects
+    assert newer in memory._objects
+    assert orphan in memory._objects

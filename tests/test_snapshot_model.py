@@ -11,7 +11,8 @@ from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
-    FeedObject,
+    FailingFeedObject,
+    FetchedFeedObject,
     LocationManifest,
     Manifest,
     PlotObject,
@@ -31,7 +32,7 @@ def _manifest() -> Manifest:
         locations={
             "nyc": LocationManifest(
                 feeds={
-                    FeedName.HISTORIC_TEMPS: FeedObject(
+                    FeedName.HISTORIC_TEMPS: FailingFeedObject(
                         key="published/objects/sha256-ab.parquet",
                         size_bytes=1234,
                         source_identity="coops:temperature:8518750",
@@ -74,6 +75,82 @@ def test_manifest_json_round_trip_is_exact() -> None:
     assert feed.fetch_timestamp.tzinfo is not None
     assert feed.historical is not None
     assert feed.historical.failed_years == {2026: "timeout"}
+
+
+def _fetched_entry() -> FetchedFeedObject:
+    return FetchedFeedObject(
+        key="published/objects/sha256-ef.parquet",
+        size_bytes=10,
+        source_identity="coops:tides:8518750",
+        fetch_timestamp=PUBLISHED_AT,
+        next_fetch_after=None,
+        expiration_seconds=86400.0,
+        record_count=4,
+        timezone="US/Eastern",
+        historical=None,
+    )
+
+
+def test_feed_entries_round_trip_as_their_own_state() -> None:
+    manifest = _manifest()
+    feeds = dict(manifest.locations["nyc"].feeds)
+    feeds[FeedName.TIDES] = _fetched_entry()
+    manifest = manifest.model_copy(
+        update={
+            "locations": {
+                "nyc": manifest.locations["nyc"].model_copy(update={"feeds": feeds})
+            }
+        }
+    )
+    payload = json.loads(manifest.model_dump_json())
+    stored = payload["locations"]["nyc"]["feeds"]
+
+    assert stored["tides"]["state"] == "fetched"
+    assert "consecutive_failures" not in stored["tides"]
+    assert "last_error" not in stored["tides"]
+    assert stored["historic_temps"]["state"] == "failing"
+    restored = Manifest.model_validate_json(json.dumps(payload))
+    assert restored == manifest
+    assert isinstance(
+        restored.locations["nyc"].feeds[FeedName.TIDES], FetchedFeedObject
+    )
+    failing = restored.locations["nyc"].feeds[FeedName.HISTORIC_TEMPS]
+    assert isinstance(failing, FailingFeedObject)
+    assert failing.consecutive_failures == 1
+    assert failing.last_error == "Station unavailable"
+
+
+@pytest.mark.parametrize(
+    ("update", "match"),
+    [
+        # A fetched entry cannot carry failure fields.
+        ({"state": "fetched"}, "consecutive_failures"),
+        # A failing entry needs both, with at least one failure.
+        ({"last_error": None}, "last_error"),
+        ({"consecutive_failures": 0}, "consecutive_failures"),
+        # No state, as an older schema version wrote it, or an unknown one.
+        ({"state": None}, "state"),
+        ({"state": "held"}, "state"),
+    ],
+)
+def test_feed_entry_state_is_enforced(update: dict[str, object], match: str) -> None:
+    payload = json.loads(_manifest().model_dump_json())
+    entry = payload["locations"]["nyc"]["feeds"]["historic_temps"]
+    for field, value in update.items():
+        if field == "state" and value is None:
+            del entry["state"]
+        else:
+            entry[field] = value
+
+    with pytest.raises(ValidationError, match=match):
+        Manifest.model_validate_json(json.dumps(payload))
+
+
+def test_fetched_entry_rejects_failure_fields() -> None:
+    with pytest.raises(ValidationError, match="consecutive_failures"):
+        FetchedFeedObject.model_validate(
+            {**_fetched_entry().model_dump(), "consecutive_failures": 1}
+        )
 
 
 def test_current_pointer_json_round_trip() -> None:

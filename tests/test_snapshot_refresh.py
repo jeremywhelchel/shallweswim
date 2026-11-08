@@ -26,6 +26,7 @@ from shallweswim.archive.store import MemoryObjectStore, StoredObject
 from shallweswim.core import manager as manager_module
 from shallweswim.core.feeds import FeedName
 from shallweswim.snapshot import refresh as refresh_module
+from shallweswim.snapshot.model import CurrentPointer
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.refresh import Empty, Loaded, SnapshotState
 from shallweswim.snapshot.store import (
@@ -35,7 +36,11 @@ from shallweswim.snapshot.store import (
     SnapshotStore,
 )
 from shallweswim.web import app
-from tests.snapshot_fixtures import SAMPLE_OBJECT_COUNT, sample_snapshot
+from tests.snapshot_fixtures import (
+    SAMPLE_OBJECT_COUNT,
+    sample_snapshot,
+    schema_v1_manifest,
+)
 
 NOW = datetime.datetime(2026, 6, 1, 12, 30, tzinfo=datetime.UTC)
 LATER = NOW + datetime.timedelta(minutes=10)
@@ -446,6 +451,68 @@ async def test_startup_reads_the_empty_severity_from_app_state(
             r for r in caplog.records if "no generation published" in r.getMessage()
         ]
         assert record.levelno == expected
+
+
+async def _promote_schema_v1(objects: CountingObjectStore, generation_id: str) -> None:
+    """Write a manifest as schema version 1 wrote it and point current at it."""
+    key = f"{MANIFESTS_PREFIX}/{generation_id}.json"
+    await objects.compare_and_swap(
+        key,
+        expected_version=None,
+        data=schema_v1_manifest(generation_id, NOW, [f"{OBJECTS_PREFIX}/old.parquet"]),
+    )
+    store = SnapshotStore(objects)
+    current = await store.read_current()
+    await store.promote(
+        CurrentPointer(manifest_key=key, generation_id=generation_id),
+        None if current is None else current[1],
+    )
+
+
+@pytest.mark.asyncio
+async def test_startup_on_a_superseded_generation_has_nothing_to_serve(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An older schema's generation is no generation, as an empty store is."""
+    objects = CountingObjectStore()
+    await _promote_schema_v1(objects, "gen-v1")
+    state = SnapshotState(SnapshotStore(objects))
+
+    with caplog.at_level(logging.DEBUG):
+        await state.initial_load()
+
+    assert state.serving == Empty()
+    assert objects.object_reads() == []
+    (record,) = [r for r in caplog.records if r.name == "root"]
+    assert record.levelno == logging.ERROR
+    assert "superseded schema version 1" in record.getMessage()
+    assert "nothing to serve" in record.getMessage()
+    assert _snapshot_events(caplog) == []
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await state.initial_load(empty_severity=logging.INFO)
+    (record,) = caplog.records
+    assert record.levelno == logging.INFO
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_pointer_over_a_loaded_generation_keeps_serving_it(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    objects = CountingObjectStore()
+    state = await _published_state(objects)
+    loaded = state.serving
+    await _promote_schema_v1(objects, "gen-v1")
+
+    clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
+    with caplog.at_level(logging.DEBUG):
+        await state.check_and_refresh()
+
+    assert state.serving is loaded
+    (record,) = caplog.records
+    assert record.levelno == logging.WARNING
+    assert f"still serving generation {state.generation_id}" in record.getMessage()
 
 
 @pytest.mark.asyncio

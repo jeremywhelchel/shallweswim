@@ -5,6 +5,7 @@ and the columns each Pandera model requires.
 """
 
 import datetime
+import json
 import math
 from concurrent.futures import ProcessPoolExecutor
 from typing import Literal
@@ -21,8 +22,8 @@ from shallweswim.core.manager import LocationDataManager
 from shallweswim.snapshot.model import (
     FeedFailure,
     FeedHold,
-    FeedMetadata,
     FeedSnapshot,
+    FetchedFeedMetadata,
     LocationSnapshot,
     PlotSnapshot,
     Snapshot,
@@ -150,7 +151,7 @@ def feed_failure(
     *,
     source_identity: str | None = None,
     consecutive_failures: int = 1,
-    last_error: str | None = "station 8518750 returned no data",
+    last_error: str = "station 8518750 returned no data",
     next_fetch_after: datetime.datetime | None = RETRY_AT,
 ) -> FeedFailure:
     """What one run learned about a configured feed that produced no data."""
@@ -180,15 +181,13 @@ def feed_metadata(
     frame: pd.DataFrame,
     *,
     fetch_timestamp: datetime.datetime = FETCHED_AT,
-) -> FeedMetadata:
-    return FeedMetadata(
+) -> FetchedFeedMetadata:
+    return FetchedFeedMetadata(
         source_identity=f"coops:{feed_name}:8518750",
         fetch_timestamp=fetch_timestamp,
         next_fetch_after=fetch_timestamp + datetime.timedelta(minutes=10),
         expiration_seconds=600.0,
         record_count=len(frame),
-        consecutive_failures=0,
-        last_error=None,
         timezone="US/Eastern",
         historical=None,
     )
@@ -263,3 +262,40 @@ def sample_snapshot(
 
 
 SAMPLE_OBJECT_COUNT = len(FRAMES) + 3
+
+
+def schema_v1_manifest(
+    generation_id: str,
+    published_at: datetime.datetime,
+    object_keys: list[str],
+) -> bytes:
+    """A manifest as schema version 1 wrote it, one feed entry per object key.
+
+    Its feed entries carry no `state` and always carry the failure fields, so
+    the current model rejects it; readers must treat it as superseded.
+    """
+    feeds_json = {
+        name.value: {
+            "key": key,
+            "size_bytes": 1,
+            "source_identity": f"coops:{name.value}:8518750",
+            "fetch_timestamp": published_at.isoformat(),
+            "next_fetch_after": None,
+            "expiration_seconds": 600.0,
+            "record_count": 1,
+            "consecutive_failures": 0,
+            "last_error": None,
+            "timezone": "US/Eastern",
+            "historical": None,
+        }
+        for name, key in zip(FeedName, object_keys, strict=False)
+    }
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "generation_id": generation_id,
+            "published_at": published_at.isoformat(),
+            "previous_generation_id": None,
+            "locations": {"nyc": {"feeds": feeds_json, "plots": {}}},
+        }
+    ).encode()

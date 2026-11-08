@@ -27,7 +27,7 @@ from shallweswim.scripts.compare_snapshot import (
     format_report,
     is_configured,
 )
-from shallweswim.snapshot.load import load_current
+from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.manager import SnapshotLocationManager
 from shallweswim.snapshot.model import FeedSnapshot, Snapshot
 from shallweswim.snapshot.publish import publish
@@ -65,7 +65,7 @@ async def _bundle(snapshot: Snapshot) -> SnapshotLocationManager:
     result = await publish(store, snapshot, run_id="run-1", now=LOADED_AT)
     assert result.outcome == "success"
     loaded = await load_current(store)
-    assert loaded is not None
+    assert isinstance(loaded, LoadedSnapshot)
     return SnapshotLocationManager(
         TEST_CONFIG_FULL,
         loaded.manifest.locations["nyc"],

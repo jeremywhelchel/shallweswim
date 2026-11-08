@@ -241,10 +241,13 @@ It refuses to run unless `SHALLWESWIM_ARCHIVE_BUCKET`, `CLOUDSDK_CORE_PROJECT`,
 and `CLOUDSDK_RUN_REGION` are set, and each deploy step fails if the bucket or
 region substitution reaches Cloud Build empty. With `--build-only` it builds
 and pushes the image and deploys nothing (the `_DEPLOY` substitution at `0`),
-needs no bucket, and prints the image tag to deploy. The build runs as
-`shallweswim-ci`, passed with `--service-account`; the project, region, and
-bucket reach the manifests as substitutions, and the image tag is the build
-id. A build that changes the manifest schema version deploys by the procedure
+needs no bucket, and prints the image tag to deploy. With `--deploy-job TAG`
+or `--deploy-service TAG` it builds nothing and deploys only the job or only
+the service on the existing image `TAG` (`_DEPLOY` at `job` or `service`,
+`_IMAGE_TAG` at `TAG`), from the manifests in the checkout it submits. The
+build runs as `shallweswim-ci`, passed with `--service-account`; the project,
+region, and bucket reach the manifests as substitutions, and the image tag is
+the build id, or `TAG` in the two deploy-only modes. A build that changes the manifest schema version deploys by the procedure
 in [Deploying a manifest schema change](#deploying-a-manifest-schema-change)
 instead.
 
@@ -480,10 +483,18 @@ Cloud Build deploys the service first, and a new revision reads the current
 generation as superseded, loads nothing, and fails its
 `/api/healthy?startup` probe; the build stops there, the job keeps its old
 image, and nothing ever publishes the new version. The job therefore goes
-first, by hand:
+first, in separate steps.
+
+Every deploy step goes through Cloud Build as `shallweswim-ci`, so the
+operator identity needs only to submit builds and execute the job. Pausing
+the schedule needs a Cloud Scheduler role the operator may lack; without it,
+step 1 skips the pause and step 3's job deploy is timed to start right after
+a scheduled run completes. Runs are every ten minutes and take under a
+minute, and promotion is CAS-guarded, so a straggling old run cannot
+overwrite a new generation.
 
 1. Record what rollback would need: the job's current image and the service's
-   serving revision, and pause the schedule.
+   serving revision, and pause the schedule if the operator can.
 
    ```bash
    gcloud run jobs describe shallweswim-capture --region="$CLOUDSDK_RUN_REGION" \
@@ -500,30 +511,22 @@ first, by hand:
    and exit successfully without touching the service or the job. The
    build's log is not streamed in this mode (follow it at the URL gcloud
    prints); the image tag is the build id, and the script prints it on its
-   last line as the `IMAGE_TAG=` assignment the next steps substitute into
-   the manifests, so set it from that line.
+   last line as the `IMAGE_TAG=` assignment the next steps deploy, so set it
+   from that line.
 
    ```bash
    ./infra/build_and_deploy.sh --build-only
    IMAGE_TAG=BUILD_ID
    ```
 
-3. Replace the job from `capture-job.yaml` on the new image and run it once.
-   `substitute` performs the same substitution as the deploy steps in
-   `cloudbuild.yaml`, so the job and, in step 4, the service match what any
-   deploy of this image would produce.
+3. Deploy the job from `capture-job.yaml` on the new image and run it once.
+   `--deploy-job` submits the same Cloud Build config with only the job's
+   deploy step selected and the build skipped, so the job matches what any
+   deploy of this image would produce. If the schedule is not paused, start
+   this right after a scheduled run completes.
 
    ```bash
-   substitute() {
-     sed -e "s|\${IMAGE_TAG}|$IMAGE_TAG|g" \
-         -e "s|\${SHALLWESWIM_ARCHIVE_BUCKET}|$SHALLWESWIM_ARCHIVE_BUCKET|g" \
-         -e "s|\${PROJECT_ID}|$CLOUDSDK_CORE_PROJECT|g" \
-         -e "s|\${REGION}|$CLOUDSDK_RUN_REGION|g" \
-         "infra/$1.yaml" > "infra/$1-substituted.yaml"
-   }
-   substitute capture-job
-   gcloud run jobs replace infra/capture-job-substituted.yaml \
-     --region="$CLOUDSDK_RUN_REGION"
+   ./infra/build_and_deploy.sh --deploy-job "$IMAGE_TAG"
    gcloud run jobs execute shallweswim-capture --region="$CLOUDSDK_RUN_REGION" --wait
    ```
 
@@ -536,21 +539,19 @@ first, by hand:
    the sweep reports `deferred` and keeps every object, and the old revision
    keeps serving; fix the cause and run the job again.
 
-4. Replace the service from `service.yaml` on the same validated image at
+4. Deploy the service from `service.yaml` on the same validated image at
    once. From promotion until the new revision is ready, the old revision
    cannot load the new generation, so its cold starts fail; keep this gap
    short.
 
    ```bash
-   substitute service
-   gcloud run services replace infra/service-substituted.yaml \
-     --region="$CLOUDSDK_RUN_REGION"
+   ./infra/build_and_deploy.sh --deploy-service "$IMAGE_TAG"
    ```
 
    Confirm `/api/healthy` answers 200 at the service URL and `/api/status`
    reports the new `generation_id`. The service and job now match the
-   manifests exactly as after any deploy; resume the schedule and watch the
-   next scheduled run.
+   manifests exactly as after any deploy; resume the schedule if step 1
+   paused it, and watch the next scheduled run.
 
    ```bash
    gcloud scheduler jobs resume shallweswim-capture-hourly \
@@ -570,8 +571,9 @@ change: an older build cannot parse the new manifests, and the sweep that
 followed the promotion deleted objects that only older generations referenced
 once they were past the safety age, so repointing `published/current.json` at
 the previous manifest can name missing objects. Rolling back requires, with
-the schedule paused: the job back on the recorded image (`gcloud run jobs
-update --image`); `published/current.json` and every manifest under
+the schedule paused or the steps timed after a scheduled run: the job back on
+the recorded image's tag (`./infra/build_and_deploy.sh --deploy-job TAG`, from
+a checkout of that build); `published/current.json` and every manifest under
 `published/manifests/` deleted, since the older build's sweep blocks on a
 manifest it cannot parse and `archive/` is untouched by this; one job
 execution, which publishes from an empty store; and then traffic routed to

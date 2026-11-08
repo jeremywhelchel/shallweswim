@@ -10,17 +10,46 @@ if [ ! -f infra/cloudbuild.yaml ]; then
   exit 1
 fi
 
-# --build-only builds and pushes the image but deploys neither the service
-# nor the job (cloudbuild.yaml's _DEPLOY substitution), for a manifest schema
-# change, which deploys the job first by hand (infra/README.md, "Deploying a
-# manifest schema change").
-build_only=0
-for arg in "$@"; do
-  case "$arg" in
-    --build-only) build_only=1 ;;
+# With no argument the build deploys the service and then the job. The other
+# modes serve a manifest schema change, which deploys the job before the
+# service (infra/README.md, "Deploying a manifest schema change"):
+#   --build-only          build and push the image, deploy nothing, and print
+#                         the image tag (cloudbuild.yaml's _DEPLOY at "0").
+#   --deploy-job TAG      deploy only the capture job on the existing image
+#                         TAG, building nothing (_DEPLOY "job", _IMAGE_TAG).
+#   --deploy-service TAG  deploy only the service on the existing image TAG,
+#                         building nothing (_DEPLOY "service", _IMAGE_TAG).
+# The three modes are mutually exclusive.
+usage="Usage: ./infra/build_and_deploy.sh [--build-only | --deploy-job TAG | --deploy-service TAG]"
+mode=all
+image_tag=""
+set_mode() {
+  if [ "$mode" != all ]; then
+    echo "ERROR: --build-only, --deploy-job, and --deploy-service are mutually exclusive." >&2
+    echo "$usage" >&2
+    exit 1
+  fi
+  mode=$1
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --build-only)
+      set_mode build-only
+      shift
+      ;;
+    --deploy-job | --deploy-service)
+      set_mode "${1#--deploy-}"
+      if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#--}" != "$2" ]; then
+        echo "ERROR: $1 requires an image tag." >&2
+        echo "$usage" >&2
+        exit 1
+      fi
+      image_tag=$2
+      shift 2
+      ;;
     *)
-      echo "ERROR: unknown argument: $arg" >&2
-      echo "Usage: ./infra/build_and_deploy.sh [--build-only]" >&2
+      echo "ERROR: unknown argument: $1" >&2
+      echo "$usage" >&2
       exit 1
       ;;
   esac
@@ -31,7 +60,7 @@ done
 # build runs as the deploy identity, shallweswim-ci, in that project. Only the
 # deploy steps read the bucket, so a build-only run does not require it.
 required_vars=(CLOUDSDK_CORE_PROJECT CLOUDSDK_RUN_REGION)
-if [ "$build_only" -eq 0 ]; then
+if [ "$mode" != build-only ]; then
   required_vars=(SHALLWESWIM_ARCHIVE_BUCKET "${required_vars[@]}")
 fi
 for required in "${required_vars[@]}"; do
@@ -48,11 +77,18 @@ submit=(
   --service-account="projects/$CLOUDSDK_CORE_PROJECT/serviceAccounts/shallweswim-ci@$CLOUDSDK_CORE_PROJECT.iam.gserviceaccount.com"
 )
 
-if [ "$build_only" -eq 0 ]; then
-  "${submit[@]}" \
-    --substitutions=_ARCHIVE_BUCKET="$SHALLWESWIM_ARCHIVE_BUCKET",_REGION="$CLOUDSDK_RUN_REGION"
-  exit 0
-fi
+case "$mode" in
+  all)
+    "${submit[@]}" \
+      --substitutions=_ARCHIVE_BUCKET="$SHALLWESWIM_ARCHIVE_BUCKET",_REGION="$CLOUDSDK_RUN_REGION"
+    exit 0
+    ;;
+  job | service)
+    "${submit[@]}" \
+      --substitutions=_DEPLOY="$mode",_IMAGE_TAG="$image_tag",_ARCHIVE_BUCKET="$SHALLWESWIM_ARCHIVE_BUCKET",_REGION="$CLOUDSDK_RUN_REGION"
+    exit 0
+    ;;
+esac
 
 # With the log stream suppressed, stdout carries only the finished build's
 # id, which is the image tag; gcloud still prints the build's log URL on

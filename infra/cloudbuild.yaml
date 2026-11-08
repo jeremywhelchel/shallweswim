@@ -15,12 +15,19 @@ substitutions:
   # repository never hard-codes a bucket name; build_and_deploy.sh supplies it
   # from SHALLWESWIM_ARCHIVE_BUCKET and both deploy steps fail if it is empty.
   _ARCHIVE_BUCKET: ""
-  # Exactly "1" runs the two deploy steps; anything else makes the build push
-  # the image and stop, both deploy steps exiting successfully without
-  # touching the service or the job. build_and_deploy.sh --build-only passes
-  # "0" for a manifest schema change (infra/README.md, "Deploying a manifest
-  # schema change"); the default keeps every other build deploying.
+  # Selects the deploy steps: "1" runs both, "job" only the capture job step,
+  # "service" only the service step, and anything else neither; a step not
+  # selected logs that it is skipped and exits successfully without touching
+  # its resource. build_and_deploy.sh --build-only passes "0", and
+  # --deploy-job and --deploy-service pass "job" and "service", for a manifest
+  # schema change (infra/README.md, "Deploying a manifest schema change"); the
+  # default keeps every other build deploying both.
   _DEPLOY: "1"
+  # An existing image tag to deploy instead of building. Empty by default, so
+  # the build pushes a new image tagged with the build id and deploys that;
+  # non-empty makes the build step skip building and the deploy steps use
+  # this tag. build_and_deploy.sh --deploy-job and --deploy-service set it.
+  _IMAGE_TAG: ""
 
 # The build runs as the deploy identity, shallweswim-ci in the target project;
 # build_and_deploy.sh passes it with --service-account, derived from
@@ -33,6 +40,10 @@ steps:
     args:
       - -c
       - |
+        if [ -n "${_IMAGE_TAG}" ]; then
+          echo "Reusing existing image ${_IMAGE_NAME}:${_IMAGE_TAG}; build skipped."
+          exit 0
+        fi
         docker buildx create --name builder --driver docker-container --use
         docker buildx build \
           --platform linux/amd64 \
@@ -51,8 +62,10 @@ steps:
       - -c
       - |
         set -euo pipefail
-        if [ "${_DEPLOY}" != "1" ]; then
-          echo "Build only (_DEPLOY=${_DEPLOY}): image ${_IMAGE_NAME}:${BUILD_ID} pushed; service deploy skipped."
+        tag="${_IMAGE_TAG}"
+        [ -n "$$tag" ] || tag="${BUILD_ID}"
+        if [ "${_DEPLOY}" != "1" ] && [ "${_DEPLOY}" != "service" ]; then
+          echo "Service deploy skipped (_DEPLOY=${_DEPLOY}); image ${_IMAGE_NAME}:$$tag."
           exit 0
         fi
         if [ -z "${_ARCHIVE_BUCKET}" ] || [ -z "${_REGION}" ]; then
@@ -61,7 +74,7 @@ steps:
           echo "environment (see .env.example) and deploy with ./infra/build_and_deploy.sh." >&2
           exit 1
         fi
-        sed -e "s|\$${IMAGE_TAG}|${BUILD_ID}|g" \
+        sed -e "s|\$${IMAGE_TAG}|$$tag|g" \
             -e "s|\$${SHALLWESWIM_ARCHIVE_BUCKET}|${_ARCHIVE_BUCKET}|g" \
             -e "s|\$${PROJECT_ID}|${PROJECT_ID}|g" \
             -e "s|\$${REGION}|${_REGION}|g" \
@@ -77,8 +90,10 @@ steps:
       - -c
       - |
         set -euo pipefail
-        if [ "${_DEPLOY}" != "1" ]; then
-          echo "Build only (_DEPLOY=${_DEPLOY}): image ${_IMAGE_NAME}:${BUILD_ID} pushed; capture job deploy skipped."
+        tag="${_IMAGE_TAG}"
+        [ -n "$$tag" ] || tag="${BUILD_ID}"
+        if [ "${_DEPLOY}" != "1" ] && [ "${_DEPLOY}" != "job" ]; then
+          echo "Capture job deploy skipped (_DEPLOY=${_DEPLOY}); image ${_IMAGE_NAME}:$$tag."
           exit 0
         fi
         if [ -z "${_ARCHIVE_BUCKET}" ] || [ -z "${_REGION}" ]; then
@@ -87,7 +102,7 @@ steps:
           echo "environment (see .env.example) and deploy with ./infra/build_and_deploy.sh." >&2
           exit 1
         fi
-        sed -e "s|\$${IMAGE_TAG}|${BUILD_ID}|g" \
+        sed -e "s|\$${IMAGE_TAG}|$$tag|g" \
             -e "s|\$${SHALLWESWIM_ARCHIVE_BUCKET}|${_ARCHIVE_BUCKET}|g" \
             -e "s|\$${PROJECT_ID}|${PROJECT_ID}|g" \
             -e "s|\$${REGION}|${_REGION}|g" \

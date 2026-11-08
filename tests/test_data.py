@@ -526,6 +526,35 @@ def test_prepare_current_prediction_frame_handles_all_slack_data() -> None:
     assert result.range is None
 
 
+def test_current_prediction_row_without_velocity_is_absent() -> None:
+    """A NaN velocity means no prediction at that instant, not slack.
+
+    A multi-station mean yields NaN where every station lacks the instant.
+    """
+    index = pd.DatetimeIndex(
+        [
+            datetime.datetime(2025, 4, 22, 18, 0, 0),
+            datetime.datetime(2025, 4, 22, 19, 0, 0),
+            datetime.datetime(2025, 4, 22, 20, 0, 0),
+        ]
+    )
+    currents = pd.DataFrame({"velocity": [1.0, float("nan"), -1.0]}, index=index)
+    frame = queries.prepare_current_prediction_frame(currents)
+    config = create_test_location_config()
+
+    assert (
+        queries.predict_flow_from_precomputed_frame(
+            frame, config, datetime.datetime(2025, 4, 22, 19, 30, 0)
+        )
+        is None
+    )
+    flooding = queries.predict_flow_from_precomputed_frame(
+        frame, config, datetime.datetime(2025, 4, 22, 18, 0, 0)
+    )
+    assert flooding is not None
+    assert flooding.phase == CurrentPhase.FLOOD
+
+
 @pytest.mark.parametrize(
     ("velocities", "expected_phase", "expected_direction"),
     [

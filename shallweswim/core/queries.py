@@ -378,7 +378,9 @@ def prepare_current_prediction_frame(currents_data: pd.DataFrame) -> pd.DataFram
         left_velocity = float(df.iloc[left_position]["v"])
         right_velocity = float(df.iloc[right_position]["v"])
         velocity_delta = right_velocity - left_velocity
-        if velocity_delta == 0:
+        # A NaN velocity is a missing prediction, so there is no crossing to
+        # interpolate across it.
+        if np.isnan(velocity_delta) or velocity_delta == 0:
             return None
 
         zero_fraction = -left_velocity / velocity_delta
@@ -502,6 +504,8 @@ def _phase_for_current(
     Below the slack threshold the phase looks ahead to the next non-slack
     direction, whatever the sign of the row's own small velocity. At or above
     the threshold the velocity is non-zero, so the row's direction is set.
+    The caller has already excluded a row whose velocity is NaN, which has no
+    magnitude to compare and no direction.
     """
     if magnitude < SLACK_MAGNITUDE_THRESHOLD_KNOTS:
         next_direction = _next_non_slack_direction(df, row_time)
@@ -921,8 +925,9 @@ def predict_flow_from_precomputed_frame(
             - range: Optional slack-to-peak context for the active current segment
 
         None when `t` lies outside the frame's window, first through last
-        predicted instant: a prediction is present or absent, never carried
-        past what was fetched.
+        predicted instant, or its row has no velocity (NaN): a prediction is
+        present or absent, never carried past what was fetched nor invented
+        where the source has none.
 
     Raises:
         DataUnavailableError: If the frame's row index is not a datetime.
@@ -952,6 +957,11 @@ def predict_flow_from_precomputed_frame(
         )
 
     magnitude = float(df.at[row_time, "magnitude"])
+    if np.isnan(magnitude):
+        # No velocity at this instant (a multi-station mean over stations all
+        # missing it, say): there is no prediction, the same as an instant
+        # outside the window, so it is absent rather than read as slack.
+        return None
     local_pct = float(df.at[row_time, "local_mag_pct"])
     slope = float(df.at[row_time, "slope"])
     direction_str = str(df.at[row_time, "direction"])

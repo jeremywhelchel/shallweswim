@@ -449,7 +449,9 @@ Predictions, tides and predicted currents, are not old, they are present or
 absent. A prediction is answered only when the requested time, now or the
 planner's time, lies inside the fetched window, the first through the last
 predicted instant the served frame holds; outside it the condition is
-absent. The tide state estimate and the legacy chart, both derived from the
+absent. An instant inside the window whose predicted current has no value
+(a multi-station mean where every station lacks it) is absent too, never
+read as slack. The tide state estimate and the legacy chart, both derived from the
 tide predictions, stop at that window too.
 
 Why: observations degrade with age and predictions do not, which is why

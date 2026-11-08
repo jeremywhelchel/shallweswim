@@ -858,6 +858,10 @@ Runtime behavior:
   `Unable to load latest conditions. Please try again later.`
 - On refresh failure after a successful load, keep prior data visible and show:
   `Could not refresh latest conditions. Showing last loaded data.`
+- While conditions for a new planner time load, keep the previous time's data
+  visible, dimmed and marked busy. If that load fails, drop the previous
+  time's data, render unavailable states, and show:
+  `Unable to load conditions for the planned time. Please try again later.`
 - Start deferred plot image loading only after the first conditions request has
   settled, whether it succeeds or fails.
 - Probe plot image loads before displaying `src`; retry failures after 1s, 3s,

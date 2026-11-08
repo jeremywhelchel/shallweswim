@@ -20,6 +20,7 @@ import {
   CONDITIONS_FAILED_MESSAGE,
   CONDITIONS_REFRESH_ERROR_MESSAGE,
   type ConditionsView,
+  PLANNED_CONDITIONS_FAILED_MESSAGE,
   useConditionsView,
 } from "../api/conditions";
 import type { components } from "../api/generated";
@@ -188,7 +189,7 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
     );
   }
 
-  const conditionsMessage = conditionsStatusMessage(conditions);
+  const conditionsMessage = conditionsStatusMessage(conditions, planner.time);
   const applyPlanner = (
     transition: (state: PlannerState) => PlannerState,
     { replace }: { replace: boolean },
@@ -329,14 +330,20 @@ export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
 }
 
 /** The page-level note for a conditions view, or null when there is none. */
-export function conditionsStatusMessage(view: ConditionsView): string | null {
+export function conditionsStatusMessage(
+  view: ConditionsView,
+  time: PlannerTime,
+): string | null {
   switch (view.kind) {
     case "loading":
+    case "placeholder":
       return null;
     case "ready":
       return view.refreshError ? CONDITIONS_REFRESH_ERROR_MESSAGE : null;
     case "failed":
-      return CONDITIONS_FAILED_MESSAGE;
+      return time.kind === "planned"
+        ? PLANNED_CONDITIONS_FAILED_MESSAGE
+        : CONDITIONS_FAILED_MESSAGE;
     default:
       return assertNever(view);
   }
@@ -379,9 +386,12 @@ export function ConditionsSummary({
           ) : null}
         </section>
       );
+    case "placeholder":
+      conditions = view.data;
+      isPlaceholder = true;
+      break;
     case "ready":
       conditions = view.data;
-      isPlaceholder = view.isPlaceholder;
       break;
     case "failed":
       conditions = undefined;

@@ -85,6 +85,7 @@ function embedStatus(
 ) {
   switch (view.kind) {
     case "loading":
+    case "placeholder":
       return "Loading latest conditions…";
     case "failed":
       return CONDITIONS_FAILED_MESSAGE;
@@ -113,7 +114,10 @@ function EmbedConditions({ location }: { location: Location }) {
   const { tides, current } = data ?? {};
   const features = metadata.features;
   const status = embedStatus(conditions, features);
-  const isLoading = conditions.kind === "loading";
+  // Placeholder data is another query's answer; this page never changes its
+  // query, so it reads as loading.
+  const isLoading =
+    conditions.kind === "loading" || conditions.kind === "placeholder";
   const events = [tides?.past.at(-1), tides?.next[0], tides?.next[1]];
   // There is data, even if a later refresh failed, so a missing tide or
   // current is a prediction the server does not hold for this time, not a

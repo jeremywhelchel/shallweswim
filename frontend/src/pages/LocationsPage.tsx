@@ -152,6 +152,7 @@ function temperatureStatus(
 ): { detail: string; value: string } {
   switch (view.kind) {
     case "loading":
+    case "placeholder":
       return { detail: "Loading latest reading...", value: "..." };
     case "failed":
       return UNAVAILABLE_TEMPERATURE;

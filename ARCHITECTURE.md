@@ -183,8 +183,9 @@ the primary interactive UI once JavaScript loads.
 
 React state follows the State standard in section 2. Pages read a fetch
 through one derived view, never TanStack's status flags: `useConditionsView`
-returns a `ConditionsView` (`loading`, `ready` with `refreshError` and
-`isPlaceholder`, or `failed`) and `useBootstrapView` a `BootstrapView`
+returns a `ConditionsView` (`loading`, `placeholder` with the previous
+planner time's data while the requested time loads, `ready` with
+`refreshError`, or `failed`) and `useBootstrapView` a `BootstrapView`
 (`loading`, `failed`, or `ready`), and a fetch paused while offline is
 `loading`. The location page's planner and detail URL params (`planner`,
 `at`, `detail`) are read only by `parsePlannerState` and written only by

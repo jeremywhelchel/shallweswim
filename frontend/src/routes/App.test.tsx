@@ -297,7 +297,7 @@ function readyView(
   data: components["schemas"]["LocationConditions"],
   { refreshError = false }: { refreshError?: boolean } = {},
 ): ConditionsView {
-  return { kind: "ready", data, refreshError, isPlaceholder: false };
+  return { kind: "ready", data, refreshError };
 }
 
 function renderConditions(
@@ -1463,6 +1463,37 @@ test("planner mode shifts all time-aware water movement elements", async () => {
     target: { value: "120" },
   });
   expect(within(panel).getByText("+2h")).toBeVisible();
+});
+
+test("a failed load for a new planner time says so and is not left busy", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("{}", { status: 503 })),
+  );
+  const { container } = renderLocation({
+    initialEntry: "/nyc?planner=open&at=2026-05-13T08:30:00",
+  });
+  const panel = screen.getByRole("region", { name: "Planner mode" });
+
+  fireEvent.change(within(panel).getByLabelText("Planner time"), {
+    target: { value: "120" },
+  });
+  // While 09:30 loads, the 08:30 data stays on screen, marked busy.
+  expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+  expect(screen.getByText("2.2 ft")).toBeVisible();
+
+  expect(
+    await screen.findByText(
+      "Unable to load conditions for the planned time. Please try again later.",
+    ),
+  ).toBeVisible();
+  expect(container.querySelector("[aria-busy]")).toBeNull();
+  expect(screen.queryByText("2.2 ft")).not.toBeInTheDocument();
+  expect(
+    screen.queryByText(
+      "Could not refresh latest conditions. Showing last loaded data.",
+    ),
+  ).toBeNull();
 });
 
 test("detail mode shows the current and tide plot independently", async () => {

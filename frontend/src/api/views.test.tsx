@@ -77,9 +77,33 @@ describe("view hooks against real queries", () => {
         kind: "ready",
         data: conditions,
         refreshError: true,
-        isPlaceholder: false,
       }),
     );
+  });
+
+  test("a failed fetch for a new time is failed, not the previous time's data", async () => {
+    const queryClient = testQueryClient();
+    queryClient.setQueryData(["location-conditions", "nyc", null], conditions);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("{}", { status: 503 })),
+    );
+    const { result, rerender } = renderHook(
+      ({ at }: { at: string | null }) => useConditionsView("nyc", at),
+      {
+        initialProps: { at: null as string | null },
+        wrapper: wrapperFor(queryClient),
+      },
+    );
+    expect(result.current).toEqual({
+      kind: "ready",
+      data: conditions,
+      refreshError: false,
+    });
+
+    rerender({ at: "2026-05-13T08:30:00" });
+    expect(result.current).toEqual({ kind: "placeholder", data: conditions });
+    await waitFor(() => expect(result.current).toEqual({ kind: "failed" }));
   });
 });
 
@@ -113,7 +137,6 @@ describe("conditionsViewFromQuery", () => {
       kind: "ready",
       data: conditions,
       refreshError: false,
-      isPlaceholder: false,
     });
   });
 
@@ -128,7 +151,6 @@ describe("conditionsViewFromQuery", () => {
       kind: "ready",
       data: conditions,
       refreshError: true,
-      isPlaceholder: false,
     });
   });
 
@@ -139,7 +161,17 @@ describe("conditionsViewFromQuery", () => {
         isPlaceholderData: true,
         status: "success",
       }),
-    ).toMatchObject({ kind: "ready", isPlaceholder: true });
+    ).toEqual({ kind: "placeholder", data: conditions });
+  });
+
+  test("placeholder data with a failed fetch for the new time is failed", () => {
+    expect(
+      conditionsViewFromQuery({
+        data: conditions,
+        isPlaceholderData: true,
+        status: "error",
+      }),
+    ).toEqual({ kind: "failed" });
   });
 
   test("an error with no data is failed", () => {

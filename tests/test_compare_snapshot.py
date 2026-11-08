@@ -33,14 +33,12 @@ from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.store import SnapshotStore
 from shallweswim.types import (
     TIDE_TYPE_CATEGORIES,
-    CurrentDirection,
-    CurrentInfo,
     CurrentPhase,
     CurrentRange,
     CurrentRangePoint,
     CurrentStrength,
     CurrentTrend,
-    DataSourceType,
+    PredictedCurrent,
 )
 from tests.conftest import TEST_CONFIG_FULL
 from tests.snapshot_fixtures import (
@@ -392,12 +390,10 @@ def test_at_must_be_a_naive_local_timestamp(monkeypatch: pytest.MonkeyPatch) -> 
 def test_derived_answers_tolerate_float_noise() -> None:
     """Float noise in the last bits is the same answer; a real change is not."""
 
-    def info(magnitude: float, pct: float) -> CurrentInfo:
-        return CurrentInfo(
+    def info(magnitude: float, pct: float) -> PredictedCurrent:
+        return PredictedCurrent(
             timestamp=LOCAL_T,
-            source_type=DataSourceType.PREDICTION,
             magnitude=magnitude,
-            direction=CurrentDirection.FLOODING,
             phase=CurrentPhase.FLOOD,
             strength=CurrentStrength.LIGHT,
             trend=CurrentTrend.EASING,

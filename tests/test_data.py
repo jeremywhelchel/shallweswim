@@ -35,12 +35,13 @@ from shallweswim.core.manager import LocationDataManager
 from shallweswim.core.queries import DataUnavailableError, get_tide_info_at_time
 from shallweswim.types import (
     CurrentDirection,
-    CurrentInfo,
     CurrentPhase,
     CurrentStrength,
     CurrentTrend,
-    DataSourceType,
+    ObservedCurrent,
+    PredictedCurrent,
     TideTrend,
+    direction_for_phase,
 )
 
 # Local helpers
@@ -522,6 +523,84 @@ def test_prepare_current_prediction_frame_handles_all_slack_data() -> None:
     assert result is not None
     assert result.phase == CurrentPhase.SLACK
     assert result.range is None
+
+
+@pytest.mark.parametrize(
+    ("velocities", "expected_phase", "expected_direction"),
+    [
+        # A small flooding velocity before an ebb is slack before the ebb, and
+        # its direction follows the phase rather than the row's sign.
+        ([1.0, 0.1, -0.5], CurrentPhase.SLACK_BEFORE_EBB, CurrentDirection.EBBING),
+        ([-1.0, -0.1, 0.5], CurrentPhase.SLACK_BEFORE_FLOOD, CurrentDirection.FLOODING),
+        # An exactly zero velocity has no sign of its own.
+        ([1.0, 0.0, -0.5], CurrentPhase.SLACK_BEFORE_EBB, CurrentDirection.EBBING),
+        ([-1.0, 0.0, 0.5], CurrentPhase.SLACK_BEFORE_FLOOD, CurrentDirection.FLOODING),
+        # Slack with no later non-slack row has no direction.
+        ([1.0, 0.1, 0.0], CurrentPhase.SLACK, None),
+    ],
+    ids=[
+        "small-flood-before-ebb",
+        "small-ebb-before-flood",
+        "zero-before-ebb",
+        "zero-before-flood",
+        "trailing-slack",
+    ],
+)
+def test_slack_prediction_direction_follows_phase(
+    velocities: list[float],
+    expected_phase: CurrentPhase,
+    expected_direction: CurrentDirection | None,
+) -> None:
+    """A slack prediction's direction agrees with its phase, never its sign."""
+    index = pd.DatetimeIndex(
+        [
+            datetime.datetime(2025, 4, 22, 18, 0, 0),
+            datetime.datetime(2025, 4, 22, 19, 0, 0),
+            datetime.datetime(2025, 4, 22, 20, 0, 0),
+        ]
+    )
+    frame = queries.prepare_current_prediction_frame(
+        pd.DataFrame({"velocity": velocities}, index=index)
+    )
+
+    result = queries.predict_flow_from_precomputed_frame(
+        frame,
+        create_test_location_config(),
+        datetime.datetime(2025, 4, 22, 19, 0, 0),
+    )
+
+    assert isinstance(result, PredictedCurrent)
+    assert result.phase == expected_phase
+    assert result.direction == expected_direction
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_direction"),
+    [
+        (CurrentPhase.FLOOD, CurrentDirection.FLOODING),
+        (CurrentPhase.SLACK_BEFORE_FLOOD, CurrentDirection.FLOODING),
+        (CurrentPhase.EBB, CurrentDirection.EBBING),
+        (CurrentPhase.SLACK_BEFORE_EBB, CurrentDirection.EBBING),
+        (CurrentPhase.SLACK, None),
+    ],
+)
+def test_predicted_current_direction_is_derived_from_phase(
+    phase: CurrentPhase,
+    expected_direction: CurrentDirection | None,
+) -> None:
+    """Every phase maps to exactly one direction."""
+    assert direction_for_phase(phase) == expected_direction
+    current = PredictedCurrent(
+        timestamp=datetime.datetime(2025, 4, 22, 19, 0, 0),
+        magnitude=0.5,
+        phase=phase,
+        strength=None,
+        trend=None,
+        magnitude_pct=0.5,
+        state_description=phase.value,
+        range=None,
+    )
+    assert current.direction == expected_direction
 
 
 @pytest.mark.parametrize(
@@ -1357,19 +1436,18 @@ async def test_process_peaks_function() -> None:
 @pytest.mark.asyncio
 @freeze_time("2025-04-22 15:00:00")
 async def test_current_info_representation() -> None:
-    """Test the representation of CurrentInfo objects."""
+    """Test the representation of PredictedCurrent objects."""
     # Test with flooding current
     test_timestamp = datetime.datetime(2025, 4, 22, 15, 0, 0)
-    flood_info = CurrentInfo(
+    flood_info = PredictedCurrent(
         timestamp=test_timestamp,
-        source_type=DataSourceType.PREDICTION,
-        direction=CurrentDirection.FLOODING,  # Use Enum member
         phase=CurrentPhase.FLOOD,
         strength=CurrentStrength.STRONG,
         trend=CurrentTrend.BUILDING,
         magnitude=1.5,
         magnitude_pct=0.8,
         state_description="strong flood and building",
+        range=None,
     )
     assert flood_info.direction == CurrentDirection.FLOODING  # Use Enum member
     assert flood_info.phase == CurrentPhase.FLOOD
@@ -1380,21 +1458,20 @@ async def test_current_info_representation() -> None:
     assert flood_info.state_description == "strong flood and building"
     # Check that the string representation contains the important information
     flood_str = str(flood_info)
-    assert "flooding" in flood_str.lower()
+    assert "flood" in flood_str.lower()
     assert "1.5" in flood_str
     assert "strong flood and building" in flood_str
 
     # Test with ebbing current
-    ebb_info = CurrentInfo(
+    ebb_info = PredictedCurrent(
         timestamp=test_timestamp,
-        source_type=DataSourceType.PREDICTION,
-        direction=CurrentDirection.EBBING,  # Use Enum member
         phase=CurrentPhase.EBB,
         strength=CurrentStrength.MODERATE,
         trend=CurrentTrend.EASING,
         magnitude=1.2,
         magnitude_pct=0.6,
         state_description="moderate ebb and easing",
+        range=None,
     )
     assert ebb_info.direction == CurrentDirection.EBBING  # Use Enum member
     assert ebb_info.phase == CurrentPhase.EBB
@@ -1405,7 +1482,7 @@ async def test_current_info_representation() -> None:
     assert ebb_info.state_description == "moderate ebb and easing"
     # Check that the string representation contains the important information
     ebb_str = str(ebb_info)
-    assert "ebbing" in ebb_str.lower()
+    assert "ebb" in ebb_str.lower()
     assert "1.2" in ebb_str
     assert "moderate ebb and easing" in ebb_str
 
@@ -1602,10 +1679,9 @@ def test_observed_current_carries_freshness(
 
     info = queries.get_current_flow_info({feeds.FEED_CURRENTS: feed}, mock_config)
 
-    assert info.source_type == DataSourceType.OBSERVATION
+    assert isinstance(info, ObservedCurrent)
     assert info.timestamp == observed_local
     assert info.magnitude == 0.4
-    assert info.freshness is not None
     assert info.freshness.state.value == "stale"
     assert info.freshness.age_seconds == 3 * 3600
 
@@ -1621,8 +1697,8 @@ def test_current_prediction_has_no_freshness(
         frame, mock_config, datetime.datetime(2025, 4, 22, 12, 0, 0)
     )
 
-    assert result is not None
-    assert result.freshness is None
+    assert isinstance(result, PredictedCurrent)
+    assert not hasattr(result, "freshness")
 
 
 @freeze_time("2025-05-04 10:15:00")
@@ -1652,12 +1728,6 @@ def test_current_info_retrieval(mock_data_manager: LocationDataManager) -> None:
     result = mock_data_manager.get_current_flow_info()
 
     # 4. Assert results (same assertions as before)
-    assert isinstance(result, CurrentInfo)
+    assert isinstance(result, ObservedCurrent)
     assert result.timestamp == timestamps[-1]
     assert result.magnitude == velocities[-1]
-    assert result.source_type == DataSourceType.OBSERVATION
-
-    # 5. Assert optional fields are None for observations
-    assert result.direction is None
-    assert result.magnitude_pct is None
-    assert result.state_description is None

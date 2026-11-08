@@ -77,16 +77,15 @@ def create_mock_tide_info() -> sw_types.TideInfo:
 
 def create_mock_current_info() -> sw_types.CurrentInfo:
     """Create mock current info for testing."""
-    return sw_types.CurrentInfo(
+    return sw_types.PredictedCurrent(
         timestamp=datetime.datetime(2025, 5, 4, 12, 0, 0),
         magnitude=0.75,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.65,
-        direction=sw_types.CurrentDirection.FLOODING,
         phase=sw_types.CurrentPhase.FLOOD,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.BUILDING,
         state_description="moderate flood and building",
+        range=None,
     )
 
 

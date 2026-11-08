@@ -603,7 +603,21 @@ consumers:
   `"strong ebb and building"` or `"slack before flood"`
 
 The `direction` field remains `flooding`/`ebbing` for backwards compatibility
-and directional context. Consumers that need compact display text should prefer
+and directional context. For predictions it is derived from `phase` in one
+place (`direction_for_phase` in `shallweswim/types.py`), never from the sign of
+the row's velocity, so the two cannot disagree:
+
+| `phase` | `direction` |
+|---------|-------------|
+| `flood`, `slack_before_flood` | `flooding` |
+| `ebb`, `slack_before_ebb` | `ebbing` |
+| `slack` | `null` |
+
+A slack row whose small velocity points one way before an ebb therefore reports
+`slack_before_ebb` with direction `ebbing`. Observations carry no direction or
+phase. Internally a current condition is `CurrentInfo = PredictedCurrent |
+ObservedCurrent`, each carrying only its own fields; the API response builder
+dispatches on the case. Consumers that need compact display text should prefer
 `phase`; consumers that need user-facing prose can use `state_description`.
 
 `magnitude` is absolute speed in knots. `magnitude_pct` is cycle-relative: it is

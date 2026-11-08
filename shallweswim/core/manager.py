@@ -21,9 +21,10 @@ from shallweswim import config as config_lib
 from shallweswim.clients.base import BaseApiClient
 from shallweswim.core import feeds, queries, updater
 from shallweswim.types import (
-    CurrentInfo,
     DataSourceType,
     LegacyChartInfo,
+    ObservedCurrent,
+    PredictedCurrent,
     TemperatureReading,
     TideInfo,
     TideState,
@@ -757,11 +758,11 @@ class LocationDataManager:
         """
         return queries.get_chart_info(self._feeds, self.config, t)
 
-    def get_current_flow_info(self) -> CurrentInfo:
+    def get_current_flow_info(self) -> ObservedCurrent:
         """Get the latest observed current information.
 
         Returns:
-            A CurrentInfo object with the most recent current observation
+            An ObservedCurrent with the most recent current observation
 
         Raises:
             DataUnavailableError: If current data is not available.
@@ -781,15 +782,15 @@ class LocationDataManager:
 
     def predict_flow_at_time(
         self, t: datetime.datetime | None = None
-    ) -> CurrentInfo | None:
+    ) -> PredictedCurrent | None:
         """Predict tidal current conditions for a specific time.
 
         Args:
             t: Time to predict current for, defaults to current time
 
         Returns:
-            A CurrentInfo object with the current prediction, or None when the
-            requested time lies outside the served frame's window.
+            A PredictedCurrent, or None when the requested time lies outside
+            the served frame's window.
 
         Raises:
             DataUnavailableError: If current data is not available.

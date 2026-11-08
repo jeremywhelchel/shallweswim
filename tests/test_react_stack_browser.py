@@ -113,11 +113,9 @@ class FakeNycDataManager:
 
     def predict_flow_at_time(self, timestamp: datetime.datetime) -> types.CurrentInfo:
         self.current_calls.append(timestamp)
-        return types.CurrentInfo(
+        return types.PredictedCurrent(
             timestamp=timestamp,
-            source_type=types.DataSourceType.PREDICTION,
             magnitude=1.4,
-            direction=types.CurrentDirection.EBBING,
             phase=types.CurrentPhase.EBB,
             strength=types.CurrentStrength.STRONG,
             trend=types.CurrentTrend.BUILDING,

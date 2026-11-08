@@ -26,9 +26,10 @@ from shallweswim.core import queries
 from shallweswim.core.feeds import HEALTH_CHECK_BUFFER, FeedName, PlotName
 from shallweswim.snapshot.model import FeedMetadata, FeedSnapshot, LocationManifest
 from shallweswim.types import (
-    CurrentInfo,
     DataSourceType,
     LegacyChartInfo,
+    ObservedCurrent,
+    PredictedCurrent,
     TemperatureReading,
     TideInfo,
     TideState,
@@ -255,13 +256,13 @@ class SnapshotLocationManager:
         """See `queries.get_chart_info`."""
         return queries.get_chart_info(self._feeds, self.config, t)
 
-    def get_current_flow_info(self) -> CurrentInfo:
+    def get_current_flow_info(self) -> ObservedCurrent:
         """See `queries.get_current_flow_info`."""
         return queries.get_current_flow_info(self._feeds, self.config)
 
     def predict_flow_at_time(
         self, t: datetime.datetime | None = None
-    ) -> CurrentInfo | None:
+    ) -> PredictedCurrent | None:
         """Predict current from the derived frame, else from the raw frame."""
         if self._current_prediction_frame is not None:
             return queries.predict_flow_from_precomputed_frame(

@@ -30,7 +30,7 @@ from shallweswim.snapshot.model import (
 )
 from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.store import SnapshotStore
-from shallweswim.types import FreshnessState
+from shallweswim.types import FreshnessState, PredictedCurrent
 from tests.conftest import TEST_CONFIG_FULL
 from tests.snapshot_fixtures import FETCHED, FETCHED_AT, seeded_manager, tides_frame
 
@@ -177,8 +177,7 @@ async def test_both_managers_agree_on_freshness_and_the_prediction_window() -> N
     assert observed.freshness.state is FreshnessState.STALE
 
     predicted = snapshot_manager.predict_flow_at_time(LOCAL_T)
-    assert predicted is not None
-    assert predicted.freshness is None
+    assert isinstance(predicted, PredictedCurrent)
 
     # The fixture's currents run 00:00-05:59 and its tides 03:12-21:51 local.
     for outside in (

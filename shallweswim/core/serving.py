@@ -18,8 +18,9 @@ from shallweswim import config as config_lib
 from shallweswim.api_types import LocationStatus
 from shallweswim.core.feeds import FeedName, PlotName
 from shallweswim.types import (
-    CurrentInfo,
     LegacyChartInfo,
+    ObservedCurrent,
+    PredictedCurrent,
     TemperatureReading,
     TideInfo,
     TideState,
@@ -77,8 +78,8 @@ class LocationServing(Protocol):
         self, t: datetime.datetime | None = None
     ) -> LegacyChartInfo | None: ...
 
-    def get_current_flow_info(self) -> CurrentInfo: ...
+    def get_current_flow_info(self) -> ObservedCurrent: ...
 
     def predict_flow_at_time(
         self, t: datetime.datetime | None = None
-    ) -> CurrentInfo | None: ...
+    ) -> PredictedCurrent | None: ...

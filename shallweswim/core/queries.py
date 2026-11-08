@@ -6,7 +6,7 @@ about temperature, tides, and currents.
 
 import datetime
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any, assert_never, cast
 
 import numpy as np
 import pandas as pd
@@ -24,16 +24,16 @@ from shallweswim.core.feeds import (
 from shallweswim.core.serving import FeedData
 from shallweswim.types import (
     CurrentDirection,
-    CurrentInfo,
     CurrentPhase,
     CurrentRange,
     CurrentRangePoint,
     CurrentStrength,
     CurrentTrend,
-    DataSourceType,
     Freshness,
     FreshnessState,
     LegacyChartInfo,
+    ObservedCurrent,
+    PredictedCurrent,
     TemperatureReading,
     TideCategory,
     TideEntry,
@@ -497,7 +497,12 @@ def _phase_for_current(
     magnitude: float,
     direction_str: str,
 ) -> CurrentPhase:
-    """Return the compact current phase for a prediction row."""
+    """Return the compact current phase for a prediction row.
+
+    Below the slack threshold the phase looks ahead to the next non-slack
+    direction, whatever the sign of the row's own small velocity. At or above
+    the threshold the velocity is non-zero, so the row's direction is set.
+    """
     if magnitude < SLACK_MAGNITUDE_THRESHOLD_KNOTS:
         next_direction = _next_non_slack_direction(df, row_time)
         match next_direction:
@@ -507,12 +512,17 @@ def _phase_for_current(
                 return CurrentPhase.SLACK_BEFORE_EBB
             case None:
                 return CurrentPhase.SLACK
+            case _:
+                assert_never(next_direction)
 
-    if direction_str == CurrentDirection.FLOODING.value:
-        return CurrentPhase.FLOOD
-    if direction_str == CurrentDirection.EBBING.value:
-        return CurrentPhase.EBB
-    return CurrentPhase.SLACK
+    direction = CurrentDirection(direction_str)
+    match direction:
+        case CurrentDirection.FLOODING:
+            return CurrentPhase.FLOOD
+        case CurrentDirection.EBBING:
+            return CurrentPhase.EBB
+        case _:
+            assert_never(direction)
 
 
 def _strength_for_current(
@@ -573,7 +583,8 @@ def _state_description_for_current(
             if trend is None:
                 return base
             return f"{base} and {trend.value}"
-    raise ValueError(f"Unhandled current phase: {phase}")
+        case _:
+            assert_never(phase)
 
 
 def _datetime_or_none(value: Any) -> datetime.datetime | None:
@@ -812,7 +823,7 @@ def get_chart_info(
 
     # Get the row closest to the specified time
     row = get_row_at_time(tides_data, t)
-    tide_type = row["type"]
+    tide_type = TideCategory(row["type"])
 
     # Get the timestamp from the row
     row_time = row.name
@@ -821,13 +832,16 @@ def get_chart_info(
     offset_hrs = offset.seconds / (60 * 60)
     if offset_hrs > 5.5:
         chart_num = 0
-        INVERT = {"high": "low", "low": "high"}
-        chart_type = INVERT[tide_type]  # type: ignore[index]
+        INVERT = {
+            TideCategory.HIGH: TideCategory.LOW,
+            TideCategory.LOW: TideCategory.HIGH,
+        }
+        chart_type = INVERT[tide_type].value
     else:
         chart_num = round(offset_hrs)
-        chart_type = tide_type
+        chart_type = tide_type.value
 
-    legacy_map_title = f"{chart_type.capitalize()} Water at New York"  # type: ignore[attr-defined]
+    legacy_map_title = f"{chart_type.capitalize()} Water at New York"
     if chart_num:
         suffix = "s" if chart_num > 1 else ""
         legacy_map_title = f"{chart_num} Hour{suffix} after " + legacy_map_title
@@ -835,7 +849,7 @@ def get_chart_info(
 
     return LegacyChartInfo(
         hours_since_last_tide=offset_hrs,
-        last_tide_type=tide_type,  # type: ignore[arg-type]
+        last_tide_type=tide_type,
         chart_filename=filename,
         map_title=legacy_map_title,
     )
@@ -844,7 +858,7 @@ def get_chart_info(
 def get_current_flow_info(
     feeds_dict: Mapping[feeds.FeedName, FeedData | None],
     config: config_lib.LocationConfig,
-) -> CurrentInfo:
+) -> ObservedCurrent:
     """Get the latest observed current information.
 
     Retrieves the most recent current observation from the configured current source.
@@ -856,8 +870,8 @@ def get_current_flow_info(
             is measured through
 
     Returns:
-        A CurrentInfo object containing the timestamp, magnitude, source type,
-        and freshness of the most recent current observation
+        An ObservedCurrent with the timestamp, magnitude, and freshness of
+        the most recent current observation
 
     Raises:
         DataUnavailableError: If current data is not available or not properly loaded
@@ -869,9 +883,8 @@ def get_current_flow_info(
     latest_reading = get_latest_row(currents_data)
     latest_timestamp = latest_reading.name  # Timestamp is in the index
 
-    return CurrentInfo(
+    return ObservedCurrent(
         timestamp=latest_timestamp,  # type: ignore[arg-type]
-        source_type=DataSourceType.OBSERVATION,
         magnitude=latest_reading["velocity"],  # type: ignore[arg-type]
         freshness=observation_freshness(latest_timestamp, config),  # type: ignore[arg-type]
     )
@@ -881,7 +894,7 @@ def predict_flow_from_precomputed_frame(
     df: pd.DataFrame,
     config: config_lib.LocationConfig,
     t: datetime.datetime | None = None,
-) -> CurrentInfo | None:
+) -> PredictedCurrent | None:
     """Predict tidal current conditions for a specific time.
 
     Uses a precomputed current prediction frame from
@@ -898,15 +911,14 @@ def predict_flow_from_precomputed_frame(
            Must be a naive datetime in the location's timezone.
 
     Returns:
-        A CurrentInfo object containing:
-            - direction: Direction of current (FLOODING or EBBING)
-            - phase: Compact phase (flood, ebb, slack_before_flood, slack_before_ebb, or slack)
+        A PredictedCurrent containing:
+            - phase: Compact phase (flood, ebb, slack_before_flood, slack_before_ebb, or slack),
+              from which the direction is derived (see `direction_for_phase`)
             - magnitude: Magnitude of current in knots
             - magnitude_pct: Relative magnitude percentage (0.0-1.0) compared to the
               peak in the current continuous flood or ebb segment
             - state_description: Display-ready current state phrase
             - range: Optional slack-to-peak context for the active current segment
-            - source_type: Always PREDICTION for this method
 
         None when `t` lies outside the frame's window, first through last
         predicted instant: a prediction is present or absent, never carried
@@ -967,17 +979,8 @@ def predict_flow_from_precomputed_frame(
         segment_end_slack_magnitude=segment_end_slack_magnitude,
     )
 
-    if not direction_str:
-        if phase == CurrentPhase.SLACK_BEFORE_FLOOD:
-            direction_str = CurrentDirection.FLOODING.value
-        elif phase == CurrentPhase.SLACK_BEFORE_EBB:
-            direction_str = CurrentDirection.EBBING.value
-    direction = CurrentDirection(direction_str) if direction_str else None
-
-    return CurrentInfo(
+    return PredictedCurrent(
         timestamp=t,
-        source_type=DataSourceType.PREDICTION,
-        direction=direction,
         phase=phase,
         strength=strength,
         trend=trend,
@@ -992,7 +995,7 @@ def predict_flow_at_time(
     feeds_dict: Mapping[feeds.FeedName, FeedData | None],
     config: config_lib.LocationConfig,
     t: datetime.datetime | None = None,
-) -> CurrentInfo | None:
+) -> PredictedCurrent | None:
     """Predict tidal current conditions for a specific time.
 
     This convenience path derives the current prediction frame on demand. Runtime

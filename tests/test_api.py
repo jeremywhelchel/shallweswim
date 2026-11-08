@@ -568,12 +568,10 @@ def test_get_location_conditions(
         trend=sw_types.TideTrend.RISING,
         height_pct=0.6,
     )
-    mock_current_info = sw_types.CurrentInfo(
+    mock_current_info = sw_types.PredictedCurrent(
         timestamp=mock_dt,  # Use datetime here as CurrentInfo expects it
         magnitude=0.753,  # Test rounding
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.65,
-        direction=sw_types.CurrentDirection.FLOODING,
         phase=sw_types.CurrentPhase.FLOOD,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.BUILDING,
@@ -686,7 +684,7 @@ def test_get_location_conditions(
     assert (
         data["current"]["magnitude"] == 0.753
     )  # API currently returns unrounded value
-    assert data["current"]["source_type"] == mock_current_info.source_type.value
+    assert data["current"]["source_type"] == "prediction"
     assert data["current"]["magnitude_pct"] == mock_current_info.magnitude_pct
     assert mock_current_info.direction is not None  # Help mypy
     assert data["current"]["direction"] == mock_current_info.direction.value
@@ -743,14 +741,15 @@ def _conditions_mocks(
         ],
     )
     mock_manager.predict_tide_at_time.return_value = None
-    mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+    mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
         timestamp=mock_dt,
         magnitude=1.4,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.75,
-        direction=sw_types.CurrentDirection.EBBING,
         phase=sw_types.CurrentPhase.EBB,
         state_description="moderate ebb and easing",
+        strength=None,
+        trend=None,
+        range=None,
     )
 
 
@@ -814,10 +813,9 @@ def test_conditions_observed_current_reports_freshness(
     mock_manager = test_client.app.state.snapshot.managers["nyc"]
     mock_dt = datetime.datetime(2026, 5, 18, 15, 30, 0)
     _conditions_mocks(mock_manager, mock_dt)
-    mock_manager.get_current_flow_info.return_value = sw_types.CurrentInfo(
+    mock_manager.get_current_flow_info.return_value = sw_types.ObservedCurrent(
         timestamp=mock_dt,
         magnitude=0.4,
-        source_type=sw_types.DataSourceType.OBSERVATION,
         freshness=observation_freshness(sw_types.FreshnessState.STALE, 10800),
     )
     observed_config = mock_data_managers["nyc"].model_copy(
@@ -939,16 +937,15 @@ def test_conditions_endpoint_accepts_local_at_parameter(
         trend=sw_types.TideTrend.RISING,
         height_pct=0.52,
     )
-    mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+    mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
         timestamp=mock_dt,
         magnitude=1.4,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.75,
-        direction=sw_types.CurrentDirection.EBBING,
         phase=sw_types.CurrentPhase.EBB,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.EASING,
         state_description="moderate ebb and easing",
+        range=None,
     )
 
     response = test_client.get("/api/nyc/conditions?at=2026-05-18T15:30:00")
@@ -1007,16 +1004,15 @@ def test_planner_at_is_consistent_across_time_aware_endpoints(
         trend=sw_types.TideTrend.RISING,
         height_pct=0.52,
     )
-    mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+    mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
         timestamp=mock_dt,
         magnitude=1.4,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.75,
-        direction=sw_types.CurrentDirection.EBBING,
         phase=sw_types.CurrentPhase.EBB,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.EASING,
         state_description="moderate ebb and easing",
+        range=None,
     )
 
     class FakeFigure:
@@ -1362,12 +1358,10 @@ def test_currents_endpoint_serializes_current_range(
     assert isinstance(test_client.app, FastAPI)
     mock_manager = test_client.app.state.snapshot.managers["nyc"]
     mock_dt = datetime.datetime(2025, 5, 4, 12, 0, 0)
-    mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+    mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
         timestamp=mock_dt,
         magnitude=0.753,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.65,
-        direction=sw_types.CurrentDirection.FLOODING,
         phase=sw_types.CurrentPhase.FLOOD,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.BUILDING,
@@ -1412,16 +1406,15 @@ def test_currents_endpoint_accepts_local_at_parameter(
     assert isinstance(test_client.app, FastAPI)
     mock_manager = test_client.app.state.snapshot.managers["nyc"]
     mock_dt = datetime.datetime(2026, 5, 18, 15, 30, 0)
-    mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+    mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
         timestamp=mock_dt,
         magnitude=0.753,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.65,
-        direction=sw_types.CurrentDirection.FLOODING,
         phase=sw_types.CurrentPhase.FLOOD,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.BUILDING,
         state_description="moderate flood and building",
+        range=None,
     )
 
     response = test_client.get("/api/nyc/currents?at=2026-05-18T15:30:00")
@@ -1446,16 +1439,15 @@ def test_currents_endpoint_prefers_at_over_shift(
     assert isinstance(test_client.app, FastAPI)
     mock_manager = test_client.app.state.snapshot.managers["nyc"]
     mock_dt = datetime.datetime(2026, 5, 18, 15, 30, 0)
-    mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+    mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
         timestamp=mock_dt,
         magnitude=0.753,
-        source_type=sw_types.DataSourceType.PREDICTION,
         magnitude_pct=0.65,
-        direction=sw_types.CurrentDirection.FLOODING,
         phase=sw_types.CurrentPhase.FLOOD,
         strength=sw_types.CurrentStrength.MODERATE,
         trend=sw_types.CurrentTrend.BUILDING,
         state_description="moderate flood and building",
+        range=None,
     )
 
     response = test_client.get("/api/nyc/currents?shift=-180&at=2026-05-18T15:30:00")
@@ -1602,16 +1594,15 @@ def test_currents_endpoint_returns_503_when_chart_data_unavailable(
 
         # Mock predict_flow_at_time to succeed
         mock_dt = datetime.datetime(2025, 5, 4, 12, 0, 0)
-        mock_manager.predict_flow_at_time.return_value = sw_types.CurrentInfo(
+        mock_manager.predict_flow_at_time.return_value = sw_types.PredictedCurrent(
             timestamp=mock_dt,
             magnitude=0.5,
-            source_type=sw_types.DataSourceType.PREDICTION,
             magnitude_pct=0.5,
-            direction=sw_types.CurrentDirection.FLOODING,
             phase=sw_types.CurrentPhase.FLOOD,
             strength=sw_types.CurrentStrength.MODERATE,
             trend=sw_types.CurrentTrend.STEADY,
             state_description="moderate flood and steady",
+            range=None,
         )
 
         # Mock get_chart_info to raise DataUnavailableError
@@ -1717,16 +1708,15 @@ def test_conditions_endpoint_handles_nan_in_current_data(
     mock_manager.predict_tide_at_time.return_value = None
 
     # Mock current with NaN magnitude_pct (the actual bug scenario)
-    current_info_with_nan = sw_types.CurrentInfo(
+    current_info_with_nan = sw_types.PredictedCurrent(
         timestamp=mock_dt,
-        source_type=sw_types.DataSourceType.PREDICTION,
-        direction=sw_types.CurrentDirection.FLOODING,
         magnitude=1.5,
         magnitude_pct=np.nan,  # This caused the original 500 error
         phase=sw_types.CurrentPhase.FLOOD,
         strength=sw_types.CurrentStrength.STRONG,
         trend=sw_types.CurrentTrend.BUILDING,
         state_description="strong flood and building",
+        range=None,
     )
     mock_manager.predict_flow_at_time.return_value = current_info_with_nan
 

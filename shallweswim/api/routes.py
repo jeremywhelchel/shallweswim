@@ -17,7 +17,7 @@ import io
 import logging
 import urllib.parse
 from collections.abc import Mapping
-from typing import Literal
+from typing import Literal, assert_never
 
 # Third-party imports
 import fastapi
@@ -277,35 +277,43 @@ def api_tide_info_at_time(
     )
 
 
-def api_freshness(freshness: types.Freshness | None) -> Freshness | None:
+def api_freshness(freshness: types.Freshness) -> Freshness:
     """Convert an observation's internal freshness to the API model."""
-    if freshness is None:
-        return None
-
     return Freshness(state=freshness.state, age_seconds=freshness.age_seconds)
 
 
 def api_current_info(
     current_info: types.CurrentInfo, *, magnitude_digits: int | None = None
 ) -> CurrentInfo:
-    """Convert internal current state to the API model."""
+    """Convert an internal predicted or observed current to the API model."""
     magnitude = current_info.magnitude
     if magnitude_digits is not None:
         magnitude = round(magnitude, magnitude_digits)
 
-    return CurrentInfo(
-        timestamp=current_info.timestamp,
-        direction=current_info.direction,
-        phase=current_info.phase,
-        strength=current_info.strength,
-        trend=current_info.trend,
-        magnitude=magnitude,
-        magnitude_pct=current_info.magnitude_pct,
-        state_description=current_info.state_description,
-        range=api_current_range(current_info.range),
-        source_type=current_info.source_type,
-        freshness=api_freshness(current_info.freshness),
-    )
+    match current_info:
+        case types.PredictedCurrent():
+            return CurrentInfo(
+                timestamp=current_info.timestamp,
+                direction=current_info.direction,
+                phase=current_info.phase,
+                strength=current_info.strength,
+                trend=current_info.trend,
+                magnitude=magnitude,
+                magnitude_pct=current_info.magnitude_pct,
+                state_description=current_info.state_description,
+                range=api_current_range(current_info.range),
+                source_type=types.DataSourceType.PREDICTION,
+                freshness=None,
+            )
+        case types.ObservedCurrent():
+            return CurrentInfo(
+                timestamp=current_info.timestamp,
+                magnitude=magnitude,
+                source_type=types.DataSourceType.OBSERVATION,
+                freshness=api_freshness(current_info.freshness),
+            )
+        case _:
+            assert_never(current_info)
 
 
 def api_temperature_info(
@@ -324,7 +332,6 @@ def api_temperature_info(
     water_temp_f = temp_reading.temperature
     water_temp_c = round(util.f_to_c(water_temp_f), 1)
     freshness = api_freshness(temp_reading.freshness)
-    assert freshness is not None  # Observations always carry freshness
     return TemperatureInfo(
         timestamp=temp_reading.timestamp,
         water_temp_f=water_temp_f,
@@ -972,11 +979,7 @@ def register_routes(app: fastapi.FastAPI) -> None:
                     chart_filename=chart_info.chart_filename,
                     map_title=chart_info.map_title,
                 )
-            if (
-                current_info is not None
-                and current_info.direction is not None
-                and current_info.magnitude_pct is not None
-            ):
+            if current_info is not None and current_info.direction is not None:
                 current_chart_filename = util.get_current_chart_filename(
                     current_info.direction.value,
                     util.bin_magnitude(current_info.magnitude_pct),

@@ -117,21 +117,22 @@ resource "google_monitoring_alert_policy" "repeated_feed_failures" {
     subject   = local.alert_subject.repeated_feed_failures
     mime_type = "text/markdown"
     content = join("\n\n", [
-      "At least three unexpected failures for the same feed and location within 40 minutes. A failing ten-minute feed is attempted every run of the ten-minute job; a three-hour or daily feed is attempted on its first five failing runs, then every third run, so this incident can close while such a feed is still failing. Expected station-unavailable outcomes are excluded. The incident names the location and feed; that feed's feed_update events say why the fetch failed (MONITORING.md \"Log queries\").",
+      "At least three unexpected failures for the same feed and location within 100 minutes. A failing ten-minute feed is attempted every run of the ten-minute job; a three-hour or daily feed is attempted on its first five failing runs, then every third run, and the window is wide enough to hold three of those, so the incident stays open while the feed keeps failing. Expected station-unavailable outcomes are excluded. The incident names the location and feed; that feed's feed_update events say why the fetch failed (MONITORING.md \"Log queries\").",
       local.alert_guidance.repeated_feed_failures,
     ])
   }
 
   # A failing ten-minute feed is attempted on every ten-minute run, one
-  # failure per run. The window is forty minutes so it always holds at least
-  # three of them: a thirty-minute window holds two or three as it slides,
-  # and the incident flaps open and closed. A three-hour or daily feed is
-  # attempted on its first five failing runs and then every third run, as the
-  # retry ladder outgrows the cadence, so for it this window holds only one
-  # or two failures late in a streak and the incident may close while the
-  # feed is still down (MONITORING.md, "Terraform policies").
+  # failure per run. A three-hour or daily feed is attempted on its first five
+  # failing runs and then every third run, as the retry ladder outgrows the
+  # cadence, so its failures arrive thirty minutes apart late in a streak. The
+  # window is a hundred minutes so it holds at least three failures for either
+  # pattern as it slides; a shorter window holds one or two of the sparse
+  # pattern and the incident closes while the feed is still down. The count
+  # threshold, not the window, decides when the incident first opens: the
+  # third failure (MONITORING.md, "Terraform policies").
   conditions {
-    display_name = "At least 3 feed failures in 40m"
+    display_name = "At least 3 feed failures in 100m"
 
     condition_threshold {
       filter          = "metric.type = \"${local.metric_prefix}/${google_logging_metric.feed_updates.name}\" AND ${local.cloud_run_job_resource_filter} AND metric.label.outcome = \"failed\""
@@ -140,7 +141,7 @@ resource "google_monitoring_alert_policy" "repeated_feed_failures" {
       duration        = "0s"
 
       aggregations {
-        alignment_period     = "2400s"
+        alignment_period     = "6000s"
         per_series_aligner   = "ALIGN_SUM"
         cross_series_reducer = "REDUCE_SUM"
         group_by_fields      = ["metric.label.location", "metric.label.feed"]

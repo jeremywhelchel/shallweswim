@@ -282,13 +282,6 @@ Notes:
   and failed years) are not in Cloud Monitoring; add them only if the logs
   leave a gap. The app treats a location as having data if any feed works;
   per-location critical feeds should follow production data and user impact.
-- Decide the "Repeated feed failures" alert policy given the run-skipping
-  retry ladder. A three-hour or daily feed that keeps failing is attempted
-  every third run once its streak passes five (DATA_PIPELINE.md, "The serving
-  cycle"), so the forty-minute window then holds one or two failures and the
-  incident can auto-close while the feed is still down. Options: cap the
-  ladder at the job cadence for the job, so every failing feed is attempted
-  every run, or widen the alert window for long-interval feeds.
 - Evaluate dead-link monitoring for configured source, swim-location, webcam,
   and citation URLs. Keep it separate from data-feed health so broken reference
   links do not page like production data outages.

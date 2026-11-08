@@ -38,13 +38,13 @@ run "monitoring_plan" {
     condition = (
       google_monitoring_alert_policy.repeated_feed_failures.conditions[0].condition_threshold[0].threshold_value == 2 &&
       google_monitoring_alert_policy.repeated_feed_failures.conditions[0].condition_threshold[0].comparison == "COMPARISON_GT" &&
-      google_monitoring_alert_policy.repeated_feed_failures.conditions[0].condition_threshold[0].aggregations[0].alignment_period == "2400s" &&
+      google_monitoring_alert_policy.repeated_feed_failures.conditions[0].condition_threshold[0].aggregations[0].alignment_period == "6000s" &&
       toset(google_monitoring_alert_policy.repeated_feed_failures.conditions[0].condition_threshold[0].aggregations[0].group_by_fields) == toset(["metric.label.location", "metric.label.feed"]) &&
       google_monitoring_alert_policy.repeated_feed_failures.alert_strategy[0].auto_close == "1800s" &&
       strcontains(google_monitoring_alert_policy.repeated_feed_failures.documentation[0].subject, "$${metric.label.location}") &&
       strcontains(google_monitoring_alert_policy.repeated_feed_failures.documentation[0].subject, "$${metric.label.feed}")
     )
-    error_message = "Feed failures must alert per location and feed at three within forty minutes: a failing ten-minute feed is attempted once per ten-minute run, so a thirty-minute window holds two or three failures and flaps."
+    error_message = "Feed failures must alert per location and feed at three within a hundred minutes: a failing three-hour or daily feed is attempted every third ten-minute run late in a streak, so a shorter window holds one or two failures and the incident closes while the feed is still down."
   }
 
   assert {

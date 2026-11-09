@@ -18,7 +18,7 @@ from typing import Any, assert_never
 # Third-party imports
 import pandas as pd
 
-from shallweswim import api_types, events
+from shallweswim import api_types, events, plot_eligibility
 
 # Local imports
 from shallweswim import config as config_lib
@@ -62,9 +62,13 @@ DEFAULT_HISTORIC_TEMPS_START_YEAR = 2011
 # waits for it.
 PLOT_HARD_TIMEOUT = 300.0
 
-# Fewest rows worth plotting; a feed with fewer is not submitted.
-LIVE_PLOT_MIN_ROWS = 2
-HISTORIC_PLOT_MIN_ROWS = 10
+# Each plotted feed's test of whether its frame holds enough readings to plot.
+PLOT_ELIGIBILITY: dict[
+    feeds.FeedName, Callable[[pd.DataFrame], plot_eligibility.Eligibility]
+] = {
+    feeds.FEED_LIVE_TEMPS: plot_eligibility.live_temp_eligibility,
+    feeds.FEED_HISTORIC_TEMPS: plot_eligibility.historic_temp_eligibility,
+}
 
 # Data expiration periods
 EXPIRATION_PERIODS: dict[feeds.FeedName, datetime.timedelta] = {
@@ -399,53 +403,40 @@ class LocationDataManager:
         log_message = f"[{self.config.code}] {message}"
         logging.log(level, log_message, extra=extra)
 
-    def _plot_version(
-        self, feed_name: feeds.FeedName, min_rows: int
-    ) -> derived.FrameVersion | None:
-        """Return the frame version a feed's plot would be drawn from.
-
-        Args:
-            feed_name: The plotted feed.
-            min_rows: Fewest rows worth plotting.
-
-        Returns:
-            The feed's current frame version, or None when it has no frame or
-            too few rows to plot. Too few rows is not a job state: nothing is
-            submitted until a later frame has enough.
-        """
-        feed = self._feeds.get(feed_name)
-        version = derived.frame_version(feed)
-        if feed is None or version is None:
-            return None
-        rows = len(feed.values)
-        if rows < min_rows:
-            self.log(
-                f"Not plotting {feed_name}: {rows} rows, fewer than {min_rows}.",
-                logging.DEBUG,
-            )
-            return None
-        return version
-
-    def _needs_plot(self, feed_name: feeds.FeedName, min_rows: int) -> bool:
+    def _needs_plot(self, feed_name: feeds.FeedName) -> bool:
         """Whether a feed's plots need a new worker this cycle.
 
         True when the feed has a plottable frame and its job is absent, Ready
         for an older frame (stale), or Failed for an older frame or in an
         earlier cycle. Existing plots continue to be served meanwhile.
 
+        The frame is scanned for readings only when a submission is otherwise
+        due. Too few readings is not a job state and not an error: nothing is
+        submitted until a later frame has enough, and any earlier plot keeps
+        being served.
+
         Args:
-            feed_name: The plotted feed.
-            min_rows: Fewest rows worth plotting.
+            feed_name: The plotted feed, a key of `PLOT_ELIGIBILITY`.
 
         Returns:
             True if a worker should be submitted.
         """
-        version = self._plot_version(feed_name, min_rows)
-        if version is None:
+        feed = self._feeds.get(feed_name)
+        version = derived.frame_version(feed)
+        if feed is None or version is None:
             return False
-        return plot_jobs.should_submit(
+        if not plot_jobs.should_submit(
             self._plot_jobs.get(feed_name), version, self._cycle
-        )
+        ):
+            return False
+        eligibility = PLOT_ELIGIBILITY[feed_name](feed.values)
+        if not eligibility.ok:
+            self.log(
+                f"Not plotting {feed_name}: {eligibility.describe()}.",
+                logging.DEBUG,
+            )
+            return False
+        return True
 
     def _generate_plots(self, loop: asyncio.AbstractEventLoop) -> None:
         """Submit and collect plot generation tasks (non-blocking).
@@ -535,7 +526,7 @@ class LocationDataManager:
         historic_temp_source = self.config.historic_temp_source
         now = utc_now()
 
-        if self._needs_plot(feeds.FEED_LIVE_TEMPS, LIVE_PLOT_MIN_ROWS):
+        if self._needs_plot(feeds.FEED_LIVE_TEMPS):
             self._submit_plot(
                 loop,
                 feeds.FEED_LIVE_TEMPS,
@@ -545,7 +536,7 @@ class LocationDataManager:
                 live_temp_source.name if live_temp_source else None,
             )
 
-        if self._needs_plot(feeds.FEED_HISTORIC_TEMPS, HISTORIC_PLOT_MIN_ROWS):
+        if self._needs_plot(feeds.FEED_HISTORIC_TEMPS):
             self._submit_plot(
                 loop,
                 feeds.FEED_HISTORIC_TEMPS,

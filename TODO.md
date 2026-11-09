@@ -1,5 +1,11 @@
 # TODO
 
+## Active Follow-up
+
+- Consolidate the state and invariants work using the
+  [review handoff](design/refactoring-review-follow-up.md), which owns the
+  slice list and status.
+
 ## Product And UX
 
 ### Location Page Experience

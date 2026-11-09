@@ -13,7 +13,7 @@ from freezegun import freeze_time
 from matplotlib.figure import Figure
 
 from shallweswim import config as config_lib
-from shallweswim import plot, types, util
+from shallweswim import plot, plot_eligibility, types, util
 
 
 def test_save_fig_rejects_non_static_paths() -> None:
@@ -776,7 +776,7 @@ def test_a_trailing_blank_hour_does_not_shift_the_live_window() -> None:
     windowed = plot.live_temp_plot_frame(pd.concat([readings, blank_hour]))
 
     pd.testing.assert_frame_equal(windowed, plot.live_temp_plot_frame(readings))
-    assert windowed.index[0] == index[-1] - plot.LIVE_TEMP_PLOT_WINDOW
+    assert windowed.index[0] == index[-1] - plot_eligibility.LIVE_TEMP_PLOT_WINDOW
     assert windowed.index[-1] == index[-1]
 
 
@@ -807,7 +807,7 @@ def test_live_temp_plot_frame_windows_by_time(cadence_minutes: int) -> None:
     df = plot.live_temp_plot_frame(live_temps)
 
     last = index[-1]
-    assert df.index[0] == last - plot.LIVE_TEMP_PLOT_WINDOW
+    assert df.index[0] == last - plot_eligibility.LIVE_TEMP_PLOT_WINDOW
     assert df.index[-1] == last
     trend = df["2-hour MA"].dropna()
     half = plot.LIVE_TEMP_TREND_WINDOW / 2
@@ -883,3 +883,76 @@ def test_generate_live_temp_plot_windows_the_frame_once(
 
     assert b"<svg" in plot.generate_live_temp_plot(live_temps, "nyc", None)
     assert len(calls) == 1
+
+
+def _live_frame(times: list[str], values: list[float]) -> pd.DataFrame:
+    return pd.DataFrame({"water_temp": values}, index=pd.DatetimeIndex(times))
+
+
+def test_live_eligibility_accepts_exactly_two_readings_inside_the_window() -> None:
+    live_temps = _live_frame(["2025-04-20 10:00", "2025-04-22 10:00"], [55.0, 56.0])
+
+    assert plot_eligibility.live_temp_eligibility(live_temps).ok
+    plot.live_temp_plot_frame(live_temps)
+
+
+def test_live_eligibility_rejects_one_reading_inside_and_one_outside() -> None:
+    live_temps = _live_frame(["2025-04-20 09:59", "2025-04-22 10:00"], [55.0, 56.0])
+
+    assert not plot_eligibility.live_temp_eligibility(live_temps).ok
+    with pytest.raises(ValueError, match="Insufficient temperature data"):
+        plot.live_temp_plot_frame(live_temps)
+
+
+def test_live_eligibility_does_not_count_blank_rows() -> None:
+    live_temps = _live_frame(
+        ["2025-04-22 10:00", "2025-04-22 10:06", "2025-04-22 10:12"],
+        [55.0, np.nan, np.nan],
+    )
+
+    assert not plot_eligibility.live_temp_eligibility(live_temps).ok
+
+
+def test_live_eligibility_handles_an_empty_or_all_blank_frame() -> None:
+    assert not plot_eligibility.live_temp_eligibility(_live_frame([], [])).ok
+    assert not plot_eligibility.live_temp_eligibility(
+        _live_frame(["2025-04-22 10:00", "2025-04-22 10:06"], [np.nan, np.nan])
+    ).ok
+
+
+def test_historic_eligibility_counts_readings_not_rows() -> None:
+    minimum = plot_eligibility.HISTORIC_PLOT_MIN_READINGS
+    index = pd.date_range("2025-01-01", periods=minimum + 3, freq="h")
+    values = [50.0] * minimum + [np.nan] * 3
+
+    assert plot_eligibility.historic_temp_eligibility(
+        pd.DataFrame({"water_temp": values}, index=index)
+    ).ok
+    values[0] = np.nan
+    short = pd.DataFrame({"water_temp": values}, index=index)
+    assert not plot_eligibility.historic_temp_eligibility(short).ok
+    with pytest.raises(ValueError, match="Insufficient historical temperature data"):
+        plot.generate_historic_temp_plots(short, "tst", None)
+
+
+def test_eligibility_is_total_over_frames_it_cannot_read() -> None:
+    index = pd.date_range("2025-04-22 10:00", periods=12, freq="h")
+    for frame in (
+        pd.DataFrame({"air_temp": [55.0] * 12}, index=index),
+        pd.DataFrame({"water_temp": ["x"] * 12}, index=index),
+        pd.DataFrame({"water_temp": [55.0] * 12}),
+        pd.DataFrame(
+            [[55.0, 56.0]] * 12, columns=["water_temp", "water_temp"], index=index
+        ),
+    ):
+        assert not plot_eligibility.live_temp_eligibility(frame).ok
+        assert not plot_eligibility.historic_temp_eligibility(frame).ok
+
+
+def test_eligibility_reports_what_was_found() -> None:
+    live_temps = _live_frame(["2025-04-22 10:00", "2025-04-22 10:06"], [55.0, np.nan])
+
+    found = plot_eligibility.live_temp_eligibility(live_temps)
+
+    assert (found.readings, found.required) == (1, 2)
+    assert found.window_end == pd.Timestamp("2025-04-22 10:00")

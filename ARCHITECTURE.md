@@ -42,6 +42,7 @@ shallweswim/
 │   ├── ndbc.py          # NOAA NDBC (buoy temperatures)
 │   └── nwis.py          # USGS NWIS (river temps, discharge)
 ├── plot.py              # Chart generation (runs in process pool)
+├── plot_eligibility.py  # Enough readings to plot; shared by manager and worker, no Matplotlib
 └── util.py              # Shared utilities
 
 tests/                   # Unit and integration tests
@@ -782,9 +783,18 @@ frame version (`FrameVersion`: fetch timestamp and frame identity, from
   `update_once()` after a feed failure, so within one run a failed plot can
   be resubmitted for the same frame (pending: TODO.md, "Plot retry within
   one run").
-- **Too few rows** is not a state: a feed with fewer rows than its minimum
-  (`LIVE_PLOT_MIN_ROWS`, `HISTORIC_PLOT_MIN_ROWS`) is not submitted, logged at
-  DEBUG, until a later frame has enough.
+- **Too few readings** is not a state and not an error: a frame that the
+  plot's own window cannot draw is not submitted, logged at DEBUG, and any
+  earlier plot keeps being served under its own version until a later frame
+  has enough. `plot_eligibility.py` holds the test, shared with the worker
+  and free of Matplotlib so the serving process can apply it (the manager's
+  `PLOT_ELIGIBILITY` maps each plotted feed to its test, which is total: a
+  frame it cannot read has no readings, and the DEBUG log says how many it
+  found against how many it needs): the live plot
+  needs two readings inside the 48 hours ending at the latest reading, the
+  historic plots need ten rows holding a water temperature. Blank rows count
+  for neither. A worker that still raises, or returns a malformed result, is
+  an ERROR `plot_generation` failure.
 
 #### Feed Processing vs Plot Processing
 

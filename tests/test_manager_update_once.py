@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pandas as pd
 import pytest
 
+from shallweswim import events, plot_eligibility
 from shallweswim.clients.coops import CoopsApi
 from shallweswim.core import derived, feed_state, feeds, plot_jobs
 from shallweswim.core import manager as manager_module
@@ -426,11 +427,9 @@ async def test_too_few_rows_submits_nothing(caplog: pytest.LogCaptureFixture) ->
         manager._generate_plots(asyncio.get_running_loop())
 
     assert executor.futures(LIVE_WORKER) == []
-    assert not manager._needs_plot(
-        feeds.FEED_LIVE_TEMPS, manager_module.LIVE_PLOT_MIN_ROWS
-    )
+    assert not manager._needs_plot(feeds.FEED_LIVE_TEMPS)
     assert feeds.FEED_LIVE_TEMPS not in manager._plot_jobs
-    assert any("1 rows, fewer than 2" in r.getMessage() for r in caplog.records)
+    assert any("1 readings, needs 2" in r.getMessage() for r in caplog.records)
 
 
 def test_tide_frame_is_not_served_stale_after_an_unexpected_error(
@@ -541,3 +540,159 @@ def test_current_frame_is_not_served_stale_after_an_unexpected_error(
     state = manager._current_predictions.state
     assert isinstance(state, derived.Valid)
     assert state.version == first_version
+
+
+def _threaded_plotting_manager() -> LocationDataManager:
+    """A manager whose plot workers really run, in a thread pool."""
+    manager = seeded_manager()
+    manager._plot_jobs = {}
+    manager.process_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    manager._cycle = 0
+    return manager
+
+
+async def _plot_cycle(manager: LocationDataManager) -> None:
+    """One cycle's plot step, then the wait for every submitted plot."""
+    manager._cycle += 1
+    manager._generate_plots(asyncio.get_running_loop())
+    await manager.wait_for_plots(timeout=60)
+
+
+def _failed_plot_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if getattr(r, "operation", None) == events.OPERATION_PLOT_GENERATION
+        and getattr(r, "outcome", None) == events.OUTCOME_FAILED
+    ]
+
+
+def _sparse_live_frames() -> dict[str, pd.DataFrame]:
+    start = datetime.datetime(2026, 6, 2)
+    blank_tail = pd.DataFrame(
+        {"water_temp": [55.0, float("nan"), float("nan")]},
+        index=pd.date_range(start, periods=3, freq="6min"),
+    )
+    far_apart = pd.DataFrame(
+        {"water_temp": [55.0, 56.0]},
+        index=pd.DatetimeIndex([start, start + datetime.timedelta(hours=49)]),
+    )
+    return {"blank_tail": blank_tail, "far_apart": far_apart}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["blank_tail", "far_apart"])
+async def test_sparse_live_temps_keep_the_previous_plot_and_raise_no_alert(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    manager = _threaded_plotting_manager()
+    try:
+        await _plot_cycle(manager)
+        first_plot = manager.get_plot(feeds.PLOT_LIVE_TEMPS)
+        first_version = manager.get_plot_version(feeds.PLOT_LIVE_TEMPS)
+        assert first_plot is not None
+
+        live = _live_feed(manager)
+        seed_feed(
+            live, _sparse_live_frames()[case], FETCHED + datetime.timedelta(hours=1)
+        )
+        with caplog.at_level(logging.DEBUG):
+            await _plot_cycle(manager)
+            await _plot_cycle(manager)
+
+        assert _failed_plot_events(caplog) == []
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert manager.get_plot(feeds.PLOT_LIVE_TEMPS) == first_plot
+        assert manager.get_plot_version(feeds.PLOT_LIVE_TEMPS) == first_version
+        job = manager._plot_jobs[feeds.FEED_LIVE_TEMPS]
+        assert isinstance(job, plot_jobs.Ready)
+        assert job.for_version == first_version
+    finally:
+        manager.process_pool.shutdown()  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_a_later_live_frame_with_enough_readings_plots_and_advances() -> None:
+    manager = _threaded_plotting_manager()
+    try:
+        live = _live_feed(manager)
+        await _plot_cycle(manager)
+        first_version = manager.get_plot_version(feeds.PLOT_LIVE_TEMPS)
+
+        seed_feed(
+            live,
+            _sparse_live_frames()["blank_tail"],
+            FETCHED + datetime.timedelta(hours=1),
+        )
+        await _plot_cycle(manager)
+        assert manager.get_plot_version(feeds.PLOT_LIVE_TEMPS) == first_version
+
+        seed_feed(
+            live, live_temps_frame(offset=1.0), FETCHED + datetime.timedelta(hours=2)
+        )
+        await _plot_cycle(manager)
+
+        second_version = manager.get_plot_version(feeds.PLOT_LIVE_TEMPS)
+        assert second_version == derived.frame_version(live)
+        assert second_version != first_version
+        assert isinstance(manager._plot_jobs[feeds.FEED_LIVE_TEMPS], plot_jobs.Ready)
+    finally:
+        manager.process_pool.shutdown()  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_rendering_failure_still_logs_the_failed_event(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> bytes:
+        raise RuntimeError("renderer broke")
+
+    monkeypatch.setattr(manager_module, "_generate_live_temp_plot", boom)
+    manager = _threaded_plotting_manager()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            await _plot_cycle(manager)
+
+        [event] = _failed_plot_events(caplog)
+        assert event.levelno == logging.ERROR
+        assert "renderer broke" in event.getMessage()
+        assert isinstance(manager._plot_jobs[feeds.FEED_LIVE_TEMPS], plot_jobs.Failed)
+    finally:
+        manager.process_pool.shutdown()  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_a_frame_without_water_temp_submits_nothing() -> None:
+    manager, executor = _plotting_manager()
+    wrong = pd.DataFrame(
+        {"air_temp": [55.0, 56.0, 57.0]},
+        index=pd.date_range("2026-06-02", periods=3, freq="6min"),
+    )
+    seed_feed(_live_feed(manager), wrong, FETCHED + datetime.timedelta(hours=1))
+    historic = manager._feeds[feeds.FEED_HISTORIC_TEMPS]
+    assert historic is not None
+    seed_feed(historic, wrong, FETCHED + datetime.timedelta(hours=1))
+
+    manager._generate_plots(asyncio.get_running_loop())
+
+    assert executor.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_historic_rows_submit_nothing() -> None:
+    manager, executor = _plotting_manager()
+    historic = manager._feeds[feeds.FEED_HISTORIC_TEMPS]
+    assert historic is not None
+    rows = plot_eligibility.HISTORIC_PLOT_MIN_READINGS + 5
+    blank = pd.DataFrame(
+        {"water_temp": [float("nan")] * rows},
+        index=pd.date_range("2026-01-01", periods=rows, freq="h"),
+    )
+    nearly = blank.copy()
+    nearly.iloc[0, 0] = 50.0
+    for frame in (blank, nearly):
+        seed_feed(historic, frame, FETCHED + datetime.timedelta(hours=1))
+        manager._generate_plots(asyncio.get_running_loop())
+
+    assert executor.futures(HISTORIC_WORKER) == []
+    assert feeds.FEED_HISTORIC_TEMPS not in manager._plot_jobs

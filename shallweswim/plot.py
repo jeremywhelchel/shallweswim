@@ -34,6 +34,10 @@ from scipy.signal import find_peaks
 # Local imports
 from shallweswim import config as config_lib
 from shallweswim import types, util
+from shallweswim.plot_eligibility import (
+    historic_temp_eligibility,
+    live_temp_window,
+)
 
 # Re-export from util for backwards compatibility
 from shallweswim.util import get_current_chart_filename
@@ -694,28 +698,17 @@ def live_temp_plot(
     return ax
 
 
-LIVE_TEMP_PLOT_WINDOW = pd.Timedelta(hours=48)
 LIVE_TEMP_TREND_WINDOW = pd.Timedelta(hours=2)
 
 
 def _live_temp_window(live_temps: pd.DataFrame) -> pd.Series:
     """Return the water temperatures inside the plot window, at least two readings.
 
-    The window ends at the latest row holding a reading, not the latest row:
-    providers leave blank rows at the tail, which must neither push real
-    readings out of the window nor stretch it over empty hours. Blank rows
-    inside the window stay, so the plot shows the gap.
-
     Raises:
         ValueError: If fewer than two readings fall inside the window
     """
-    raw = live_temps["water_temp"].sort_index()
-    readings = raw.dropna()
-    if len(readings) >= 1:
-        end = cast(pd.DatetimeIndex, readings.index)[-1]
-        index = cast(pd.DatetimeIndex, raw.index)
-        raw = raw[(index >= end - LIVE_TEMP_PLOT_WINDOW) & (index <= end)].copy()
-    if raw.notna().sum() < 2:
+    raw, eligibility = live_temp_window(live_temps)
+    if not eligibility.ok:
         raise ValueError("Insufficient temperature data for plotting")
     return raw
 
@@ -972,7 +965,7 @@ def generate_historic_temp_plots(
             - "2mo": 2-month centered plot
             - "12mo": Full year plot
     """
-    if len(hist_temps) < 10:
+    if not historic_temp_eligibility(hist_temps).ok:
         raise ValueError("Insufficient historical temperature data for plotting")
 
     resolved_policy = _resolve_historic_temperature_plot_policy(policy)

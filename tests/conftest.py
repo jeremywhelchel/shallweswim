@@ -134,6 +134,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Run performance regression tests for request-path latency",
     )
+    parser.addoption(
+        "--run-gcs",
+        action="store_true",
+        default=False,
+        help=(
+            "Run live GCS conformance tests against the scratch bucket named "
+            "by SHALLWESWIM_GCS_CONFORMANCE_BUCKET"
+        ),
+    )
 
 
 # Tests must never reach the operator's buckets. Developer shells and the
@@ -165,6 +174,9 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     config.addinivalue_line(
         "markers", "performance: mark test as a request-path performance guardrail"
+    )
+    config.addinivalue_line(
+        "markers", "gcs: mark test as running against a live scratch GCS bucket"
     )
 
 
@@ -225,6 +237,12 @@ def pytest_collection_modifyitems(
         for item in items:
             if "performance" in item.keywords:
                 item.add_marker(skip_performance)
+
+    if not config.getoption("--run-gcs"):
+        skip_gcs = pytest.mark.skip(reason="Need --run-gcs option to run")
+        for item in items:
+            if "gcs" in item.keywords:
+                item.add_marker(skip_gcs)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

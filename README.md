@@ -335,6 +335,9 @@ npx --yes pnpm@10.18.3 --dir frontend test:e2e
 # Run optional performance guardrails
 uv run pytest tests/performance -v --run-performance
 
+# Run the live GCS conformance test against the scratch bucket
+SHALLWESWIM_GCS_CONFORMANCE_BUCKET=shallweswim-scratch uv run pytest --run-gcs -v tests/test_gcs_conformance.py
+
 # Run type checking
 uv run pyrefly check .
 
@@ -354,7 +357,7 @@ uv run pytest --cov=shallweswim
 uv run pytest --cov=shallweswim --cov-report=html
 ```
 
-Note: Integration tests connect to live external APIs (NOAA CO-OPS, NOAA NDBC, USGS NWIS, CSPF, Marine Institute Ireland, Irish Lights) and may occasionally fail if services are experiencing issues or data is temporarily unavailable. Browser tests are also opt-in; they use Playwright to run a real Chromium browser and are skipped unless `--run-browser` is passed.
+Note: Integration tests connect to live external APIs (NOAA CO-OPS, NOAA NDBC, USGS NWIS, CSPF, Marine Institute Ireland, Irish Lights) and may occasionally fail if services are experiencing issues or data is temporarily unavailable. Browser tests are also opt-in; they use Playwright to run a real Chromium browser and are skipped unless `--run-browser` is passed. The live GCS conformance test (`tests/test_gcs_conformance.py`) is opt-in too: it needs `--run-gcs` and `SHALLWESWIM_GCS_CONFORMANCE_BUCKET` naming the scratch bucket described in [`infra/README.md`](infra/README.md), and it deletes only the objects it creates; it refuses any bucket whose name does not contain `scratch`.
 
 #### Optional Browser Tests
 
@@ -798,6 +801,7 @@ The test suite uses a tiered strategy:
 | **Integration** | `test_*_integration.py` | Real external APIs | Real configs | No (`--run-integration`) |
 | **Browser Jinja** | `test_frontend_browser.py` | Mocked | Real templates/static assets | No (`--run-browser`) |
 | **React Browser Stack** | `test_react_stack_browser.py` | Mocked | Real FastAPI routes + built React app | No (`--run-browser`) |
+| **GCS Conformance** | `test_gcs_conformance.py` | Live scratch GCS bucket | None | No (`--run-gcs`) |
 
 **Key principles:**
 

@@ -429,6 +429,10 @@ Two error types for data availability, at different layers:
   - Client tests follow the same split. A provider that serves no `test_required` location (Marine Institute, Irish Lights, CSPF) wraps its live call in `skip_on_provider_outage` (`tests/helpers.py`): a timeout, a connection failure, or a `5xx` after the client's retries skips with the error as the reason, and a `429`, a `4xx`, a changed format, or a validation error still fails. CO-OPS, NDBC, and NWIS client tests fail on any error.
   - Run with: `uv run pytest -m integration --run-integration`
   - Teardown intentionally uses bounded waits for blocking external-API worker threads. Earlier unbounded cleanup caused GitHub Actions integration jobs to stall when live NOAA/USGS/NDBC calls hung. Local full-suite integration runs may finish all tests and still report unclosed socket `ResourceWarning`s during pytest teardown; preserve bounded cleanup unless CI behavior is revalidated.
+- **GCS Conformance Test**: Marked with `@pytest.mark.gcs` in `tests/test_gcs_conformance.py`.
+  - Runs the store protocol's touch and conditional-delete sequence against the real `GcsObjectStore` and a scratch bucket (`SHALLWESWIM_GCS_CONFORMANCE_BUCKET`), because the unit tests reach the GCS adapter only through mocks
+  - The same sequence runs against `MemoryObjectStore` in the default suite
+  - Run with: `SHALLWESWIM_GCS_CONFORMANCE_BUCKET=shallweswim-scratch uv run pytest --run-gcs -v tests/test_gcs_conformance.py`
 - **Performance Tests**: Marked with `@pytest.mark.performance` and kept in `tests/performance/`.
   - Use deterministic in-memory feed data, not live APIs
   - Guard important user-facing request paths against accidental feed-scale DataFrame work

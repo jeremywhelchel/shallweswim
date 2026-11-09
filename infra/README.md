@@ -16,6 +16,7 @@ applied from [monitoring/](monitoring/README.md).
 | store | one private bucket, `$SHALLWESWIM_ARCHIVE_BUCKET`, holding `archive/` and `published/` | created once, below |
 | image | one container image in Artifact Registry, built by Cloud Build | [`cloudbuild.yaml`](cloudbuild.yaml), submitted by [`build_and_deploy.sh`](build_and_deploy.sh) |
 | monitoring | log-based metrics, alert policies, dashboard | [`monitoring/`](monitoring/README.md), Terraform |
+| scratch bucket | `shallweswim-scratch`, for the live GCS conformance test | [`storage/`](storage/README.md), Terraform |
 
 The job and the scheduler keep their `capture` and `-hourly` names from when
 they were introduced; renaming deployed resources is a separate, disruptive
@@ -41,8 +42,8 @@ changes global `gcloud` configuration.
 | `shallweswim-capture-invoker` | triggers the job from Cloud Scheduler | invoker on the job |
 | `shallweswim-runtime` | runs the web service | `objectViewer` on the archive bucket |
 | `shallweswim-ci` | Cloud Build deploys | `run.developer`, `serviceAccountUser` on the job identity |
-| `shallweswim-terraform` | applies `monitoring/` | monitoring and state-bucket roles, see [`monitoring/README.md`](monitoring/README.md) |
-| `shallweswim-local-operator` | a person's machine or an agent's sandbox | below |
+| `shallweswim-terraform` | applies `monitoring/` and `storage/` | monitoring and state-bucket roles, see [`monitoring/README.md`](monitoring/README.md); the custom role `scratchBucketAdmin` (bucket permissions only, no object access; `roles/storage.admin` is a fallback that would also grant archive writes) for `storage/`, see [`storage/README.md`](storage/README.md) |
+| `shallweswim-local-operator` | a person's machine or an agent's sandbox | below; also `objectUser` on the scratch bucket |
 
 **The invariant: the job is the only production writer to the archive.** The
 web runtime identity holds `objectViewer` on the bucket and nothing more, and
@@ -126,7 +127,14 @@ gcloud storage buckets create "gs://$SHALLWESWIM_ARCHIVE_BUCKET" \
   --public-access-prevention
 ```
 
-Keep it separate from the Terraform state bucket. Never add a lifecycle rule
+A second bucket, `shallweswim-scratch`, exists only for the live GCS
+conformance test (`tests/test_gcs_conformance.py`, `--run-gcs`). It is
+defined in [`storage/`](storage/README.md), a Terraform root of its own,
+deletes objects after one day, and holds nothing but test leftovers; the
+local operator identity holds `objectUser` on it and the test creates, touches,
+and deletes only its own uniquely named objects.
+
+Keep the archive bucket separate from the Terraform state bucket. Never add a lifecycle rule
 that deletes objects: observations under `archive/` are retained
 indefinitely, and the job's own sweep is the only thing that removes
 superseded generations under `published/`. To stop capture, pause the

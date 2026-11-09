@@ -459,12 +459,6 @@ Notes:
 
 ### Test And Tooling Maintenance
 
-- Add an opt-in live GCS conformance test for the snapshot store protocol,
-  run against a scratch bucket only: a metadata patch (`touch`) advances an
-  object's metageneration and `updated` time without changing its content,
-  and a delete conditioned on the pre-touch generation and metageneration
-  fails with 412. The unit tests only exercise `GcsObjectStore` through
-  mocks.
 - Split tide/current query and manager tests out of `tests/test_data.py` once the
   tide-state API work lands. That file is becoming a broad data-layer catch-all;
   future coverage would be easier to maintain in focused modules such as

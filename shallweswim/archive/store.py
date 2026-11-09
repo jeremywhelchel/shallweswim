@@ -168,7 +168,11 @@ class MemoryObjectStore:
         self._lock = asyncio.Lock()
 
     def _stamp(self, key: str) -> None:
-        self._updated[key] = datetime.datetime.now(datetime.UTC)
+        now = datetime.datetime.now(datetime.UTC)
+        previous = self._updated.get(key)
+        if previous is not None and now <= previous:
+            now = previous + datetime.timedelta(microseconds=1)
+        self._updated[key] = now
         self._tokens[key] = str(next(self._counter))
 
     async def read(self, key: str) -> StoredObject | None:

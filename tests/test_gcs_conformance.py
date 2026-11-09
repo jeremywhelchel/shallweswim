@@ -70,7 +70,9 @@ async def run_touch_and_conditional_delete_sequence(
     assert touched_read.data == CONTENT
     [touched] = await store.list(prefix)
     assert touched.token != created.token
-    assert touched.updated_at >= created.updated_at
+    # Strictly later: GCS timestamps have at least millisecond precision and the
+    # create and the metadata patch are separate network round trips.
+    assert touched.updated_at > created.updated_at
     if assert_token_advanced is not None:
         assert_token_advanced(created.token, touched.token)
 

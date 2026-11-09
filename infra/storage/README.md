@@ -7,9 +7,9 @@ uniformly accessed, in the archive bucket's region, unversioned, and deletes
 objects after one day because it holds only test leftovers. It never holds
 application data and is unrelated to the archive bucket described in
 [`../README.md`](../README.md). Keep Terraform state in the state bucket from
-[`../monitoring/README.md`](../monitoring/README.md), under its own prefix.
+[`../monitoring/README.md`](../monitoring/README.md), under the prefix `storage`.
 
-## Required grant (owner action)
+## Required grant
 
 `shallweswim-terraform` needs permission to create and configure buckets, and
 nothing on objects. Create a project custom role holding only the bucket
@@ -25,8 +25,15 @@ gcloud projects add-iam-policy-binding "$CLOUDSDK_CORE_PROJECT" \
   --role="projects/$CLOUDSDK_CORE_PROJECT/roles/scratchBucketAdmin"
 ```
 
-This role is outside the local operator's conditional grant list in
-[`../README.md`](../README.md), so only the project owner can grant it.
+The local operator runs these commands (see [`../README.md`](../README.md)).
+
+Directly the role holds bucket create, get, update, and IAM-policy permissions
+and no object read or write. Because it is granted project-wide and includes
+`storage.buckets.setIamPolicy`, its effective authority is wider than its name:
+`shallweswim-terraform` can change IAM on every bucket in the project, the
+archive bucket included, and so can grant itself or others object access there.
+This is accepted because the account is reached only by impersonation from the
+operator, which already holds project IAM admin.
 
 `roles/storage.admin` on the project also works, but it is a fallback only: it
 grants full object write and delete on the archive bucket too, which breaks the

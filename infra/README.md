@@ -16,7 +16,7 @@ applied from [monitoring/](monitoring/README.md).
 | store | one private bucket, `$SHALLWESWIM_ARCHIVE_BUCKET`, holding `archive/` and `published/` | created once, below |
 | image | one container image in Artifact Registry, built by Cloud Build | [`cloudbuild.yaml`](cloudbuild.yaml), submitted by [`build_and_deploy.sh`](build_and_deploy.sh) |
 | monitoring | log-based metrics, alert policies, dashboard | [`monitoring/`](monitoring/README.md), Terraform |
-| scratch bucket | `shallweswim-scratch`, for the live GCS conformance test | [`storage/`](storage/README.md), Terraform |
+| scratch bucket | `shallweswim-scratch`, for the live GCS conformance test | [`storage/`](storage/README.md), Terraform (state prefix `storage` in the state bucket) |
 
 The job and the scheduler keep their `capture` and `-hourly` names from when
 they were introduced; renaming deployed resources is a separate, disruptive
@@ -42,7 +42,7 @@ changes global `gcloud` configuration.
 | `shallweswim-capture-invoker` | triggers the job from Cloud Scheduler | invoker on the job |
 | `shallweswim-runtime` | runs the web service | `objectViewer` on the archive bucket |
 | `shallweswim-ci` | Cloud Build deploys | `run.developer`, `serviceAccountUser` on the job identity |
-| `shallweswim-terraform` | applies `monitoring/` and `storage/` | monitoring and state-bucket roles, see [`monitoring/README.md`](monitoring/README.md); the custom role `scratchBucketAdmin` (bucket permissions only, no object access; `roles/storage.admin` is a fallback that would also grant archive writes) for `storage/`, see [`storage/README.md`](storage/README.md) |
+| `shallweswim-terraform` | applies `monitoring/` and `storage/` | monitoring and state-bucket roles, see [`monitoring/README.md`](monitoring/README.md); the custom role `scratchBucketAdmin` (direct permissions are bucket-level with no object access, but project-wide `setIamPolicy` lets it grant object access on any bucket, see storage README; `roles/storage.admin` is a fallback that would also grant archive writes) for `storage/`, see [`storage/README.md`](storage/README.md) |
 | `shallweswim-local-operator` | a person's machine or an agent's sandbox | below; also `objectUser` on the scratch bucket |
 
 **The invariant: the job is the only production writer to the archive.** The
@@ -65,7 +65,7 @@ purpose and never a side effect of running the app or the tests:
 | execute the capture job by hand, with argument overrides | `run.developer` |
 | manage monitoring by impersonating `shallweswim-terraform`: Terraform applies, and `gcloud ... --impersonate-service-account` for the few console-owned monitoring resources | `iam.serviceAccountTokenCreator` on that account |
 | open a bucket write window for itself | `bucketPolicyEditor` on the archive bucket, a custom role of `storage.buckets.getIamPolicy` and `storage.buckets.setIamPolicy` |
-| grant or revoke the application's own roles on the project, for the application's own identities | `resourcemanager.projectIamAdmin` conditioned with `modifiedGrantsByRole` to a fixed list of roles, below; it can never grant owner, editor, or anything outside the list |
+| grant or revoke roles on the project, create custom roles and service accounts, enable APIs | `resourcemanager.projectIamAdmin`, `iam.roleAdmin`, `iam.serviceAccountAdmin`, `serviceusage.serviceUsageAdmin`, below |
 
 It cannot write the archive by default, so no local run or test can touch
 the archive by accident. For a backfill, a repair, or deleting bad objects, a
@@ -86,32 +86,13 @@ matching `remove-iam-policy-binding` and the same `--condition` when tidying.
 Conditional bindings require uniform bucket-level access, which the bucket
 below is created with.
 
-The project-level grant is bounded the same way, by a condition rather than
-by trust: the operator may add or remove a binding only for a role in the
-list, so it can give the Terraform account a monitoring role or the job
-identity a storage role, and nothing else. The list is the roles the
-application's identities use:
-
-```text
-roles/monitoring.editor  roles/monitoring.viewer  roles/logging.configWriter
-roles/logging.viewer  roles/storage.objectViewer  roles/storage.objectUser
-roles/run.developer  roles/run.invoker  roles/iam.serviceAccountTokenCreator
-```
-
-Granting it is an owner action, once, with the condition from a file
-because its expression contains commas:
-
-```bash
-cat > operator-grants.yaml <<'EOF'
-title: operator-grants-app-roles
-description: The local operator may grant or revoke only the application's own roles.
-expression: api.getAttribute("iam.googleapis.com/modifiedGrantsByRole", []).hasOnly(["roles/monitoring.editor","roles/monitoring.viewer","roles/logging.configWriter","roles/logging.viewer","roles/storage.objectViewer","roles/storage.objectUser","roles/run.developer","roles/run.invoker","roles/iam.serviceAccountTokenCreator"])
-EOF
-gcloud projects add-iam-policy-binding "$CLOUDSDK_CORE_PROJECT" \
-  --member="serviceAccount:shallweswim-local-operator@$CLOUDSDK_CORE_PROJECT.iam.gserviceaccount.com" \
-  --role=roles/resourcemanager.projectIamAdmin \
-  --condition-from-file=operator-grants.yaml
-```
+The operator also holds `projectIamAdmin`, `roleAdmin`,
+`serviceAccountAdmin`, and `serviceUsageAdmin` on the project, unconditionally.
+It can grant any project role to the project's own identities, create and edit
+custom roles, create service accounts, and enable APIs, so IAM and
+infrastructure setup need no other account. Those are its direct roles; the
+effective authority is that the operator key is equivalent to project
+ownership within the project, and it is protected accordingly.
 
 ## The bucket
 

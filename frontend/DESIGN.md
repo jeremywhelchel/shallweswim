@@ -1514,7 +1514,15 @@ Current behavior:
   repeat interest.
 - Persist the chosen temperature unit. The dashboard, the locations page, and
   the embed all read it through `useTemperatureUnit`, falling back to the
-  location default, and follow a change made in another tab.
+  location default, and follow a change made in another tab. The latest
+  local selection applies to every subscriber immediately. If saving it
+  fails, that in-memory choice wins over the stored value; a later successful
+  save, an external change to the stored unit, whether or not this tab was
+  listening at the time (a `storage` event for the preference key whose old
+  and new values hold different units, or a stored unit that differs from the
+  one last observed when the first component mounts again), or a clear (a
+  `storage` event with a null key) replaces it. Other preferences changing
+  in the same stored value, and events for other keys, are ignored.
 
 Potential future persisted preferences:
 

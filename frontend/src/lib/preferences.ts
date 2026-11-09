@@ -20,11 +20,20 @@ let appVisitRecordedForThisPage = false;
 
 export function readAppPreferences(): AppPreferences {
   try {
-    const raw = window.localStorage.getItem(PREFERENCES_STORAGE_KEY);
-    if (!raw) {
-      return defaultPreferences();
-    }
+    return parseAppPreferences(
+      window.localStorage.getItem(PREFERENCES_STORAGE_KEY),
+    );
+  } catch {
+    return defaultPreferences();
+  }
+}
 
+/** The preferences a raw stored value (or a storage event's old/new value) holds. */
+export function parseAppPreferences(raw: string | null): AppPreferences {
+  if (!raw) {
+    return defaultPreferences();
+  }
+  try {
     return normalizePreferences(JSON.parse(raw));
   } catch {
     return defaultPreferences();

@@ -1,8 +1,9 @@
 # Follow-up to the state and invariants review
 
-Status: slice 1 (sparse-plot classification) is implemented on branch
-review-follow-up; slices 2 through 4 remain. This is the handoff to the agent returning to the work. Keep this file
-only while the follow-up needs sequencing. Contracts belong in the owning
+Status: slices 1 (sparse-plot classification) and 2 (failed preference
+write) are implemented on branch review-follow-up; slices 3 and 4 remain.
+This is the handoff to the agent returning to the work. Keep this file only
+while the follow-up needs sequencing. Contracts belong in the owning
 documents, with the pending marker required by ARCHITECTURE.md. Delete this
 file when the final slice lands; leave genuinely deferred items in TODO.md.
 

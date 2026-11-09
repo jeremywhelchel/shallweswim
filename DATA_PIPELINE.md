@@ -327,8 +327,9 @@ entry state and optional field to a golden JSON file per version
 (`tests/data/manifest_v<N>.json`), so a wire shape change arriving through a
 reused API type or a new feed or plot name fails until the version is bumped
 and a new golden recorded; a version's golden never changes.
-The bump is a cutover, not a migration: a manifest an older version wrote is
-superseded (`SupersededManifest`), and nothing reads its entries.
+This build reads only version 2. A manifest of an older version than a build
+reads is superseded (`SupersededManifest`), not migrated, and nothing reads
+its entries.
 
 - The job restores no schedule from it, so every feed fetches as on an empty
   store, and publishes with no base generation, so nothing is carried forward;
@@ -343,11 +344,47 @@ superseded (`SupersededManifest`), and nothing reads its entries.
 
 A manifest a newer version wrote, or one that does not parse at all, is an
 error for every reader: the job's run fails, a web load fails, and the sweep
-blocks. A deployed build of an older version therefore cannot read what a
-newer one publishes; the cutover is one-way, and the first run of the new
-build replaces the current generation. The reference deployment's order for
-it, and what rollback then requires, are in
-[infra/README.md](infra/README.md#deploying-a-manifest-schema-change).
+blocks. A build therefore cannot read what a build that writes a version it
+does not read publishes, which is why a schema change follows the next
+section.
+
+### Changing the manifest schema
+
+A change to the manifest contract keeps every deployed build, and every build
+rollback could return to, able to read every retained generation. It ships as
+two builds, each deployed by the ordinary deploy:
+
+1. A reader build accepts the current version and the next one in every
+   reader (schedule restoration and carry-forward in the job, the web load,
+   and the sweep's reachability), translating each into the same in-memory
+   states, and still writes the current version. Its reader tests parse a
+   hand-written fixture of the next version's manifest; the golden for the
+   version it writes stays as it is.
+2. Once the reader build is serving and publishing, a writer build raises
+   `SCHEMA_VERSION` and writes the next version, recording its golden
+   (`tests/data/manifest_v<N>.json`) from the wire-shape manifest
+   `tests/test_snapshot_model.py` serializes; that golden and the reader
+   build's fixture describe the same shape. The reader build reads what the
+   writer build writes, so carry-forward continues across the change and
+   rolling back is routing traffic to the reader build's revision, plus the
+   job's image when the writer is at fault.
+3. The previous version's reader is removed only when no retained generation
+   has that version (`RETAINED_GENERATION_AGE`, see "Garbage collection and
+   retention") and the reader build is no longer a rollback target. Until
+   then the objects and the reader build's image are both kept.
+
+A hard cutover, a build whose readers accept only the new version so that
+older generations are superseded as above, is the exception and needs a
+stated reason why the two builds cannot work. It costs one run with no
+carry-forward and no restored schedule, cold-start failures of the old
+service between promotion and the new revision, and a store rebuild for
+rollback; the reference deployment's order for it and that rollback are in
+[infra/README.md](infra/README.md#deploying-a-manifest-schema-change). Both
+halves of the two builds are required: a build that only adds a reader for
+the previous version still writes a format the build before it cannot read,
+so rollback would again need the store rebuilt. A change confined to the
+in-memory model needs no schema change at all; it gets an adapter at the
+load boundary (ARCHITECTURE.md "Typing").
 
 ### Carry-forward
 
@@ -838,8 +875,11 @@ how soon a due feed is noticed, not how often a feed is fetched.
   store's (see "Garbage collection and retention").
 - Rollback of a bad deploy that keeps the schema version is routing traffic
   to the previous revision. The store needs no change, and the job keeps
-  publishing throughout. Rollback across a schema version change needs the
-  store repaired ([infra/README.md](infra/README.md#deploying-a-manifest-schema-change)).
+  publishing throughout. Rollback across a writer build of a schema change
+  is the same traffic change, because the reader build reads both versions
+  (see "Changing the manifest schema"); rollback across a hard cutover needs
+  the store repaired
+  ([infra/README.md](infra/README.md#deploying-a-manifest-schema-change)).
 
 ## Deep history
 

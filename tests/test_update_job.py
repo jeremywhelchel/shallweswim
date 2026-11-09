@@ -758,7 +758,10 @@ def _downgrade_current_manifest_to_schema_v1(store: MemoryObjectStore) -> str:
 def test_a_superseded_current_manifest_restores_nothing_so_every_feed_fetches(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The schema cutover: an older version's generation is no base at all.
+    """A build that reads only the newer version has no base in an older one.
+
+    The current generation was written by an older schema version, so it is
+    superseded here and nothing is carried from it.
 
     With the one-minute cadence every feed would be held by its restored
     schedule; restoring nothing instead, the run fetches every feed as on an

@@ -642,7 +642,10 @@ rules, the swap, and the load event are in
 [DATA_PIPELINE.md](DATA_PIPELINE.md#the-web-servers). To roll back a deploy
 that keeps the manifest schema version, route traffic to the previous
 revision; the store needs no change, and the job keeps publishing throughout.
-A schema version change deploys and rolls back by
+A manifest schema change ships as a reader build and then a writer build,
+each deployed and rolled back the same way
+([DATA_PIPELINE.md](DATA_PIPELINE.md#changing-the-manifest-schema)); only a
+hard cutover deploys and rolls back by
 [infra/README.md](infra/README.md#deploying-a-manifest-schema-change).
 
 ##### Comparing The Published Bundle With A Local Fetch

@@ -1,11 +1,5 @@
 # TODO
 
-## Active Follow-up
-
-- Consolidate the state and invariants work using the
-  [review handoff](design/refactoring-review-follow-up.md), which owns the
-  slice list and status.
-
 ## Product And UX
 
 ### Location Page Experience
@@ -352,6 +346,11 @@ Notes:
   `generation_id`, `observed_at`, `source_identity`) that could become unbounded
   metric labels if a log-based metric used them. Bound which fields may become
   labels.
+- Client ERRORs are tagged as feed failures, including the catch-alls that
+  also catch defects in our own parsing code, so such a defect pages through
+  repeated feed failures rather than application error. Distinguish expected
+  unavailability, upstream failure, and internal defect at typed exception
+  boundaries; do not just drop the exclusions and restore duplicate pages.
 
 ### Runtime And Deployment
 
@@ -404,6 +403,22 @@ Notes:
 - At publish, a current pointer naming a missing manifest is treated as no base
   without a log (`snapshot/publish.py` matches `None` into the same branch as a
   readable manifest). Log a WARNING.
+- `FilesystemObjectStore.list(prefix)` lists nothing for a prefix that is not
+  a directory, while `MemoryObjectStore.list` matches by string prefix. Callers
+  pass directory prefixes today; make the two agree or document the contract.
+- The sweep deletes expired manifests with an unconditional `delete`. That is
+  safe only because a manifest is written once and never rewritten, and
+  because a publisher promotes within `RETAINED_GENERATION_AGE` of writing
+  its manifest, so a manifest is never expired by age before it can become
+  current; give it the listing's token if manifests ever become mutable.
+- Publish returns `unchanged` without checking that the objects the current
+  manifest references still exist, so an object removed outside the protocol
+  (by hand) is not rewritten until an assembled manifest differs.
+- Document a recovery procedure for a current generation that names a missing
+  object. A later publish with the same content returns `unchanged` and never
+  rewrites the object, and there is no documented way to force a republish;
+  add one (in infra/README.md beside the other store repairs) and the
+  mechanism it needs.
 - The startup probe budget (30 s delay plus 6 probes 15 s apart, about 120 s, in
   `infra/service.yaml`) only just fits one failed snapshot load plus a retry,
   and nothing tracks cold-load time growth against the 20 s refresh timeout. Add
@@ -444,6 +459,12 @@ Notes:
 
 ### Test And Tooling Maintenance
 
+- Add an opt-in live GCS conformance test for the snapshot store protocol,
+  run against a scratch bucket only: a metadata patch (`touch`) advances an
+  object's metageneration and `updated` time without changing its content,
+  and a delete conditioned on the pre-touch generation and metageneration
+  fails with 412. The unit tests only exercise `GcsObjectStore` through
+  mocks.
 - Split tide/current query and manager tests out of `tests/test_data.py` once the
   tide-state API work lands. That file is becoming a broad data-layer catch-all;
   future coverage would be easier to maintain in focused modules such as

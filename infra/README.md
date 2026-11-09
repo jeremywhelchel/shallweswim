@@ -149,7 +149,9 @@ gcloud iam service-accounts create shallweswim-capture-invoker \
 
 Grant the job identity object access to the archive bucket only. The
 bucket-scoped object role permits the generation-conditional reads and
-replacements the merge path needs without granting bucket administration.
+replacements the merge path needs, the metadata patch that touches a reused
+snapshot object, and the conditional deletes the sweep makes, without
+granting bucket administration.
 
 ```bash
 gcloud storage buckets add-iam-policy-binding \
@@ -247,8 +249,12 @@ the service on the existing image `TAG` (`_DEPLOY` at `job` or `service`,
 `_IMAGE_TAG` at `TAG`), from the manifests in the checkout it submits. The
 build runs as `shallweswim-ci`, passed with `--service-account`; the project,
 region, and bucket reach the manifests as substitutions, and the image tag is
-the build id, or `TAG` in the two deploy-only modes. A build that changes the manifest schema version deploys by the procedure
-in [Deploying a manifest schema change](#deploying-a-manifest-schema-change)
+the build id, or `TAG` in the two deploy-only modes. Both builds of a
+manifest schema change deploy this way, because each reads what the other
+writes ([DATA_PIPELINE.md](../DATA_PIPELINE.md) "Changing the manifest
+schema"). Only a hard cutover, a build that reads no generation the deployed
+build writes, deploys by the procedure in
+[Deploying a manifest schema change](#deploying-a-manifest-schema-change)
 instead.
 
 The manifests set the application's variables. The job manifest sets three:
@@ -485,8 +491,14 @@ lifecycle rule to it; observations are retained indefinitely.
 
 ## Deploying a manifest schema change
 
-A build that raises `SCHEMA_VERSION` ([DATA_PIPELINE.md](../DATA_PIPELINE.md)
-"What a manifest carries") cannot go out through `build_and_deploy.sh` alone.
+A schema change normally ships as a reader build and then a writer build,
+each deployed by `build_and_deploy.sh` with no store change
+([DATA_PIPELINE.md](../DATA_PIPELINE.md) "Changing the manifest schema").
+This procedure is for the exception that pipeline document allows, a hard
+cutover: a build whose readers accept only a new `SCHEMA_VERSION`. The
+deploy modes order such a build's rollout; they do not make it compatible,
+and the costs below are the cutover's. Such a build cannot go out through
+`build_and_deploy.sh` alone.
 Cloud Build deploys the service first, and a new revision reads the current
 generation as superseded, loads nothing, and fails its
 `/api/healthy?startup` probe; the build stops there, the job keeps its old

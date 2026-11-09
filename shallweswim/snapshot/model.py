@@ -184,9 +184,9 @@ class ManifestHeader(BaseModel):
 class SupersededManifest:
     """A manifest an older schema version wrote, which this code does not read.
 
-    The upgrade to a new schema version is a cutover: such a manifest is
-    superseded, never migrated. The job publishes as if no generation existed,
-    the web serves nothing from it, and the sweep collects it by its age.
+    Such a manifest is superseded, never migrated. The job publishes as if
+    no generation existed, the web serves nothing from it, and the sweep
+    collects it by its age.
     """
 
     header: ManifestHeader

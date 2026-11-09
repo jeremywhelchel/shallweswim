@@ -11,7 +11,7 @@ if [ ! -f infra/cloudbuild.yaml ]; then
 fi
 
 # With no argument the build deploys the service and then the job. The other
-# modes serve a manifest schema change, which deploys the job before the
+# modes serve a manifest schema hard cutover, which deploys the job before the
 # service (infra/README.md, "Deploying a manifest schema change"):
 #   --build-only          build and push the image, deploy nothing, and print
 #                         the image tag (cloudbuild.yaml's _DEPLOY at "0").

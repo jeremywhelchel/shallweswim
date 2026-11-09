@@ -302,18 +302,32 @@ Tide source contract:
   - Use `model_config = ConfigDict(...)` for model configuration.
 - **Pandas**: When passing DataFrames, use `pandera` models or clear docstrings to describe the expected columns.
 - **State**: A lifecycle (a feed's schedule, a plot job, a loaded generation,
-  a fetch in the browser) is one explicit value, never a combination of
-  nullable fields, booleans, or timestamps that readers interpret. Model it as
-  a union of frozen dataclasses, one per state, each carrying only the fields
-  that state has, so an illegal combination cannot be constructed. In
-  TypeScript the same shape is a discriminated union on a `kind` field.
-  Transitions are pure functions of the current state, the event, and the
-  clock passed as a parameter, so a transition table is testable without
-  patching time. Readers dispatch with an exhaustive `match` (or `switch`)
-  that ends in `assert_never` (or a `never` check), never by testing which
-  fields are `None`. When a state crosses a process boundary, the persisted
-  form carries the same discriminator as the in-memory form, so restoring it
-  is a constructor call rather than a reconstruction from its parts.
+  a fetch in the browser) has named states, the invariants each state holds,
+  and named transitions between them, never a combination of nullable
+  fields, booleans, or timestamps whose meaning each reader reconstructs.
+  Model the states as a union of frozen dataclasses, one per state, each
+  carrying only the fields that state has, when that removes combinations
+  that could otherwise be constructed and would be wrong, or when several
+  consumers would otherwise each interpret the same fields. In TypeScript the
+  same shape is a discriminated union on a `kind` field. A simple optional
+  value, such as a reading that may be missing, and facts that vary
+  independently of each other stay plain fields where that is the clearest
+  representation. Transitions are pure functions of the current state, the
+  event, and the clock passed as a parameter, so a transition table is
+  testable without patching time. Readers of a closed union dispatch with an
+  exhaustive `match` (or `switch`) that ends in `assert_never` (or a `never`
+  check), never by testing which fields are `None`. The persisted form of a
+  state is a separate decision from its in-memory form: it may carry the same
+  discriminator when that makes restoring it a constructor call, but when
+  matching the in-memory shape would change a wire format that older readers
+  still need, an adapter at the boundary that translates the existing form
+  into the states is the preferred design (DATA_PIPELINE.md "Changing the
+  manifest schema"). The rule exists because a lifecycle spread across
+  fields lets writers build combinations no state has and lets readers
+  disagree about what the fields mean; it is not a rule against optional
+  fields. Representation and wire format stay separate so that a local
+  modeling improvement never forces a deployment cutover that a compatible
+  reader would avoid.
 
 ### Asynchronous Programming
 
@@ -421,6 +435,14 @@ Two error types for data availability, at different layers:
   - Run separately with: `uv run pytest tests/performance -v --run-performance`
   - GitHub Actions runs them on every push and pull request, plus a weekly
     schedule and manual dispatch
+- **Test the consumed guarantee**: A result another layer interprets is
+  tested where that layer consumes it, such as the collector's event for a
+  worker's failure or a loader reading a generation a concurrent sweep
+  touched, not only in the producer's unit. A change to observable output or
+  an operational outcome is stated as a behavior change, with a before and
+  after example and the boundary test that pins it. A golden file or a
+  source-text check proves the shapes and literal forms it covers and is
+  described as no more than that.
 - **Fixtures**: Use `conftest.py` for shared fixtures.
 - **Warnings as Errors**: Pytest treats all warnings as errors (`filterwarnings = ["error"]`).
   - New warnings fail tests immediately, forcing explicit decisions

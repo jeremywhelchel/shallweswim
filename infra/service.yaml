@@ -12,7 +12,7 @@
 # SHALLWESWIM_ARCHIVE_BUCKET (writes), SHALLWESWIM_ARCHIVE_READ_BUCKET (archive
 # hydration), or SHALLWESWIM_SNAPSHOT_PUBLISH; the capture job remains the only
 # writer. Rollback is routing traffic back to the previous revision, with no
-# store change, unless the manifest schema version changed; see
+# store change, unless the build was a manifest schema hard cutover; see
 # infra/README.md "Deploying a manifest schema change".
 # Docs: https://cloud.google.com/run/docs/reference/yaml/v1
 apiVersion: serving.knative.dev/v1

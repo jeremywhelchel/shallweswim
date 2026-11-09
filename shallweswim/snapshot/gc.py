@@ -59,13 +59,13 @@ a newer schema version wrote is unparsable here too: its references are
 unknown, and it may be the generation a newer build serves.
 
 A manifest an older schema version wrote (`SupersededManifest`) does not
-block. Schema upgrades are cutovers: this build neither reads nor serves such
-a generation, so the sweep reads only its header, retains and deletes it by
-the same age rule as any generation (and keeps it while the current pointer
-names it), and lets it protect none of its objects. Those objects stay
-protected by `OBJECT_SAFETY_AGE` and by every parsable retained manifest that
-references them, which includes a generation of this version that reuses one,
-so only objects that nothing but superseded generations references become
+block. This build neither reads nor serves such a generation, so the sweep
+reads only its header, retains and deletes it by the same age rule as any
+generation (and keeps it while the current pointer names it), and lets it
+protect none of its objects. Those objects stay protected by
+`OBJECT_SAFETY_AGE` and by every parsable retained manifest that references
+them, which includes a generation of this version that reuses one, so only
+objects that nothing but superseded generations references become
 collectable.
 
 That holds only once this version has promoted a generation. While the

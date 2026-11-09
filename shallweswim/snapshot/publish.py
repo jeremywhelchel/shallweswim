@@ -542,7 +542,7 @@ async def publish(
             previous_generation_id = pointer.generation_id
             match await store.read_manifest(pointer.manifest_key):
                 case SupersededManifest(header=header):
-                    # The cutover to a new schema carries nothing forward.
+                    # A superseded generation carries nothing forward.
                     logging.warning(
                         f"[snapshot] Current generation {header.generation_id} has"
                         f" superseded schema version {header.schema_version};"

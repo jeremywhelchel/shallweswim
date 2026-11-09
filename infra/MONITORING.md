@@ -55,7 +55,7 @@ pipeline event means; this table is the map from event to metric.
 | `updater` / `backfill` | the backfill walk's summary (`update.py`) | `success`, `partial`, `failed` | as `run` | none, deliberately: a hand-run walk must not look like a scheduled run |
 | `snapshot` / `publish` | each publish attempt (`snapshot/publish.py`) | `success`, `unchanged`, `skipped`, `failed` | `generation_id`, `duration_ms`, `record_count` as objects written, `run_id` | `snapshot_publishes`, `snapshot_publish_duration_ms` |
 | `snapshot` / `freshness` | one per location and configured feed per publish | `success`, `held` (not due, entry fetched), `carried` (failed, unreached, or held with a failing entry), `stale` (carried past the feed's own interval plus the health buffer), `absent` | `location`, `feed`, `age_seconds` (none when absent) | `snapshot_feed_age_seconds` |
-| `snapshot` / `gc` | the sweep after each publish (`snapshot/gc.py`) | `success`, `blocked` (an unparsable manifest, including one a newer schema version wrote, kept every object; logged at ERROR naming it, and it repeats every run until the manifest is removed; an older schema version's manifest never blocks), `deferred` (the current pointer names an older schema version's manifest, which a previous build may still serve, so no object was deleted; logged at WARNING, and it lasts until the new version promotes a generation), `failed` | `duration_ms`, `record_count` as objects deleted (on GCS it can fall short when a retried delete finds the object already gone), `skipped_count` as deletion candidates the store refused because they changed after the listing (a concurrent publisher's touch, or a GCS lifecycle or Autoclass metadata change; a candidate already gone is not counted) | `snapshot_gcs` |
+| `snapshot` / `gc` | the sweep after each publish (`snapshot/gc.py`) | `success`, `blocked` (an unparsable manifest, including one a newer schema version wrote, kept every object; logged at ERROR naming it, and it repeats every run until the manifest is removed; an older schema version's manifest never blocks), `deferred` (the current pointer names an older schema version's manifest, which a previous build may still serve, so no object was deleted; logged at WARNING, and it lasts until the new version promotes a generation), `failed` | `duration_ms`, `record_count` as objects deleted (on GCS it can fall short when a retried delete finds the object already gone), `skipped_count` as deletion candidates the store refused because they changed after the listing (a concurrent publisher's touch, or any metadata change made outside this code; a candidate already gone is not counted) | `snapshot_gcs` |
 | `snapshot` / `load` | each web server load that does work (`snapshot/refresh.py`) | `success`, `failed` | `generation_id` (on failure, the generation being loaded, or the one still served if the pointer read failed), `duration_ms`, `record_count` as objects read, `age_seconds` as publication-to-load lag | `snapshot_loads`, `snapshot_load_duration_ms`, `snapshot_load_lag_seconds` |
 
 `/api/status` reports per-feed health for a person reading it and is not a
@@ -113,9 +113,9 @@ shadow, which the table marks: it opens incidents and notifies nobody
 
 Why the promoted ones page: each threshold was first run for forty hours of
 the ten-minute cadence with no channel attached, and none fired except the
-load lag policy at the cutover itself, which was a real gap. A page that turns out
-to be an operator's own deploy is acceptable, because it is easy to
-attribute; a policy that pages nobody catches nothing. A new policy starts
+load lag policy on a load while the job was paused for a deploy, which was a
+real gap. A page that turns out to be an operator's own deploy is acceptable,
+because it is easy to attribute; a policy that pages nobody catches nothing. A new policy starts
 without channels and is promoted the same way (monitoring/README.md).
 
 The channels are created in the console and referenced by id from the

@@ -331,10 +331,11 @@ def test_every_feed_and_plot_name_is_in_the_wire_shape_manifest() -> None:
 def test_manifest_wire_shape_matches_the_golden_for_its_version() -> None:
     path = _golden_path(SCHEMA_VERSION)
     message = (
-        f"the manifest wire shape changed ({path.name}); if intended, bump "
-        "SCHEMA_VERSION and re-record the golden for the new version; never "
-        "update the golden under the same version (DATA_PIPELINE.md, "
-        '"What a manifest carries")'
+        f"the manifest wire shape changed ({path.name}); a wire change ships "
+        "as a reader build that accepts both versions, then a writer build "
+        "that bumps SCHEMA_VERSION and records the golden for the new "
+        "version; never update the golden under the same version "
+        '(DATA_PIPELINE.md, "Changing the manifest schema")'
     )
     assert path.exists(), message
     golden_text = path.read_text()

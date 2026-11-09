@@ -20,8 +20,8 @@ substitutions:
   # selected logs that it is skipped and exits successfully without touching
   # its resource. build_and_deploy.sh --build-only passes "0", and
   # --deploy-job and --deploy-service pass "job" and "service", for a manifest
-  # schema change (infra/README.md, "Deploying a manifest schema change"); the
-  # default keeps every other build deploying both.
+  # schema hard cutover (infra/README.md, "Deploying a manifest schema
+  # change"); the default keeps every other build deploying both.
   _DEPLOY: "1"
   # An existing image tag to deploy instead of building. Empty by default, so
   # the build pushes a new image tagged with the build id and deploys that;

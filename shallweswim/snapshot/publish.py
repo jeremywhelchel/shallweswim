@@ -3,7 +3,23 @@
 Objects are written first, the manifest second, and the current pointer last,
 conditionally, so readers see either the complete previous generation or the
 complete new one. A generation whose objects and metadata all match the
-current one is not published at all.
+current one is not published at all, provided the store still has every
+object it references.
+
+That proviso is the repair for an object removed outside the protocol (by
+hand, not by the sweep). Assembly existence-checks every carried object (see
+below); on the unchanged path the run's own objects are existence-checked
+too, one metadata request each, concurrently. Production rarely takes that
+path, since live temperatures change nearly every run, so the checks cost
+little; a repair then spends a second request per object on the write
+path's touch, which a path this rare does not justify code to avoid. When one of the run's own objects is missing, a WARNING names the
+missing keys, and the run publishes through the normal write path: the write
+recreates the object, a new manifest is written, and the pointer is promoted
+conditionally, so the new generation names the broken one as its previous.
+A carried object cannot be recreated, since this run holds no frame for it;
+its entry is dropped, and the feed is absent from the generation until its
+next successful fetch, which may be several runs away while its upstream is
+down.
 
 Objects are written or touched concurrently, and every one completes before
 the manifest is written. An object whose content is already stored is reused
@@ -360,6 +376,15 @@ def _without_missing(
     return LocationManifest(feeds=feeds, plots=plots)
 
 
+async def _missing(store: SnapshotStore, keys: list[str]) -> set[str]:
+    """The keys the store lacks, checked with one metadata request each, concurrently.
+
+    A store error propagates.
+    """
+    present = await asyncio.gather(*(store.object_exists(key) for key in keys))
+    return {key for key, exists in zip(keys, present, strict=True) if not exists}
+
+
 async def _assemble(
     store: SnapshotStore,
     locations: dict[str, LocationManifest],
@@ -393,8 +418,7 @@ async def _assemble(
 
     assembled = assemble()
     carried = sorted(_carried_keys(manifests(assembled), objects))
-    present = await asyncio.gather(*(store.object_exists(key) for key in carried))
-    missing = {key for key, exists in zip(carried, present, strict=True) if not exists}
+    missing = await _missing(store, carried)
     if not missing:
         return assembled
     bases = {
@@ -519,16 +543,20 @@ async def publish(
         now: The timezone-aware publication instant.
 
     Returns:
-        The attempt's outcome: `success`, `unchanged` when nothing was written,
-        `skipped` when assembly produced a manifest referencing no object at
-        all, or `failed` when a newer publisher promoted first. One structured
-        `snapshot.publish` event is logged per attempt that reaches the store,
-        and one `snapshot.freshness` event per location and configured feed
-        once the manifest is assembled.
+        The attempt's outcome: `success`, `unchanged` when nothing was written
+        because the assembled manifest matches the current one and every
+        object it references exists, `skipped` when assembly produced a
+        manifest referencing no object at all, or `failed` when a newer
+        publisher promoted first. One structured `snapshot.publish` event is
+        logged per attempt that reaches the store, and one
+        `snapshot.freshness` event per location and configured feed once the
+        manifest is assembled.
 
     Raises:
         Exception: Any store or serialization failure, after logging the failed
-            event; the caller decides whether the run continues.
+            event; the caller decides whether the run continues. An existence
+            check that fails is such a store failure, on the unchanged path
+            as during assembly.
     """
     started_at = time.monotonic()
     new_generation_id = generation_id(now, run_id)
@@ -592,10 +620,24 @@ async def publish(
             logging.warning("No location holds data; nothing to publish")
             return result
 
-        if (
+        unchanged = (
             current_manifest is not None
             and current_manifest.locations == manifest.locations
-        ):
+        )
+        # Assembly checked every carried object; on the unchanged path the
+        # run's own objects are checked too, so one removed outside the
+        # protocol is recreated by the write path below. The repair WARNING
+        # carries no structured fields: the publish event that follows is the
+        # attempt's one completion event.
+        missing_own = await _missing(store, sorted(objects)) if unchanged else set()
+        if missing_own:
+            logging.warning(
+                f"[snapshot] Current generation {previous_generation_id} references"
+                f" {len(missing_own)} missing object(s) this run serialized:"
+                f" {', '.join(sorted(missing_own))}; publishing a new generation"
+                f" to recreate them (run {run_id})"
+            )
+        elif unchanged:
             result = PublishResult(
                 events.OUTCOME_UNCHANGED,
                 new_generation_id,

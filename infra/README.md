@@ -400,6 +400,49 @@ A `partial` run, some feeds published and some stations unavailable, exits
 zero by design, so a successful execution does not by itself mean every feed
 was captured; check the run summary event (MONITORING.md "Log queries").
 
+### Repairing a missing published object
+
+An object under `published/objects/` that the current generation references
+can disappear outside the publish and sweep protocol, for example by a manual
+delete. Every load of that generation then fails.
+
+Symptoms: the service's load events have outcome `failed` with a message
+naming `Snapshot object missing: published/objects/...`, the Snapshot load
+failures policy may open, and the instances keep serving the generation they
+loaded before, so the load lag grows while the pointer stays put. Confirm
+with the load and publish queries in MONITORING.md "Log queries": the load
+query shows the failures and the generation they name, and the job's
+publish events (`jsonPayload.operation="publish"` on the job resource)
+show whether the runs since are `unchanged`.
+
+Repair: run the job once, or wait for the next scheduled run:
+
+```bash
+gcloud run jobs execute shallweswim-capture --region="$CLOUDSDK_RUN_REGION" --wait
+```
+
+A run whose content matches the current generation checks that every object
+it serialized still exists; when one is missing it logs a WARNING beginning
+`[snapshot] Current generation ... references ... missing object(s)` with the
+keys, rewrites the object, and promotes a new generation through the normal
+conditional promotion. A run whose content differs publishes a new generation
+anyway, and the write recreates any object it serialized. No flag is needed,
+and the store is never cleared.
+
+Afterwards: the execution's events (MONITORING.md "Log queries", one
+execution's events) show a publish event with outcome `success` naming a new
+generation id, and the load query shows a `success` load whose message names
+that generation on each instance within a refresh interval.
+
+Limitations: only an object the run serializes can be recreated, which is
+every feed the run fetched and every plot it drew. A missing object of a feed
+the run did not fetch (held until its next due time, or failing upstream) is
+dropped from the new generation with a WARNING naming the feed and key, and
+that feed is `absent` in the freshness events until its next successful
+fetch; while its upstream is down it stays absent, and the publish still
+succeeds. To bring every feed back at once instead of waiting for its
+schedule, use the full-history run above, which fetches every feed.
+
 ## Validation
 
 After the first scheduled runs:

@@ -282,8 +282,16 @@ manifest second, and the pointer last, replaced conditionally against the
 version the publisher read when publication began, so a reader sees either the
 whole previous generation or the whole new one, and two publishers cannot move
 the pointer backward. A manifest whose locations equal the current manifest's
-is not written at all: the publish outcome is `unchanged`. A run in which no
-location holds data publishes nothing and reports `skipped`.
+is not written at all: the publish outcome is `unchanged`, but only after
+each object the run serialized is checked with one metadata request
+(concurrently; carried objects were checked at assembly, see
+[Carry-forward](#carry-forward)). If one is missing, removed outside the
+protocol, a WARNING names the keys and the run publishes through the normal
+path instead, so the write recreates the object and a new generation is
+promoted conditionally (infra/README.md "Repairing a missing published
+object"). The check runs only on that path, which a run rarely takes, since
+live temperatures change nearly every run. A run in which no location holds
+data publishes nothing and reports `skipped`.
 
 The generation id is `<published_at to the second, UTC>-<run_id>`, sortable
 and unique across publishers starting in the same second.
@@ -982,8 +990,9 @@ variables from the environment. What the suite pins:
   carried across a source change or for an unconfigured feed. Per feed the
   newer of the base entry and the run's result is published, including a
   failure against a newer fetched entry. A carried object missing from the
-  store leaves its feed with no base. One freshness event per configured feed
-  per run.
+  store leaves its feed with no base, absent until its next fetch; an own
+  object missing on the unchanged path is recreated by a new generation. One
+  freshness event per configured feed per run.
 - Loading is incremental, a failed check waits a full interval, concurrent
   requests never duplicate a check, and a request in flight during a swap
   finishes on one whole generation. The web lifespan constructs no fetching

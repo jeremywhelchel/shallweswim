@@ -963,14 +963,19 @@ async def test_a_carried_object_that_exists_is_carried_unchanged() -> None:
         result = await publish(store, held, run_id="run-2", now=LATER)
 
     assert result.outcome == "unchanged"
-    # Only what the run carries is checked: the held feed and its plot.
+    # Assembly checks what the run carries, the held feed and its plot, first;
+    # the unchanged path then checks the run's own objects. Each key once.
     base_location = base.locations["nyc"]
-    assert sorted(checked) == sorted(
-        [
-            base_location.feeds[FeedName.LIVE_TEMPS].key,
-            base_location.plots[PlotName.LIVE_TEMPS].key,
-        ]
-    )
+    carried = [
+        base_location.feeds[FeedName.LIVE_TEMPS].key,
+        base_location.plots[PlotName.LIVE_TEMPS].key,
+    ]
+    assert sorted(checked[:2]) == sorted(carried)
+    referenced = {
+        entry.key
+        for entry in (*base_location.feeds.values(), *base_location.plots.values())
+    }
+    assert sorted(checked) == sorted(referenced)
 
 
 @pytest.mark.asyncio
@@ -1040,6 +1045,145 @@ async def test_a_missing_carried_plot_is_not_carried(
     assert PlotName.LIVE_TEMPS not in location.plots
     assert any(missing_key in record.getMessage() for record in caplog.records)
     assert isinstance(await load_current(store), LoadedSnapshot)
+
+
+def _repair_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("[snapshot] Current generation")
+        and "missing object" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_own_object_missing_on_the_unchanged_path_is_republished(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Identical content does not leave a current generation naming a lost object."""
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    base = await _base_manifest(store)
+    missing_key = base.locations["nyc"].feeds[FeedName.TIDES].key
+    await objects.delete(missing_key)
+    with pytest.raises(ValueError, match="Snapshot object missing"):
+        await load_current(store)
+
+    with caplog.at_level(logging.INFO):
+        result = await publish(store, sample_snapshot(), run_id="run-2", now=LATER)
+
+    assert result.outcome == "success"
+    assert result.objects_written == 1
+    assert result.objects_reused == SAMPLE_OBJECT_COUNT - 1
+    manifest = await _base_manifest(store)
+    assert manifest.generation_id == result.generation_id
+    assert manifest.previous_generation_id == first.generation_id
+    assert manifest.locations == base.locations
+    assert manifest.locations["nyc"].feeds[FeedName.TIDES].key == missing_key
+    assert await store.object_exists(missing_key)
+    loaded = await load_current(store)
+    assert isinstance(loaded, LoadedSnapshot)
+    assert loaded.pointer.generation_id == result.generation_id
+    repairs = _repair_warnings(caplog)
+    assert len(repairs) == 1
+    assert repairs[0].levelno == logging.WARNING
+    assert missing_key in repairs[0].getMessage()
+    assert not hasattr(repairs[0], "operation")
+    assert first.generation_id in repairs[0].getMessage()
+    events = _publish_events(caplog)
+    assert len(events) == 1
+    _assert_event(events[0], result, "run-2", logging.INFO)
+
+
+@pytest.mark.asyncio
+async def test_nothing_missing_on_the_unchanged_path_logs_no_repair(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    before = {listed.key: listed for listed in await store.list_objects()}
+    manifests = await store.list_manifests()
+
+    with caplog.at_level(logging.INFO):
+        result = await publish(store, sample_snapshot(), run_id="run-2", now=LATER)
+
+    assert result.outcome == "unchanged"
+    # No write and no touch: every object's token is the one it had.
+    after = {listed.key: listed for listed in await store.list_objects()}
+    assert after == before
+    assert await store.list_manifests() == manifests
+    assert _repair_warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_lost_carried_object_stays_absent_until_its_feed_fetches(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A carried object cannot be recreated; its feed returns on its next fetch."""
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    base = await _base_manifest(store)
+    missing_key = base.locations["nyc"].feeds[FeedName.LIVE_TEMPS].key
+    await objects.delete(missing_key)
+    failing = sample_snapshot(
+        failures={FeedName.LIVE_TEMPS: feed_failure(FeedName.LIVE_TEMPS)}
+    )
+
+    # The upstream is down: the feed is dropped, and stays absent while it is.
+    # The first run drops the feed; the second finds nothing to change.
+    for run, now, outcome in (
+        ("run-2", LATER, "success"),
+        ("run-3", LATER + datetime.timedelta(hours=1), "unchanged"),
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            result = await publish(store, failing, run_id=run, now=now)
+        assert result.outcome == outcome
+        location = (await _base_manifest(store)).locations["nyc"]
+        assert FeedName.LIVE_TEMPS not in location.feeds
+        assert _freshness(caplog)[FeedName.LIVE_TEMPS].outcome == "absent"
+        assert isinstance(await load_current(store), LoadedSnapshot)
+
+    # The next successful fetch writes the object and publishes the feed.
+    result = await publish(
+        store,
+        sample_snapshot(),
+        run_id="run-4",
+        now=LATER + datetime.timedelta(hours=2),
+    )
+    assert result.outcome == "success"
+    location = (await _base_manifest(store)).locations["nyc"]
+    assert location.feeds[FeedName.LIVE_TEMPS].key == missing_key
+    assert await store.object_exists(missing_key)
+    assert isinstance(await load_current(store), LoadedSnapshot)
+
+
+@pytest.mark.asyncio
+async def test_a_store_error_checking_an_own_object_fails_the_publish(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On the unchanged path the check fails the publish as other store errors do."""
+    store = SnapshotStore(MemoryObjectStore())
+    first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+
+    async def broken(self: SnapshotStore, key: str) -> bool:
+        raise RuntimeError("bucket offline")
+
+    with (
+        patch.object(SnapshotStore, "object_exists", broken),
+        caplog.at_level(logging.INFO),
+        pytest.raises(RuntimeError, match="bucket offline"),
+    ):
+        await publish(store, sample_snapshot(), run_id="run-2", now=LATER)
+
+    events = _publish_events(caplog)
+    assert [event.outcome for event in events] == ["failed"]
+    assert events[0].levelno == logging.ERROR
+    current = await store.read_current()
+    assert current is not None
+    assert current[0].generation_id == first.generation_id
 
 
 @pytest.mark.asyncio
@@ -1397,15 +1541,15 @@ async def test_objects_that_lose_to_a_newer_base_are_not_written() -> None:
 async def test_carried_objects_are_checked_concurrently() -> None:
     store = SnapshotStore(MemoryObjectStore())
     await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
-    in_flight = 0
-    peak = 0
+    base = (await _base_manifest(store)).locations["nyc"]
+    in_flight: set[str] = set()
+    overlaps: list[frozenset[str]] = []
 
     async def slow(self: SnapshotStore, key: str) -> bool:
-        nonlocal in_flight, peak
-        in_flight += 1
-        peak = max(peak, in_flight)
+        in_flight.add(key)
+        overlaps.append(frozenset(in_flight))
         await asyncio.sleep(0.01)
-        in_flight -= 1
+        in_flight.discard(key)
         return True
 
     held = sample_snapshot(holds={FeedName.LIVE_TEMPS: feed_hold(FeedName.LIVE_TEMPS)})
@@ -1413,7 +1557,11 @@ async def test_carried_objects_are_checked_concurrently() -> None:
         await publish(store, held, run_id="run-2", now=LATER)
 
     # The held feed's frame and its plot are checked at once.
-    assert peak == 2
+    carried = {
+        base.feeds[FeedName.LIVE_TEMPS].key,
+        base.plots[PlotName.LIVE_TEMPS].key,
+    }
+    assert carried in overlaps
 
 
 @pytest.mark.asyncio

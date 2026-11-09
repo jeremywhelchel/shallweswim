@@ -411,14 +411,6 @@ Notes:
   because a publisher promotes within `RETAINED_GENERATION_AGE` of writing
   its manifest, so a manifest is never expired by age before it can become
   current; give it the listing's token if manifests ever become mutable.
-- Publish returns `unchanged` without checking that the objects the current
-  manifest references still exist, so an object removed outside the protocol
-  (by hand) is not rewritten until an assembled manifest differs.
-- Document a recovery procedure for a current generation that names a missing
-  object. A later publish with the same content returns `unchanged` and never
-  rewrites the object, and there is no documented way to force a republish;
-  add one (in infra/README.md beside the other store repairs) and the
-  mechanism it needs.
 - The startup probe budget (30 s delay plus 6 probes 15 s apart, about 120 s, in
   `infra/service.yaml`) only just fits one failed snapshot load plus a retry,
   and nothing tracks cold-load time growth against the 20 s refresh timeout. Add

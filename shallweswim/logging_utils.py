@@ -26,6 +26,7 @@ STRUCTURED_FIELDS = (
     "new_count",
     "overlap_count",
     "revised_count",
+    "skipped_count",
     "source_identity",
     "observed_at",
 )

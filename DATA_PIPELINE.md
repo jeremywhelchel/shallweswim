@@ -98,10 +98,17 @@ Every store comes from `archive/store.py`'s `object_store(locator)`:
 | anything containing `/`, such as `./local-store` | a directory on disk |
 | the literal `memory` | one in-process store |
 
-The `ObjectStore` protocol is four operations: `read`, `compare_and_swap`,
-`list(prefix)` returning each key with its creation time, and `delete(key)`,
-which an absent key satisfies. All three stores answer them identically, so a
-locator kind is never a code path.
+The `ObjectStore` protocol is `read`, `exists`, `compare_and_swap`,
+`list(prefix)` returning each key with its last update time and an opaque
+token, `touch(key)`, which advances an existing object's update time and token
+without changing its content, `delete(key)`, which an absent key satisfies,
+and `delete_if_unchanged(key, token)`, which deletes only while the object
+still has the token a listing reported. A touch and a conditional delete of
+the same key are atomic with respect to each other: GCS uses the object's
+`updated` time, a metadata patch, and generation and metageneration
+preconditions; a directory uses the file's modification time and inode under
+the key's lock. All three stores answer them identically, so a locator kind is
+never a code path.
 
 Three environment variables carry locators:
 
@@ -268,7 +275,9 @@ objects, written into the store under `published/`:
 | `published/current.json` | the pointer naming the current manifest |
 
 Objects are named by their content, so writing one is create-only and an
-identical key already present is reuse. Objects are written first, the
+identical key already present is reuse, which touches the existing object
+(see [Garbage collection](#garbage-collection-and-retention)). Objects are
+written first, the
 manifest second, and the pointer last, replaced conditionally against the
 version the publisher read when publication began, so a reader sees either the
 whole previous generation or the whole new one, and two publishers cannot move
@@ -725,16 +734,33 @@ publication and whatever publication's outcome:
   the rollback window and the window a slow instance could still be loading
   from. The manifests of older generations are deleted. The pointer never is.
 - An object is deleted only when no retained manifest references it and it
-  was created more than `OBJECT_SAFETY_AGE` (1 hour) ago, which protects a
-  publisher that has written a generation's objects but not promoted it yet.
-- The safety window does not cover reuse: writing an existing object leaves
-  its creation time old, so a publisher in another process (an overlapping job
-  run, or the local entry point and the job on one store) can reference an old
-  object no manifest in the sweep's listing names. The sweep therefore lists
-  manifests a second time, after listing objects and before deleting any, and
-  keeps every object a manifest new to that listing references. What remains
-  is a manifest written after the second listing that reuses an object the
-  sweep is deleting, a window as long as the sweep's deletion loop.
+  was last written or touched more than `OBJECT_SAFETY_AGE` (1 hour) ago,
+  and the deletion is conditional on the token the sweep's object listing
+  reported. A candidate the store refuses is kept and counted as skipped.
+- A publisher in another process (an overlapping job run, or the local entry
+  point and the job on one store) can reference an object no manifest in the
+  sweep's listing names. An object it writes is new, so the safety age keeps
+  it. An object it reuses is touched before it writes its manifest: a touch
+  before the sweep lists objects makes the object new by the safety age, and
+  a touch after it changes the token, so the conditional delete is refused.
+  An object deleted before the touch lands is written again. An object it
+  carries from its base generation is referenced by that generation's
+  manifest, which stays current until the publisher's conditional promotion
+  succeeds. A publisher whose promotion fails leaves a manifest nothing
+  loads; it is retained by its publication time like any manifest, so it
+  protects its carried objects by the ordinary retention rule. Once the
+  publisher's manifest exists, the object is referenced and every later
+  sweep keeps it.
+- That guarantee has three preconditions. The sweep measures ages from an
+  instant no later than the start of its object listing. A publisher writes
+  its manifest within `OBJECT_SAFETY_AGE` of its first touch: the job's
+  1200-second task timeout bounds this for the job, but the local entry
+  point and a manual `python -m shallweswim.update` have no timeout, so they
+  must not pause for an hour between touching and writing the manifest. And
+  every publisher's clock agrees with the store's to well under an hour.
+- A refused delete is not always a publisher: any metadata change made to an
+  object outside this code also changes its token. That only makes the sweep
+  more conservative: the object is refused, and a later sweep collects it.
 - A manifest the sweep cannot parse is retained, and because its references
   are then unknown, every object is kept. It will not parse on a later sweep
   either, so object deletion stays blocked until someone removes it; a
@@ -756,9 +782,14 @@ publication and whatever publication's outcome:
   `archive/`.
 
 It logs one `component=snapshot` `operation=gc` event with `outcome`
-`success`, `blocked`, `deferred`, or `failed` and the objects deleted as
-`record_count`, and returns rather than raising. The local entry point's cycle sweeps too, so a store directory does
-not grow without bound.
+`success`, `blocked`, `deferred`, or `failed`, the objects deleted as
+`record_count`, and the candidates the store refused because they changed
+since the listing as `skipped_count` (a candidate already gone is in
+neither count), and returns rather than raising. On GCS a delete retried
+after a lost response is reported as already gone, so `record_count` can
+fall short of the objects actually removed. A store error other than a
+refused condition is `failed`. The local entry point's cycle sweeps too, so a
+store directory does not grow without bound.
 
 The archive itself is never deleted or rewritten by anything in the pipeline.
 
@@ -801,7 +832,10 @@ how soon a due feed is noticed, not how often a feed is fetched.
   pointer past a generation it did not read, and assembly keeps the newer of
   the base entry and the run's own result per feed (see "Carry-forward"), so
   the late run never replaces a newer fetch with an older one. Merges are
-  conditional writes.
+  conditional writes. One run's sweep never deletes an object another run's
+  promoted generation references, provided that run writes its manifest
+  within `OBJECT_SAFETY_AGE` of its first touch and its clock agrees with the
+  store's (see "Garbage collection and retention").
 - Rollback of a bad deploy that keeps the schema version is routing traffic
   to the previous revision. The store needs no change, and the job keeps
   publishing throughout. Rollback across a schema version change needs the
@@ -915,8 +949,10 @@ variables from the environment. What the suite pins:
   finishes on one whole generation. The web lifespan constructs no fetching
   manager and opens no client session.
 - The sweep never deletes the current generation, a retained one, an object
-  a retained manifest references, an old object a manifest written between
-  its two listings reuses, or anything inside the safety window; keeps
+  a retained manifest references, an old object a concurrent publisher
+  reuses whether its touch lands before the sweep's listing or after it
+  (the promoted generation still loads), or anything inside the safety
+  window; a failed touch fails the publish before its manifest; keeps
   every object, reporting `blocked` at ERROR, when a manifest will not parse;
   and deletes no object, reporting `deferred` at WARNING, while the current
   pointer names a superseded manifest.

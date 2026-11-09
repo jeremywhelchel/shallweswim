@@ -1,24 +1,26 @@
 """Generation collection on the memory store, at a controlled instant.
 
 Every test drives `collect_generations` with an explicit `now` and ages objects
-by writing the memory store's recorded creation times, so the retention and
+by writing the memory store's recorded update times, so the retention and
 safety windows are exercised without waiting for real time to pass. Each test
 pins one of the contract's safety rules.
 """
 
+import asyncio
 import datetime
 import json
 import logging
 
 import pytest
 
-from shallweswim.archive.store import ListedObject, MemoryObjectStore
+from shallweswim.archive.store import DeleteOutcome, MemoryObjectStore
 from shallweswim.core.feeds import FeedName
 from shallweswim.snapshot.gc import (
     OBJECT_SAFETY_AGE,
     RETAINED_GENERATION_AGE,
     collect_generations,
 )
+from shallweswim.snapshot.load import LoadedSnapshot, load_current
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
@@ -26,13 +28,14 @@ from shallweswim.snapshot.model import (
     LocationManifest,
     Manifest,
 )
+from shallweswim.snapshot.publish import publish
 from shallweswim.snapshot.store import (
     CURRENT_KEY,
     OBJECTS_PREFIX,
     SnapshotStore,
     manifest_key,
 )
-from tests.snapshot_fixtures import schema_v1_manifest
+from tests.snapshot_fixtures import sample_snapshot, schema_v1_manifest
 
 NOW = datetime.datetime(2026, 9, 14, 12, 0, 0, tzinfo=datetime.UTC)
 
@@ -87,11 +90,11 @@ async def _write_object(
     memory: MemoryObjectStore,
     key: str,
     *,
-    created_at: datetime.datetime,
+    updated_at: datetime.datetime,
 ) -> None:
-    """Write one object and age it to `created_at`."""
+    """Write one object and age it to `updated_at`."""
     await store.write_object(key, key.encode())
-    memory._created[key] = created_at
+    memory._updated[key] = updated_at
 
 
 async def _write_generation(
@@ -140,7 +143,7 @@ async def test_retained_manifests_keep_every_object_they_reference() -> None:
     )
     for key in (reused, dropped, fresh, recent):
         # Old enough that only reachability can save them.
-        await _write_object(store, memory, key, created_at=SWEEPABLE)
+        await _write_object(store, memory, key, updated_at=SWEEPABLE)
     # The expired generation wrote both `reused` and `dropped`.
     expired = await _write_generation(store, "gen-expired", LONG_AGO, [reused, dropped])
     # A generation inside the retention window that is not current.
@@ -157,6 +160,7 @@ async def test_retained_manifests_keep_every_object_they_reference() -> None:
     assert result.manifests_examined == 3
     assert result.manifests_deleted == 1
     assert result.objects_deleted == 1
+    assert result.objects_skipped == 0
     assert _keys(memory, OBJECTS_PREFIX) == sorted([reused, fresh, recent])
     assert expired not in memory._objects
     assert {retained, current, CURRENT_KEY} <= set(memory._objects)
@@ -168,7 +172,7 @@ async def test_unreferenced_object_survives_only_the_safety_window() -> None:
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
     orphan = _object_key("orphan")
-    await _write_object(store, memory, orphan, created_at=RECENTLY)
+    await _write_object(store, memory, orphan, updated_at=RECENTLY)
     await _write_generation(store, "gen-current", NOW, [], promote=True)
 
     inside = await collect_generations(store, now=NOW)
@@ -191,9 +195,9 @@ async def test_a_publisher_that_has_not_promoted_yet_loses_nothing() -> None:
     store = SnapshotStore(memory)
     published = _object_key("current")
     in_flight = _object_key("in-flight")
-    await _write_object(store, memory, published, created_at=SWEEPABLE)
+    await _write_object(store, memory, published, updated_at=SWEEPABLE)
     await _write_object(
-        store, memory, in_flight, created_at=NOW - datetime.timedelta(seconds=30)
+        store, memory, in_flight, updated_at=NOW - datetime.timedelta(seconds=30)
     )
     await _write_generation(store, "gen-current", NOW, [published], promote=True)
     # Written seconds ago by a publisher that has not promoted it yet.
@@ -215,7 +219,7 @@ async def test_a_manifest_older_than_the_window_that_is_still_current_is_kept() 
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
     served = _object_key("served")
-    await _write_object(store, memory, served, created_at=LONG_AGO)
+    await _write_object(store, memory, served, updated_at=LONG_AGO)
     stale_current = await _write_generation(
         store, "gen-stale", LONG_AGO, [served], promote=True
     )
@@ -235,7 +239,7 @@ async def test_a_sweep_without_a_current_pointer_retains_only_the_window() -> No
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
     orphan = _object_key("orphan")
-    await _write_object(store, memory, orphan, created_at=SWEEPABLE)
+    await _write_object(store, memory, orphan, updated_at=SWEEPABLE)
     expired = await _write_generation(store, "gen-expired", LONG_AGO, [orphan])
 
     result = await collect_generations(store, now=NOW)
@@ -255,7 +259,7 @@ async def test_an_unparsable_manifest_blocks_object_deletion_loudly(
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
     orphan = _object_key("orphan")
-    await _write_object(store, memory, orphan, created_at=SWEEPABLE)
+    await _write_object(store, memory, orphan, updated_at=SWEEPABLE)
     await _write_generation(store, "gen-current", NOW, [], promote=True)
     broken = manifest_key("gen-broken")
     await memory.compare_and_swap(broken, expected_version=None, data=b"{not json")
@@ -276,49 +280,114 @@ async def test_an_unparsable_manifest_blocks_object_deletion_loudly(
     assert event.record_count == 0
     assert broken in event.getMessage()
     assert "blocked until" in event.getMessage()
-
-
-class _PublishingBetweenListings(SnapshotStore):
-    """A store on which another publisher writes a manifest mid-sweep.
-
-    The manifest lands after the sweep's first manifest listing and before it
-    deletes any object, the interleaving an overlapping publisher produces.
-    """
-
-    def __init__(self, memory: MemoryObjectStore, manifest: Manifest) -> None:
-        super().__init__(memory)
-        self._pending: Manifest | None = manifest
-
-    async def list_objects(self) -> list[ListedObject]:
-        listed = await super().list_objects()
-        if self._pending is not None:
-            await self.write_manifest(self._pending)
-            self._pending = None
-        return listed
+    # No object deletion ran, so nothing was refused.
+    assert "refused" not in event.getMessage()
 
 
 @pytest.mark.asyncio
-async def test_an_old_object_a_concurrent_publisher_reuses_survives() -> None:
-    """Reuse leaves the object's creation time old; only the new manifest saves it."""
+async def test_an_object_reused_before_the_listing_is_inside_the_safety_age() -> None:
+    """A publisher's reuse touches the object, so the sweep sees it as new.
+
+    The publisher has reused the object but not written its manifest yet, so
+    nothing the sweep lists references it; only its update time keeps it.
+    """
     memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
     reused = _object_key("reused")
     orphan = _object_key("orphan")
-    store = _PublishingBetweenListings(
-        memory, _manifest("gen-concurrent", NOW, [reused])
-    )
-    await _write_object(store, memory, reused, created_at=LONG_AGO)
-    await _write_object(store, memory, orphan, created_at=LONG_AGO)
-    # The concurrent publisher found the object already stored.
+    await _write_object(store, memory, reused, updated_at=LONG_AGO)
+    await _write_object(store, memory, orphan, updated_at=LONG_AGO)
+    await _write_generation(store, "gen-current", NOW, [], promote=True)
+    # The concurrent publisher finds the object already stored and touches it.
     assert not await store.write_object(reused, reused.encode())
+    touched_at = memory._updated[reused]
+    assert touched_at > LONG_AGO
+
+    result = await collect_generations(
+        store, now=touched_at + datetime.timedelta(minutes=1)
+    )
+
+    assert result.outcome == "success"
+    assert result.objects_deleted == 1
+    # Kept by age, not by a refused delete.
+    assert result.objects_skipped == 0
+    assert _keys(memory, OBJECTS_PREFIX) == [reused]
+
+
+@pytest.mark.asyncio
+async def test_a_reused_object_deleted_before_its_touch_is_written_again() -> None:
+    """A sweep that deletes the object just before the touch loses nothing.
+
+    The touch finds nothing, so the publisher creates the object again.
+    """
+
+    class _DeletingBeforeTouch(MemoryObjectStore):
+        async def touch(self, key: str) -> bool:
+            await self.delete(key)
+            return await super().touch(key)
+
+    memory = _DeletingBeforeTouch()
+    store = SnapshotStore(memory)
+    key = _object_key("raced")
+    await _write_object(store, memory, key, updated_at=LONG_AGO)
+
+    assert await store.write_object(key, key.encode()) is True
+
+    assert memory._objects[key] == key.encode()
+    assert memory._updated[key] > LONG_AGO
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_already_gone_is_neither_deleted_nor_skipped() -> None:
+    """Another sweep removed it after the listing; nothing was refused."""
+
+    class _RemovedByAnotherSweep(MemoryObjectStore):
+        async def delete_if_unchanged(self, key: str, token: str) -> DeleteOutcome:
+            await self.delete(key)
+            return await super().delete_if_unchanged(key, token)
+
+    memory = _RemovedByAnotherSweep()
+    store = SnapshotStore(memory)
+    orphan = _object_key("orphan")
+    await _write_object(store, memory, orphan, updated_at=SWEEPABLE)
     await _write_generation(store, "gen-current", NOW, [], promote=True)
 
     result = await collect_generations(store, now=NOW)
 
     assert result.outcome == "success"
-    assert result.manifests_examined == 1
-    assert result.objects_deleted == 1
-    assert _keys(memory, OBJECTS_PREFIX) == [reused]
-    assert manifest_key("gen-concurrent") in memory._objects
+    assert result.objects_examined == 1
+    assert result.objects_deleted == 0
+    assert result.objects_skipped == 0
+    assert orphan not in memory._objects
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_delete_error_fails_the_sweep(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused precondition is a skip; any other store error is a failure."""
+    memory = MemoryObjectStore()
+    store = SnapshotStore(memory)
+    orphan = _object_key("orphan")
+    await _write_object(store, memory, orphan, updated_at=SWEEPABLE)
+    await _write_generation(store, "gen-current", NOW, [], promote=True)
+
+    async def failing_delete(key: str, token: str) -> DeleteOutcome:
+        raise RuntimeError("delete refused")
+
+    monkeypatch.setattr(memory, "delete_if_unchanged", failing_delete)
+
+    with caplog.at_level(logging.INFO):
+        result = await collect_generations(store, now=NOW)
+
+    assert result.outcome == "failed"
+    assert result.reason == "delete refused"
+    assert result.objects_examined == 1
+    assert result.objects_deleted == 0
+    assert orphan in memory._objects
+    (event,) = _gc_events(caplog)
+    assert event.levelno == logging.ERROR
+    assert event.outcome == "failed"
 
 
 @pytest.mark.asyncio
@@ -328,7 +397,7 @@ async def test_one_success_event_carries_the_bounded_fields(
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
     orphan = _object_key("orphan")
-    await _write_object(store, memory, orphan, created_at=SWEEPABLE)
+    await _write_object(store, memory, orphan, updated_at=SWEEPABLE)
     await _write_generation(store, "gen-expired", LONG_AGO, [orphan])
 
     with caplog.at_level(logging.INFO):
@@ -339,8 +408,10 @@ async def test_one_success_event_carries_the_bounded_fields(
     assert event.outcome == "success"
     assert event.duration_ms == result.duration_ms
     assert event.record_count == result.objects_deleted == 1
+    assert event.skipped_count == result.objects_skipped == 0
     assert "1 of 1 manifests" in event.getMessage()
     assert "1 of 1 examined objects" in event.getMessage()
+    assert "keeping 0 the store refused" in event.getMessage()
 
 
 @pytest.mark.asyncio
@@ -400,8 +471,8 @@ async def test_a_superseded_manifest_is_collected_by_age_and_protects_nothing() 
         _object_key("too-young"),
     )
     for key in (reused, superseded_only):
-        await _write_object(store, memory, key, created_at=SWEEPABLE)
-    await _write_object(store, memory, too_young, created_at=RECENTLY)
+        await _write_object(store, memory, key, updated_at=SWEEPABLE)
+    await _write_object(store, memory, too_young, updated_at=RECENTLY)
     expired = await _write_v1_generation(
         memory, "gen-v1-expired", LONG_AGO, [reused, superseded_only, too_young]
     )
@@ -434,7 +505,7 @@ async def test_a_current_superseded_manifest_defers_every_object_deletion(
     store = SnapshotStore(memory)
     served, orphan = _object_key("served"), _object_key("orphan")
     for key in (served, orphan):
-        await _write_object(store, memory, key, created_at=SWEEPABLE)
+        await _write_object(store, memory, key, updated_at=SWEEPABLE)
     expired = await _write_v1_generation(memory, "gen-v1-old", LONG_AGO, [orphan])
     stale_current = await _write_v1_generation(memory, "gen-v1", LONG_AGO, [served])
     await store.promote(
@@ -464,7 +535,7 @@ async def test_a_newer_schema_manifest_still_blocks_beside_a_superseded_one() ->
     memory = MemoryObjectStore()
     store = SnapshotStore(memory)
     orphan = _object_key("orphan")
-    await _write_object(store, memory, orphan, created_at=SWEEPABLE)
+    await _write_object(store, memory, orphan, updated_at=SWEEPABLE)
     superseded = await _write_v1_generation(memory, "gen-v1", LONG_AGO, [orphan])
     newer = manifest_key("gen-next")
     await memory.compare_and_swap(
@@ -486,3 +557,87 @@ async def test_a_newer_schema_manifest_still_blocks_beside_a_superseded_one() ->
     assert superseded not in memory._objects
     assert newer in memory._objects
     assert orphan in memory._objects
+
+
+def _referenced_by_current(memory: MemoryObjectStore) -> set[str]:
+    """Every object key the current generation's manifest names."""
+    pointer = CurrentPointer.model_validate_json(memory._objects[CURRENT_KEY])
+    manifest = Manifest.model_validate_json(memory._objects[pointer.manifest_key])
+    return {
+        entry.key
+        for location in manifest.locations.values()
+        for entry in (*location.feeds.values(), *location.plots.values())
+    }
+
+
+class _PausingBeforeObjectDelete(MemoryObjectStore):
+    """A memory store whose first object deletion waits to be released.
+
+    The sweep pauses after it has listed and selected its candidates and
+    before it deletes the first one, so a test can run a publisher in exactly
+    that gap.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _pause(self, key: str) -> None:
+        if key.startswith(OBJECTS_PREFIX) and not self.reached.is_set():
+            self.reached.set()
+            await self.release.wait()
+
+    async def delete(self, key: str) -> None:
+        await self._pause(key)
+        await super().delete(key)
+
+    async def delete_if_unchanged(self, key: str, token: str) -> DeleteOutcome:
+        await self._pause(key)
+        return await super().delete_if_unchanged(key, token)
+
+
+@pytest.mark.asyncio
+async def test_an_object_reused_after_the_sweep_selected_it_still_loads() -> None:
+    """The sweep has chosen an old orphan; a publisher reuses it and promotes.
+
+    The promoted generation must load: the publisher's reuse of the object
+    happens after every listing the sweep takes, so only the store's
+    conditional delete can keep it.
+    """
+    memory = _PausingBeforeObjectDelete()
+    store = SnapshotStore(memory)
+    first = await publish(
+        store,
+        sample_snapshot(live_offset=0.0),
+        run_id="a",
+        now=LONG_AGO - datetime.timedelta(hours=1),
+    )
+    assert first.outcome == "success"
+    first_keys = set(_keys(memory, OBJECTS_PREFIX))
+    second = await publish(
+        store, sample_snapshot(live_offset=1.0), run_id="b", now=LONG_AGO
+    )
+    assert second.outcome == "success"
+    # The first generation's own objects are orphans once its manifest goes.
+    candidates = first_keys - _referenced_by_current(memory)
+    assert candidates
+    for key in _keys(memory, OBJECTS_PREFIX):
+        memory._updated[key] = LONG_AGO
+
+    sweep = asyncio.create_task(collect_generations(store, now=NOW))
+    await memory.reached.wait()
+    # The first generation's content again: every candidate is reused.
+    again = await publish(store, sample_snapshot(live_offset=0.0), run_id="c", now=NOW)
+    assert again.outcome == "success"
+    assert again.objects_written == 0
+    memory.release.set()
+    result = await sweep
+
+    loaded = await load_current(store)
+    assert isinstance(loaded, LoadedSnapshot)
+    assert loaded.pointer.generation_id == again.generation_id
+    assert result.outcome == "success"
+    assert result.objects_deleted == 0
+    assert result.objects_skipped == len(candidates)
+    assert candidates <= set(memory._objects)

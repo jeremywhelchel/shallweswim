@@ -5,6 +5,12 @@ conditionally, so readers see either the complete previous generation or the
 complete new one. A generation whose objects and metadata all match the
 current one is not published at all.
 
+Objects are written or touched concurrently, and every one completes before
+the manifest is written. An object whose content is already stored is reused
+and touched, one request, so a concurrent sweep keeps it (see
+`snapshot/gc.py`). A touch that fails fails the publish, so no manifest
+references a reused object that was not touched.
+
 A feed that failed this run keeps its last published entry: assembly copies it
 from the base generation, the generation current when publication began, as a
 `failing` entry with this run's failure fields. The manifest then says both
@@ -605,12 +611,16 @@ async def publish(
             )
             return result
 
-        objects_written = 0
-        bytes_written = 0
-        for key, data in objects.items():
-            if await store.write_object(key, data):
-                objects_written += 1
-                bytes_written += len(data)
+        # Every write and touch completes before the manifest is written.
+        written = await asyncio.gather(
+            *(store.write_object(key, data) for key, data in objects.items())
+        )
+        objects_written = sum(written)
+        bytes_written = sum(
+            len(data)
+            for data, wrote in zip(objects.values(), written, strict=True)
+            if wrote
+        )
         key, manifest_data = await store.write_manifest(manifest)
         bytes_written += len(manifest_data)
         objects_reused = len(objects) - objects_written

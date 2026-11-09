@@ -5,23 +5,51 @@ reference an object written days ago: age alone can never decide what is
 deletable. One sweep therefore marks and sweeps. It reads the current pointer,
 keeps that generation whatever its age, keeps every generation published inside
 `RETAINED_GENERATION_AGE`, deletes the manifests of the rest, and then deletes
-only the objects no retained manifest references and that were created more
-than `OBJECT_SAFETY_AGE` ago. The safety window is what protects a publisher
-that has written a generation's objects but has not promoted it yet.
+only the objects no retained manifest references and that were last written or
+touched more than `OBJECT_SAFETY_AGE` ago. Each object deletion is
+conditional on the token the object listing reported.
 
-The safety window does not protect reuse. Writing an object is create-only, so
-a publisher whose frame is already stored references the existing object and
-leaves its creation time old. A publisher in another process (an overlapping
-job run, or the local entry point and the job on one store) can therefore
-reference an old object that no manifest in the sweep's first listing names.
-The sweep lists manifests a second time, after listing objects and before
-deleting any, and retains every object a manifest new to that listing
-references. A publisher writes its manifest before it promotes, so a
-generation whose manifest exists by the second listing keeps its objects. What
-remains is a manifest written after the second listing that reuses an object
-the sweep is about to delete: the window is the sweep's own deletion loop,
-seconds, and the publisher's reuse check must also have landed before the
-deletion.
+A publisher in another process (an overlapping job run, or the local entry
+point and the job on one store) can reference an object while the sweep
+works, and no manifest the sweep listed names it yet. Every such object is
+protected:
+
+- An object the publisher writes is new, so it is inside the safety age.
+- An object the publisher reuses, because its content is already stored,
+  is touched before the publisher writes its manifest
+  (`SnapshotStore.write_object`). If the touch landed before the sweep
+  listed objects, the listing reports an update time inside the safety age
+  and the object is skipped. If it landed after, the token the listing
+  reported no longer matches and the store refuses the delete; the sweep
+  counts the object as skipped. An object the sweep deleted before the
+  touch is absent to it, so the publisher creates it again.
+- An object the publisher carries from its base generation is referenced by
+  that generation's manifest, which was current when the publisher read it
+  and still is when its conditional promotion succeeds, and whose own
+  objects were written, touched, or carried by these same rules. A publisher
+  whose promotion fails leaves a manifest that nothing loads; it is retained
+  by its `published_at` like any manifest, so it protects its carried objects
+  by the ordinary retention rule.
+
+From the publisher's manifest on, the object is referenced and every later
+sweep keeps it. This relies on three preconditions:
+
+- The sweep's `now` is no later than the start of its object listing, so a
+  touch the listing already reflects is inside the safety age measured from
+  `now`.
+- A publisher writes its manifest within `OBJECT_SAFETY_AGE` of its first
+  touch. The job's 1200-second task timeout bounds this for the job. The
+  local entry point and a manual `python -m shallweswim.update` have no
+  timeout, so they must not pause for an hour between touching and writing
+  the manifest.
+- Every publisher's clock agrees with the store's to well under an hour,
+  since the safety age compares the store's update times with the sweep's
+  `now`.
+
+A refused delete is not always a publisher. Any metadata change made to an
+object outside this code also changes its token. That only makes the sweep
+more conservative: the object is refused, and a later sweep collects it.
+`objects_skipped` counts refusals of either kind.
 
 A manifest it cannot parse is retained and, because its object references are
 then unknown, so is every object. A manifest is never parsable on a later
@@ -50,18 +78,21 @@ state after a new schema version's first run fails to publish; the next run
 that promotes ends it.
 
 The sweep deletes nothing it did not list in the same run, so a manifest or an
-object written while it works is out of reach until the next one. It runs
-inside the publishing cycle, after publication, and isolates its own failures:
-`collect_generations` logs one event per run and returns rather than raising,
-because the run's outcome belongs to the capture cycle.
+object written while it works is out of reach until the next one. It never
+lists or deletes anything under `archive/`. It runs inside the publishing
+cycle, after publication, and isolates its own failures: `collect_generations`
+logs one event per run and returns rather than raising, because the run's
+outcome belongs to the capture cycle.
 """
 
 import dataclasses
 import datetime
 import logging
 import time
+from typing import assert_never
 
 from shallweswim import events
+from shallweswim.archive.store import DeleteOutcome
 from shallweswim.snapshot.model import Manifest, SupersededManifest
 from shallweswim.snapshot.store import CURRENT_KEY, SnapshotStore
 
@@ -81,8 +112,11 @@ class GcResult:
     `outcome` is `success`, `blocked` (an unparsable manifest kept every
     object), `deferred` (the current pointer names a superseded manifest, so
     no object was examined or deleted), or `failed`. `manifests_examined` and
-    `objects_examined` are the sizes of the first manifest listing and the
-    object listing; `reason` explains a failed, blocked, or deferred outcome.
+    `objects_examined` are the sizes of the manifest listing and the object
+    listing. `objects_skipped` counts the deletion candidates the store
+    refused because they changed after the listing (a publisher's touch, or
+    any metadata change made outside this code); a candidate already gone is
+    in neither count. `reason` explains a failed, blocked, or deferred outcome.
     """
 
     outcome: str
@@ -90,6 +124,7 @@ class GcResult:
     manifests_deleted: int
     objects_examined: int
     objects_deleted: int
+    objects_skipped: int
     duration_ms: int
     reason: str | None = None
 
@@ -101,6 +136,7 @@ def _event_fields(result: GcResult) -> dict[str, object]:
         "outcome": result.outcome,
         "duration_ms": result.duration_ms,
         "record_count": result.objects_deleted,
+        "skipped_count": result.objects_skipped,
     }
 
 
@@ -144,6 +180,9 @@ async def collect_generations(
     Args:
         store: The snapshot store the publishing cycle just published into.
         now: The timezone-aware instant both windows are measured against.
+            It must be no later than the start of the object listing: an
+            object a publisher touched just before the listing is protected
+            only because its update time is inside the safety age of `now`.
 
     Returns:
         The sweep's outcome and counts. An unparsable manifest returns a
@@ -159,6 +198,7 @@ async def collect_generations(
     manifests_deleted = 0
     objects_examined = 0
     objects_deleted = 0
+    objects_skipped = 0
     try:
         current = await store.read_current()
         current_manifest_key = None if current is None else current[0].manifest_key
@@ -198,7 +238,7 @@ async def collect_generations(
             expired_keys.append(listed.key)
 
         for key in expired_keys:
-            await store.delete(key)
+            await store.delete_manifest(key)
             manifests_deleted += 1
 
         # The previous build may still be serving the generation the pointer
@@ -212,6 +252,7 @@ async def collect_generations(
                 manifests_deleted,
                 objects_examined,
                 objects_deleted,
+                objects_skipped,
                 _duration_ms(started_at),
                 reason=f"current generation is superseded: {current_superseded_key}",
             )
@@ -229,32 +270,34 @@ async def collect_generations(
         listed_objects = await store.list_objects()
         objects_examined = len(listed_objects)
 
-        # A concurrent publisher may have referenced an old object since the
-        # first listing; reuse leaves its creation time old, so only its
-        # manifest can save it.
-        first_keys = {listed.key for listed in listed_manifests}
-        for listed in await store.list_manifests():
-            if listed.key == CURRENT_KEY or listed.key in first_keys:
-                continue
-            manifest = await _read_or_flag(store, listed.key, unparsable)
-            if isinstance(manifest, Manifest):
-                referenced |= _referenced_keys(manifest)
-
         # A retained manifest whose references are unknown makes every object
         # potentially reachable, so none is swept.
         if not unparsable:
             for listed in listed_objects:
                 if listed.key in referenced:
                     continue
-                if listed.created_at >= now - OBJECT_SAFETY_AGE:
+                if listed.updated_at >= now - OBJECT_SAFETY_AGE:
                     continue
-                await store.delete(listed.key)
-                objects_deleted += 1
+                # A publisher that touched it since the listing is reusing it.
+                match await store.delete_object(listed):
+                    case DeleteOutcome.DELETED:
+                        objects_deleted += 1
+                    case DeleteOutcome.REFUSED:
+                        objects_skipped += 1
+                    case DeleteOutcome.ABSENT:
+                        pass
+                    case unreachable:
+                        assert_never(unreachable)
 
         counts = (
             f"deleted {manifests_deleted} of {manifests_examined} manifests "
             f"and {objects_deleted} of {objects_examined} examined objects"
         )
+        if not unparsable:
+            counts += (
+                f", keeping {objects_skipped} the store refused as changed "
+                f"since the listing"
+            )
         if unparsable:
             names = ", ".join(unparsable)
             result = GcResult(
@@ -263,6 +306,7 @@ async def collect_generations(
                 manifests_deleted,
                 objects_examined,
                 objects_deleted,
+                objects_skipped,
                 _duration_ms(started_at),
                 reason=f"unparsable manifests: {names}",
             )
@@ -279,6 +323,7 @@ async def collect_generations(
             manifests_deleted,
             objects_examined,
             objects_deleted,
+            objects_skipped,
             _duration_ms(started_at),
         )
         logging.info(f"[snapshot] Collection {counts}", extra=_event_fields(result))
@@ -290,6 +335,7 @@ async def collect_generations(
             manifests_deleted,
             objects_examined,
             objects_deleted,
+            objects_skipped,
             _duration_ms(started_at),
             reason=str(error),
         )

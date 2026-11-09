@@ -17,14 +17,20 @@ at memory without any code knowing it is not a bucket.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 
 # The first-class filesystem target is Unix; fcntl provides inter-process locks.
 import fcntl
 import hashlib
+import itertools
 import os
+import stat
 import tempfile
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol
@@ -47,10 +53,31 @@ class StoredObject:
 
 @dataclass(frozen=True)
 class ListedObject:
-    """One key a listing found, and when the store says it was created."""
+    """One key a listing found, as the store held it at that moment.
+
+    Attributes:
+        key: The object's key.
+        updated_at: When the object was last written or touched.
+        token: An opaque value that changes whenever the object is written or
+            touched; `delete_if_unchanged` deletes only while it still holds.
+    """
 
     key: str
-    created_at: datetime.datetime
+    updated_at: datetime.datetime
+    token: str
+
+
+class DeleteOutcome(StrEnum):
+    """What one conditional delete did.
+
+    `DELETED`: this call removed the object. `REFUSED`: the object was written
+    or touched since the listing, so it was kept. `ABSENT`: nothing was stored
+    at the key, because another sweep or a retry already removed it.
+    """
+
+    DELETED = "deleted"
+    REFUSED = "refused"
+    ABSENT = "absent"
 
 
 class VersionConflictError(Exception):
@@ -83,11 +110,26 @@ class ObjectStore(Protocol):
         ...
 
     async def list(self, prefix: str) -> list[ListedObject]:
-        """Return every object under `prefix` with its creation time."""
+        """Return every object under `prefix` with its update time and token."""
+        ...
+
+    async def touch(self, key: str) -> bool:
+        """Mark an existing object as in use without changing its content.
+
+        The object's update time becomes now and its token changes, atomically
+        with respect to `delete_if_unchanged` on the same key.
+
+        Returns:
+            True if the object was touched; False if it is absent.
+        """
         ...
 
     async def delete(self, key: str) -> None:
         """Remove one object; an absent key is not an error."""
+        ...
+
+    async def delete_if_unchanged(self, key: str, token: str) -> DeleteOutcome:
+        """Remove one object only if it still has the token a listing reported."""
         ...
 
 
@@ -111,16 +153,23 @@ def _content_version(data: bytes) -> str:
 class MemoryObjectStore:
     """Concurrent in-memory object store for tests and local composition.
 
-    `_created` records when each key was last written, which is this store's
-    answer to a listing's creation time, as a replaced GCS object's
-    `time_created` and a rewritten file's modification time both are. A test
-    that needs an aged object overwrites the entry for its key.
+    `_updated` records when each key was last written or touched, the
+    listing's update time. `_tokens` holds each key's token, drawn from one
+    counter on every write and touch, so a token never repeats in the store's
+    lifetime, even for a key deleted and written again. A test that needs an
+    aged object overwrites its `_updated` entry.
     """
 
     def __init__(self) -> None:
         self._objects: dict[str, bytes] = {}
-        self._created: dict[str, datetime.datetime] = {}
+        self._updated: dict[str, datetime.datetime] = {}
+        self._tokens: dict[str, str] = {}
+        self._counter = itertools.count(1)
         self._lock = asyncio.Lock()
+
+    def _stamp(self, key: str) -> None:
+        self._updated[key] = datetime.datetime.now(datetime.UTC)
+        self._tokens[key] = str(next(self._counter))
 
     async def read(self, key: str) -> StoredObject | None:
         _validate_key(key)
@@ -149,23 +198,47 @@ class MemoryObjectStore:
             if current_version != expected_version:
                 raise VersionConflictError(key)
             self._objects[key] = data
-            self._created[key] = datetime.datetime.now(datetime.UTC)
+            self._stamp(key)
             return _content_version(data)
 
     async def list(self, prefix: str) -> list[ListedObject]:
         _validate_key(prefix)
         async with self._lock:
             return [
-                ListedObject(key=key, created_at=self._created[key])
+                ListedObject(
+                    key=key, updated_at=self._updated[key], token=self._tokens[key]
+                )
                 for key in sorted(self._objects)
                 if key.startswith(prefix)
             ]
 
+    async def touch(self, key: str) -> bool:
+        _validate_key(key)
+        async with self._lock:
+            if key not in self._objects:
+                return False
+            self._stamp(key)
+            return True
+
     async def delete(self, key: str) -> None:
         _validate_key(key)
         async with self._lock:
-            self._objects.pop(key, None)
-            self._created.pop(key, None)
+            self._remove(key)
+
+    async def delete_if_unchanged(self, key: str, token: str) -> DeleteOutcome:
+        _validate_key(key)
+        async with self._lock:
+            if key not in self._objects:
+                return DeleteOutcome.ABSENT
+            if self._tokens[key] != token:
+                return DeleteOutcome.REFUSED
+            self._remove(key)
+            return DeleteOutcome.DELETED
+
+    def _remove(self, key: str) -> None:
+        self._objects.pop(key, None)
+        self._updated.pop(key, None)
+        self._tokens.pop(key, None)
 
 
 class FilesystemObjectStore:
@@ -175,6 +248,19 @@ class FilesystemObjectStore:
     succeed if an object changed and then returned to byte-identical content.
     Archive merges are state-based and idempotent, so identical current content
     is the same valid merge base. Do not replace this with mtime tokens.
+
+    A listing's update time is the file's modification time, and its token is
+    the file's inode number and modification time in nanoseconds, so both
+    survive a restart with no sidecar. A write replaces the file with a new
+    inode, and `touch` sets the modification time to now, or one nanosecond
+    past the current one if the clock has not moved past it. The guarantee is
+    that a write or touch changes the token of any object whose modification
+    time is older than one kernel timestamp tick: within one tick, a write that
+    reuses a freed inode, or a touch on a filesystem with timestamps coarser
+    than a nanosecond, can repeat a token. A sweep deletes only objects more
+    than an hour old, so that is all it needs. CAS, `touch`, and
+    `delete_if_unchanged` hold the key's lock, so a touch and a conditional
+    delete never interleave.
     """
 
     def __init__(self, root: str | Path) -> None:
@@ -214,14 +300,20 @@ class FilesystemObjectStore:
             self._compare_and_swap_sync, key, expected_version, data
         )
 
-    def _compare_and_swap_sync(
-        self, key: str, expected_version: str | None, data: bytes
-    ) -> str:
-        path = self._path(key)
+    @contextlib.contextmanager
+    def _locked(self, key: str) -> Iterator[None]:
+        """Hold the key's inter-process lock for the duration of the block."""
         lock_path = self._lock_path(key)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+b") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
+    def _compare_and_swap_sync(
+        self, key: str, expected_version: str | None, data: bytes
+    ) -> str:
+        path = self._path(key)
+        with self._locked(key):
             current = self._read_sync(key)
             current_version = None if current is None else current.version
             if current_version != expected_version:
@@ -253,24 +345,48 @@ class FilesystemObjectStore:
         The lock directory and the partially written temporaries CAS creates
         are both dot-named, and neither is an object, so a listing skips every
         name that starts with a dot. A prefix naming no directory lists
-        nothing, as an empty bucket prefix does.
+        nothing, as an empty bucket prefix does. A file deleted between the
+        walk and its stat is skipped, as an absent key is.
         """
         base = self._root.joinpath(*_validate_key(prefix).parts)
         if not base.is_dir():
             return []
         listed = []
         for path in sorted(base.rglob("*")):
-            if path.name.startswith(".") or not path.is_file():
+            if path.name.startswith("."):
+                continue
+            try:
+                status = path.stat()
+            except FileNotFoundError:
+                # Deleted since the walk found it, by a concurrent sweep.
+                continue
+            if not stat.S_ISREG(status.st_mode):
                 continue
             listed.append(
                 ListedObject(
                     key=str(PurePosixPath(*path.relative_to(self._root).parts)),
-                    created_at=datetime.datetime.fromtimestamp(
-                        path.stat().st_mtime, datetime.UTC
+                    updated_at=datetime.datetime.fromtimestamp(
+                        status.st_mtime, datetime.UTC
                     ),
+                    token=_file_token(status),
                 )
             )
         return listed
+
+    async def touch(self, key: str) -> bool:
+        _validate_key(key)
+        return await asyncio.to_thread(self._touch_sync, key)
+
+    def _touch_sync(self, key: str) -> bool:
+        path = self._path(key)
+        with self._locked(key):
+            try:
+                status = path.stat()
+            except FileNotFoundError:
+                return False
+            touched_ns = max(time.time_ns(), status.st_mtime_ns + 1)
+            os.utime(path, ns=(touched_ns, touched_ns))
+            return True
 
     async def delete(self, key: str) -> None:
         await asyncio.to_thread(self._delete_sync, key)
@@ -278,9 +394,48 @@ class FilesystemObjectStore:
     def _delete_sync(self, key: str) -> None:
         self._path(key).unlink(missing_ok=True)
 
+    async def delete_if_unchanged(self, key: str, token: str) -> DeleteOutcome:
+        _validate_key(key)
+        return await asyncio.to_thread(self._delete_if_unchanged_sync, key, token)
+
+    def _delete_if_unchanged_sync(self, key: str, token: str) -> DeleteOutcome:
+        path = self._path(key)
+        with self._locked(key):
+            try:
+                status = path.stat()
+            except FileNotFoundError:
+                return DeleteOutcome.ABSENT
+            if _file_token(status) != token:
+                return DeleteOutcome.REFUSED
+            path.unlink()
+            return DeleteOutcome.DELETED
+
+
+def _file_token(status: os.stat_result) -> str:
+    """The filesystem store's token: the file's inode and nanosecond mtime."""
+    return f"{status.st_ino}:{status.st_mtime_ns}"
+
 
 class GcsObjectStore:
-    """GCS adapter using generation preconditions without event-loop blocking."""
+    """GCS adapter using generation preconditions without event-loop blocking.
+
+    A listing's update time is the object's `updated`, which a metadata
+    change advances, and its token is the object's generation and
+    metageneration. `touch` patches one custom metadata field, which advances
+    `updated` and the metageneration without rewriting the content, and
+    `delete_if_unchanged` deletes with both as preconditions, so a touch after
+    the listing makes the delete fail its precondition. Any metadata change
+    made outside this code changes the token too; it only makes a sweep keep
+    an object longer.
+
+    The client retries a conditional delete on a transient error. When an
+    attempt removed the object but its response was lost, the retry finds
+    nothing and the delete reports `ABSENT`, so a sweep's deleted count can
+    fall short of what it removed.
+    """
+
+    # The custom metadata field `touch` sets to the instant of the touch.
+    TOUCHED_METADATA_KEY = "touched"
 
     _MAX_COHERENT_READ_ATTEMPTS = 3
 
@@ -359,15 +514,37 @@ class GcsObjectStore:
     def _list_sync(self, prefix: str) -> list[ListedObject]:
         listed = []
         for blob in self._bucket.list_blobs(prefix=prefix):
-            if blob.time_created is None:
-                raise RuntimeError(f"GCS object has no creation time: {blob.name}")
+            if blob.updated is None:
+                raise RuntimeError(f"GCS object has no update time: {blob.name}")
+            if blob.generation is None or blob.metageneration is None:
+                raise RuntimeError(f"GCS object has no generation: {blob.name}")
             listed.append(
                 ListedObject(
                     key=blob.name,
-                    created_at=blob.time_created.astimezone(datetime.UTC),
+                    updated_at=blob.updated.astimezone(datetime.UTC),
+                    token=f"{blob.generation}:{blob.metageneration}",
                 )
             )
         return listed
+
+    async def touch(self, key: str) -> bool:
+        _validate_key(key)
+        return await asyncio.to_thread(self._touch_sync, key)
+
+    def _touch_sync(self, key: str) -> bool:
+        from google.api_core import exceptions as google_exceptions
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
+        blob = self._bucket.blob(key)
+        blob.metadata = {
+            self.TOUCHED_METADATA_KEY: datetime.datetime.now(datetime.UTC).isoformat()
+        }
+        try:
+            # Repeating a touch only touches again, so retrying is safe.
+            blob.patch(retry=DEFAULT_RETRY)
+        except google_exceptions.NotFound:
+            return False
+        return True
 
     async def delete(self, key: str) -> None:
         _validate_key(key)
@@ -381,6 +558,27 @@ class GcsObjectStore:
         except google_exceptions.NotFound:
             # Another sweep, or a retry of this one, already removed it.
             pass
+
+    async def delete_if_unchanged(self, key: str, token: str) -> DeleteOutcome:
+        _validate_key(key)
+        return await asyncio.to_thread(self._delete_if_unchanged_sync, key, token)
+
+    def _delete_if_unchanged_sync(self, key: str, token: str) -> DeleteOutcome:
+        from google.api_core import exceptions as google_exceptions
+
+        generation, metageneration = token.split(":")
+        try:
+            self._bucket.blob(key).delete(
+                if_generation_match=int(generation),
+                if_metageneration_match=int(metageneration),
+            )
+        except google_exceptions.PreconditionFailed:
+            # Written, touched, or changed by the bucket since the listing.
+            return DeleteOutcome.REFUSED
+        except google_exceptions.NotFound:
+            # Another sweep, or a retry of this one, already removed it.
+            return DeleteOutcome.ABSENT
+        return DeleteOutcome.DELETED
 
 
 @cache

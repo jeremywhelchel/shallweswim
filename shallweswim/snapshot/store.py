@@ -2,8 +2,10 @@
 
 Objects are immutable and named by their content, so writing one is
 create-only and an identical key already present is reuse rather than a
-conflict. The current pointer is the only object ever replaced, and only
-conditionally, so promotion can never move it backward past a newer publisher.
+conflict. Reuse touches the existing object, which tells a concurrent sweep
+the object is in use (see `snapshot/gc.py`). The current pointer is the only
+object ever replaced, and only conditionally, so promotion can never move it
+backward past a newer publisher.
 Memory, filesystem, and GCS backends all come from the existing `ObjectStore`
 implementations.
 """
@@ -11,7 +13,12 @@ implementations.
 import hashlib
 from typing import Literal
 
-from shallweswim.archive.store import ListedObject, ObjectStore, VersionConflictError
+from shallweswim.archive.store import (
+    DeleteOutcome,
+    ListedObject,
+    ObjectStore,
+    VersionConflictError,
+)
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
@@ -28,6 +35,12 @@ SNAPSHOT_READ_BUCKET_ENV_VAR = "SHALLWESWIM_SNAPSHOT_READ_BUCKET"
 OBJECTS_PREFIX = "published/objects"
 MANIFESTS_PREFIX = "published/manifests"
 CURRENT_KEY = "published/current.json"
+
+# A touch that finds nothing is followed by a create; a create that conflicts
+# means another publisher just created the object, and touching that new
+# object succeeds, because a sweep never deletes an object that young. So two
+# attempts always suffice.
+_MAX_WRITE_ATTEMPTS = 2
 
 
 class PromotionConflictError(Exception):
@@ -89,7 +102,7 @@ class SnapshotStore:
         return Manifest.model_validate_json(stored.data)
 
     async def list_manifests(self) -> list[ListedObject]:
-        """Return every published manifest key with its creation time.
+        """Return every published manifest key with its update time and token.
 
         The current pointer lives beside the manifests prefix rather than
         under it, so it is never in this listing.
@@ -97,12 +110,16 @@ class SnapshotStore:
         return await self._store.list(MANIFESTS_PREFIX)
 
     async def list_objects(self) -> list[ListedObject]:
-        """Return every published object key with its creation time."""
+        """Return every published object key with its update time and token."""
         return await self._store.list(OBJECTS_PREFIX)
 
-    async def delete(self, key: str) -> None:
-        """Remove one published manifest or object; an absent key is fine."""
+    async def delete_manifest(self, key: str) -> None:
+        """Remove one published manifest; an absent key is fine."""
         await self._store.delete(key)
+
+    async def delete_object(self, listed: ListedObject) -> DeleteOutcome:
+        """Remove one listed object unless it was written or touched since."""
+        return await self._store.delete_if_unchanged(listed.key, listed.token)
 
     async def read_object(self, key: str) -> bytes | None:
         """Return one object's bytes, or None if it is absent."""
@@ -114,12 +131,32 @@ class SnapshotStore:
         return await self._store.exists(key)
 
     async def write_object(self, key: str, data: bytes) -> bool:
-        """Create a content-addressed object; return False if it already existed."""
-        try:
-            await self._store.compare_and_swap(key, expected_version=None, data=data)
-        except VersionConflictError:
-            return False
-        return True
+        """Touch a content-addressed object, or create it if it is absent.
+
+        A touch advances the existing object's update time and token, so a
+        sweep that listed it before the touch cannot delete it, and one that
+        lists it after sees it as new. Reuse, the common case, is one request.
+        An object another publisher creates between the touch and the create
+        is touched again.
+
+        Returns:
+            True if this call wrote the object; False if it reused it.
+
+        Raises:
+            RuntimeError: If the object keeps appearing and vanishing between
+                touch and create, which no sweep's rules produce.
+        """
+        for _attempt in range(_MAX_WRITE_ATTEMPTS):
+            if await self._store.touch(key):
+                return False
+            try:
+                await self._store.compare_and_swap(
+                    key, expected_version=None, data=data
+                )
+            except VersionConflictError:
+                continue
+            return True
+        raise RuntimeError(f"Snapshot object vanished on every reuse: {key}")
 
     async def write_manifest(self, manifest: Manifest) -> tuple[str, bytes]:
         """Write a generation's manifest and return its key and bytes.

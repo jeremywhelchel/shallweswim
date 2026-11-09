@@ -274,6 +274,55 @@ async def test_unexpected_store_failure_logs_failed_and_raises(caplog) -> None:
 
 
 @pytest.mark.asyncio
+async def test_reuse_touches_every_reused_object_before_the_manifest() -> None:
+    """A reused object's token changes, so a sweep's earlier listing cannot delete it."""
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+    before = {listed.key: listed for listed in await store.list_objects()}
+    contents = dict(objects._objects)
+
+    result = await publish(
+        store, sample_snapshot(live_offset=0.5), run_id="run-2", now=LATER
+    )
+
+    assert result.objects_reused == SAMPLE_OBJECT_COUNT - 1
+    after = {listed.key: listed for listed in await store.list_objects()}
+    touched = {key for key in before if after[key].token != before[key].token}
+    assert len(touched) == result.objects_reused
+    # A touch changes no content.
+    assert all(objects._objects[key] == contents[key] for key in touched)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_touch_fails_the_publish_before_the_manifest(caplog) -> None:
+    """No manifest may reference a reused object that was not touched."""
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    first = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+
+    async def broken_touch(key: str) -> bool:
+        raise RuntimeError("metadata patch refused")
+
+    with (
+        patch.object(objects, "touch", broken_touch),
+        caplog.at_level(logging.INFO),
+        pytest.raises(RuntimeError, match="metadata patch refused"),
+    ):
+        await publish(
+            store, sample_snapshot(live_offset=0.5), run_id="run-2", now=LATER
+        )
+
+    (event,) = _publish_events(caplog)
+    assert event.outcome == "failed"
+    manifests = [listed.key for listed in await store.list_manifests()]
+    assert manifests == [manifest_key(first.generation_id)]
+    current = await store.read_current()
+    assert current is not None
+    assert current[0].generation_id == first.generation_id
+
+
+@pytest.mark.asyncio
 async def test_generation_ids_differ_within_one_second() -> None:
     store = SnapshotStore(MemoryObjectStore())
 
@@ -1365,6 +1414,38 @@ async def test_carried_objects_are_checked_concurrently() -> None:
 
     # The held feed's frame and its plot are checked at once.
     assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_objects_are_written_concurrently_before_the_manifest() -> None:
+    objects = MemoryObjectStore()
+    store = SnapshotStore(objects)
+    in_flight = 0
+    peak = 0
+    original = SnapshotStore.write_object
+
+    async def slow(self: SnapshotStore, key: str, data: bytes) -> bool:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return await original(self, key, data)
+
+    async def manifest_after_objects(self: SnapshotStore, manifest: Manifest):
+        assert in_flight == 0
+        return await original_manifest(self, manifest)
+
+    original_manifest = SnapshotStore.write_manifest
+    with (
+        patch.object(SnapshotStore, "write_object", slow),
+        patch.object(SnapshotStore, "write_manifest", manifest_after_objects),
+    ):
+        result = await publish(store, sample_snapshot(), run_id="run-1", now=NOW)
+
+    assert result.objects_written == SAMPLE_OBJECT_COUNT
+    # The writes overlap.
+    assert peak > 1
 
 
 @pytest.mark.asyncio

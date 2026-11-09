@@ -1278,11 +1278,17 @@ def test_a_failed_first_publish_of_a_new_schema_keeps_the_served_objects(
     published_at = now - RETAINED_GENERATION_AGE - datetime.timedelta(hours=1)
     object_keys = [f"{OBJECTS_PREFIX}/sha256-v1-{index}.parquet" for index in range(2)]
     for key in object_keys:
-        store._objects[key] = b"frame"
-        store._created[key] = now - OBJECT_SAFETY_AGE - datetime.timedelta(hours=1)
+        asyncio.run(store.compare_and_swap(key, expected_version=None, data=b"frame"))
+        store._updated[key] = now - OBJECT_SAFETY_AGE - datetime.timedelta(hours=1)
     v1_key = manifest_key("gen-v1")
-    store._objects[v1_key] = schema_v1_manifest("gen-v1", published_at, object_keys)
-    store._created[v1_key] = published_at
+    asyncio.run(
+        store.compare_and_swap(
+            v1_key,
+            expected_version=None,
+            data=schema_v1_manifest("gen-v1", published_at, object_keys),
+        )
+    )
+    store._updated[v1_key] = published_at
     asyncio.run(
         SnapshotStore(store).promote(
             CurrentPointer(manifest_key=v1_key, generation_id="gen-v1"), None

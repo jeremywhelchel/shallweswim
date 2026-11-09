@@ -1,5 +1,6 @@
 """Snapshot store semantics over the conditional object stores."""
 
+import asyncio
 import datetime
 import json
 
@@ -18,6 +19,7 @@ from shallweswim.snapshot.model import (
     SupersededManifest,
 )
 from shallweswim.snapshot.store import (
+    _MAX_WRITE_ATTEMPTS,
     CURRENT_KEY,
     PromotionConflictError,
     SnapshotStore,
@@ -33,15 +35,96 @@ def _object_store(kind: str, tmp_path) -> ObjectStore:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store_kind", ["memory", "filesystem"])
-async def test_write_object_is_create_only(store_kind: str, tmp_path) -> None:
+async def test_write_object_creates_once_then_touches(
+    store_kind: str, tmp_path
+) -> None:
     objects = _object_store(store_kind, tmp_path)
     store = SnapshotStore(objects)
     key = object_key(b"frame", "parquet")
 
     assert await store.write_object(key, b"frame") is True
+    (created,) = await store.list_objects()
     assert await store.write_object(key, b"frame") is False
+    (touched,) = await store.list_objects()
+
+    # Reuse touched the object rather than rewriting it.
+    assert touched.key == created.key == key
+    assert touched.token != created.token
     assert await store.read_object(key) == b"frame"
     assert await store.read_object(object_key(b"absent", "svg")) is None
+
+
+@pytest.mark.asyncio
+async def test_publishers_racing_to_create_one_object_both_succeed() -> None:
+    """Both touch an absent object; one creates it, the other touches it.
+
+    The loser's create conflicts with the winner's, so it touches again and
+    reports reuse. Neither raises, and the object is stored once.
+    """
+
+    class _BothTouchFirst(MemoryObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.touches: list[bool] = []
+            self.creates = 0
+            self._absent_touches = 0
+            self._both_touched = asyncio.Event()
+
+        async def touch(self, key: str) -> bool:
+            touched = await super().touch(key)
+            self.touches.append(touched)
+            if not touched and self._absent_touches < 2:
+                # Hold each publisher until both have seen the object absent.
+                self._absent_touches += 1
+                if self._absent_touches == 2:
+                    self._both_touched.set()
+                await self._both_touched.wait()
+            return touched
+
+        async def compare_and_swap(
+            self, key: str, *, expected_version: str | None, data: bytes
+        ) -> str:
+            self.creates += 1
+            return await super().compare_and_swap(
+                key, expected_version=expected_version, data=data
+            )
+
+    objects = _BothTouchFirst()
+    store = SnapshotStore(objects)
+    key = object_key(b"frame", "parquet")
+
+    results = await asyncio.gather(
+        store.write_object(key, b"frame"), store.write_object(key, b"frame")
+    )
+
+    assert sorted(results) == [False, True]
+    assert objects.touches == [False, False, True]
+    assert objects.creates == 2
+    assert await store.read_object(key) == b"frame"
+
+
+@pytest.mark.asyncio
+async def test_an_object_that_never_settles_exhausts_the_attempts() -> None:
+    """A touch that always finds nothing and a create that always conflicts."""
+
+    class _NeverSettles(MemoryObjectStore):
+        attempts = 0
+
+        async def touch(self, key: str) -> bool:
+            self.attempts += 1
+            return False
+
+        async def compare_and_swap(
+            self, key: str, *, expected_version: str | None, data: bytes
+        ) -> str:
+            raise VersionConflictError(key)
+
+    objects = _NeverSettles()
+    store = SnapshotStore(objects)
+
+    with pytest.raises(RuntimeError, match="vanished on every reuse"):
+        await store.write_object(object_key(b"frame", "parquet"), b"frame")
+    assert objects.attempts == _MAX_WRITE_ATTEMPTS
 
 
 @pytest.mark.asyncio

@@ -356,7 +356,7 @@ Two error types for data availability, at different layers:
   ```text
   component operation location feed provider outcome run_id generation_id
   duration_ms record_count age_seconds attempt_count incoming_count new_count
-  overlap_count revised_count source_identity observed_at
+  overlap_count revised_count skipped_count source_identity observed_at
   ```
 
   Every one is bounded: location codes, feed names, provider families,

@@ -12,6 +12,7 @@ import pytest
 
 from shallweswim.archive import store as store_module
 from shallweswim.archive.store import (
+    DeleteOutcome,
     FilesystemObjectStore,
     GcsObjectStore,
     MemoryObjectStore,
@@ -170,7 +171,7 @@ async def _seed_listing(store: ObjectStore, aged_at: datetime.datetime) -> None:
     for key in ("published/objects/one", "published/objects/two", "published/other"):
         await store.compare_and_swap(key, expected_version=None, data=key.encode())
     if isinstance(store, MemoryObjectStore):
-        store._created["published/objects/one"] = aged_at
+        store._updated["published/objects/one"] = aged_at
     else:
         assert isinstance(store, FilesystemObjectStore)
         path = Path(store._root) / "published/objects/one"
@@ -195,7 +196,7 @@ async def test_store_lists_and_deletes_identically(store_kind: str, tmp_path) ->
         "published/objects/one",
         "published/objects/two",
     ]
-    ages = {entry.key: entry.created_at for entry in listed}
+    ages = {entry.key: entry.updated_at for entry in listed}
     assert ages["published/objects/one"] == aged_at
     assert ages["published/objects/two"].tzinfo is not None
     assert ages["published/objects/two"] > aged_at
@@ -229,13 +230,16 @@ async def test_filesystem_listing_skips_locks_and_partial_writes(tmp_path) -> No
 
 
 @pytest.mark.asyncio
-async def test_gcs_store_lists_creation_times_and_deletes() -> None:
+async def test_gcs_store_lists_update_times_and_tokens_and_deletes() -> None:
     from google.api_core import exceptions as google_exceptions
 
     client = MagicMock()
     bucket = client.bucket.return_value
     created_at = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.UTC)
-    blob = MagicMock(time_created=created_at)
+    updated_at = datetime.datetime(2026, 6, 2, 12, 0, tzinfo=datetime.UTC)
+    blob = MagicMock(
+        time_created=created_at, updated=updated_at, generation=17, metageneration=3
+    )
     # MagicMock resolves `name` through the constructor, not an attribute.
     blob.name = "published/objects/one"
     bucket.list_blobs.return_value = [blob]
@@ -244,8 +248,9 @@ async def test_gcs_store_lists_creation_times_and_deletes() -> None:
     listed = await store.list("published/objects")
     await store.delete("published/objects/one")
 
-    assert [(entry.key, entry.created_at) for entry in listed] == [
-        ("published/objects/one", created_at)
+    # A touch changes `updated`, not `time_created`, so the listing reports it.
+    assert [(entry.key, entry.updated_at, entry.token) for entry in listed] == [
+        ("published/objects/one", updated_at, "17:3")
     ]
     bucket.list_blobs.assert_called_once_with(prefix="published/objects")
     bucket.blob.return_value.delete.assert_called_once_with()
@@ -299,6 +304,10 @@ async def test_list_and_delete_reject_nonportable_keys(tmp_path) -> None:
             await store.list("../escape")
         with pytest.raises(ValueError, match="Invalid object key"):
             await store.delete("/absolute")
+        with pytest.raises(ValueError, match="Invalid object key"):
+            await store.touch("../escape")
+        with pytest.raises(ValueError, match="Invalid object key"):
+            await store.delete_if_unchanged("/absolute", "1")
 
 
 def test_object_store_resolves_every_locator_kind(
@@ -328,3 +337,175 @@ def test_object_store_resolves_every_locator_kind(
 
     store_module.gcs_store.cache_clear()
     store_module.memory_store.cache_clear()
+
+
+def _age(store: ObjectStore, key: str, aged_at: datetime.datetime) -> None:
+    """Set one object's update time to `aged_at`, as a store records it."""
+    if isinstance(store, MemoryObjectStore):
+        store._updated[key] = aged_at
+    else:
+        assert isinstance(store, FilesystemObjectStore)
+        path = Path(store._root) / key
+        os.utime(path, (aged_at.timestamp(), aged_at.timestamp()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_kind", ["memory", "filesystem"])
+async def test_touch_changes_the_token_and_refuses_a_stale_delete(
+    store_kind: str, tmp_path
+) -> None:
+    """A conditional delete holds only for the token the listing reported."""
+    store: ObjectStore = (
+        MemoryObjectStore()
+        if store_kind == "memory"
+        else FilesystemObjectStore(tmp_path)
+    )
+    key = "published/objects/one"
+    await store.compare_and_swap(key, expected_version=None, data=b"one")
+    aged_at = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.UTC)
+    _age(store, key, aged_at)
+    (before,) = await store.list("published/objects")
+    assert before.updated_at == aged_at
+
+    assert await store.touch(key) is True
+    (after,) = await store.list("published/objects")
+
+    assert after.updated_at > before.updated_at
+    assert after.token != before.token
+    stored = await store.read(key)
+    assert stored is not None and stored.data == b"one"
+    # The listing that predates the touch can no longer delete it.
+    assert await store.delete_if_unchanged(key, before.token) is DeleteOutcome.REFUSED
+    assert await store.exists(key)
+    # The current token can.
+    assert await store.delete_if_unchanged(key, after.token) is DeleteOutcome.DELETED
+    assert not await store.exists(key)
+    # Neither touch nor a conditional delete finds an absent object.
+    assert await store.touch(key) is False
+    assert await store.delete_if_unchanged(key, after.token) is DeleteOutcome.ABSENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_kind", ["memory", "filesystem"])
+async def test_every_touch_and_rewrite_changes_the_token(
+    store_kind: str, tmp_path
+) -> None:
+    """Back-to-back touches never repeat a token, nor does an aged key rewritten.
+
+    The rewritten object is aged first: the filesystem guarantee covers an
+    object older than one kernel timestamp tick, which every sweep candidate
+    is, and a freed inode reused within one tick could otherwise repeat it.
+    """
+    store: ObjectStore = (
+        MemoryObjectStore()
+        if store_kind == "memory"
+        else FilesystemObjectStore(tmp_path)
+    )
+    key = "published/objects/one"
+    await store.compare_and_swap(key, expected_version=None, data=b"one")
+    tokens = [(await store.list("published/objects"))[0].token]
+    for _ in range(3):
+        await store.touch(key)
+        tokens.append((await store.list("published/objects"))[0].token)
+    assert len(set(tokens)) == len(tokens)
+
+    aged_at = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.UTC)
+    _age(store, key, aged_at)
+    (aged,) = await store.list("published/objects")
+    await store.delete(key)
+    await store.compare_and_swap(key, expected_version=None, data=b"one")
+    (rewritten,) = await store.list("published/objects")
+
+    assert rewritten.token != aged.token
+    assert await store.delete_if_unchanged(key, aged.token) is DeleteOutcome.REFUSED
+
+
+@pytest.mark.asyncio
+async def test_filesystem_listing_skips_a_file_deleted_mid_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent sweep's deletion between the walk and the stat is not an error."""
+    store = FilesystemObjectStore(tmp_path)
+    for key in ("published/objects/one", "published/objects/two"):
+        await store.compare_and_swap(key, expected_version=None, data=b"x")
+    vanishing = tmp_path / "published/objects/one"
+    original_stat = Path.stat
+
+    def stat_after_delete(path: Path, **kwargs: bool) -> os.stat_result:
+        # `is_file` stats with keyword arguments and has already seen the
+        # file; the sweep removes it before the listing's own bare stat.
+        if path == vanishing and not kwargs:
+            os.unlink(path)
+        return original_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_after_delete)
+
+    listed = await store.list("published/objects")
+
+    assert [entry.key for entry in listed] == ["published/objects/two"]
+
+
+@pytest.mark.asyncio
+async def test_filesystem_token_survives_a_new_store_instance(tmp_path) -> None:
+    """The token lives in the file itself, so another process sees the same one."""
+    key = "published/objects/one"
+    first = FilesystemObjectStore(tmp_path)
+    await first.compare_and_swap(key, expected_version=None, data=b"one")
+    (listed,) = await first.list("published/objects")
+
+    second = FilesystemObjectStore(tmp_path)
+    assert (await second.list("published/objects"))[0].token == listed.token
+    assert await second.delete_if_unchanged(key, listed.token) is DeleteOutcome.DELETED
+
+
+@pytest.mark.asyncio
+async def test_gcs_touch_patches_metadata_without_rewriting() -> None:
+    from google.api_core import exceptions as google_exceptions
+
+    client = MagicMock()
+    blob = client.bucket.return_value.blob.return_value
+    store = GcsObjectStore("archive-bucket", client=client)
+
+    assert await store.touch("published/objects/one") is True
+
+    client.bucket.return_value.blob.assert_called_with("published/objects/one")
+    assert set(blob.metadata) == {GcsObjectStore.TOUCHED_METADATA_KEY}
+    blob.patch.assert_called_once()
+    blob.upload_from_string.assert_not_called()
+
+    blob.patch.side_effect = google_exceptions.NotFound("gone")
+    assert await store.touch("published/objects/one") is False
+
+
+@pytest.mark.asyncio
+async def test_gcs_conditional_delete_maps_preconditions() -> None:
+    from google.api_core import exceptions as google_exceptions
+
+    client = MagicMock()
+    blob = client.bucket.return_value.blob.return_value
+    store = GcsObjectStore("archive-bucket", client=client)
+
+    assert (
+        await store.delete_if_unchanged("published/objects/one", "17:3")
+        is DeleteOutcome.DELETED
+    )
+    blob.delete.assert_called_once_with(
+        if_generation_match=17, if_metageneration_match=3
+    )
+
+    # A touch after the listing advanced the metageneration.
+    blob.delete.side_effect = google_exceptions.PreconditionFailed("touched")
+    assert (
+        await store.delete_if_unchanged("published/objects/one", "17:3")
+        is DeleteOutcome.REFUSED
+    )
+
+    blob.delete.side_effect = google_exceptions.NotFound("gone")
+    assert (
+        await store.delete_if_unchanged("published/objects/one", "17:3")
+        is DeleteOutcome.ABSENT
+    )
+
+    blob.delete.side_effect = google_exceptions.ServiceUnavailable("down")
+    with pytest.raises(google_exceptions.ServiceUnavailable):
+        await store.delete_if_unchanged("published/objects/one", "17:3")

@@ -200,6 +200,7 @@ class FilesystemObjectStore:
         return StoredObject(data=data, version=_content_version(data))
 
     async def exists(self, key: str) -> bool:
+        _validate_key(key)
         return await asyncio.to_thread(self._path(key).is_file)
 
     async def compare_and_swap(

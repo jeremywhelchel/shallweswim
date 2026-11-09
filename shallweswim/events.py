@@ -31,10 +31,13 @@ OUTCOME_PARTIAL = "partial"
 OUTCOME_SUCCESS = "success"
 OUTCOME_UNCHANGED = "unchanged"
 
-# The per-feed freshness event's outcomes: the run fetched the feed, the feed
-# was not due so the manifest keeps its entry unchanged, the manifest carries
-# the last published entry of a failed or unreached feed forward, or the feed
-# is configured with nothing to serve. A carried feed whose served frame is
+# The per-feed freshness event's outcomes, judged from the entry the manifest
+# publishes: the run's own entry is published (success); the manifest keeps a
+# current fetched entry unchanged, because the feed was not due or a newer
+# publisher's fetch was kept over this run's fetch or failure (held); the
+# manifest carries the last published entry of a failed or unreached feed
+# forward, or a failing base entry (carried); or the feed is configured with
+# nothing to serve (absent). A carried feed whose served frame is
 # older than its own interval plus the health buffer, the rule /api/status
 # applies, is stale instead; the verdict is the job's, from the feed's own
 # interval, so the one alert policy on it needs no thresholds.

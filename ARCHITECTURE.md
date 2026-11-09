@@ -146,8 +146,8 @@ such as `/api/{location}/conditions` and `/api/{location}/currents`.
 Known tech debt: water-movement detail plots
 (`/api/{location}/plots/current_tide` and `/api/{location}/plots/tide`) still
 render Matplotlib SVGs per request in the process pool; the worker returns
-the SVG bytes, and one past `PLOT_TIMEOUT` is abandoned like a plot job (see
-"Plot Generation"). They should eventually
+the SVG bytes, and one past `PLOT_TIMEOUT` is cancelled if still queued and
+abandoned like a plot job if running (see "Plot Generation"). They should eventually
 cache or precompute common hourly `at` / `shift` values, while preserving
 on-demand fallback behavior for less common planning times.
 
@@ -370,7 +370,10 @@ Two error types for data availability, at different layers:
   outcome value a monitoring filter matches is a constant in `events.py`,
   used at the emit site; `tests/test_log_event_contract.py` fails when the
   Terraform matches a value not there or a field not in `STRUCTURED_FIELDS`,
-  and when an emit site writes one of those values as a literal. Request starts and
+  and when a dict literal under `shallweswim/` has a `component`,
+  `operation`, or `outcome` key whose value is a literal equal to one of
+  those constants; a literal passed positionally or as a helper's argument
+  is not checked. Request starts and
   provider-specific details remain DEBUG diagnostics rather than routine
   INFO events.
 - An ERROR that restates a feed's failed update carries the fields that say
@@ -381,11 +384,14 @@ Two error types for data availability, at different layers:
   `BaseApiClient.failure_fields`), and `Feed.log` gives one the feed's
   failure (`component=updater`, `location`, `outcome=failed`, and the same
   `feed` value its `feed_update` event carries, omitted outside an update;
-  `Feed._failure_fields`), merged under any fields the call passes. This
-  includes the clients' `except Exception` blocks around processing after a
-  successful fetch, which also catch defects in our own parsing code: such a
-  defect is reported as the feed's failure and pages through the repeated
-  feed failures policy, not the application error policy. A line
+  `Feed._failure_fields`), merged under any fields the call passes. Two kinds
+  of client catch-all are tagged the same way though they also catch defects
+  in our own code: the `except Exception` blocks around processing after a
+  successful fetch (NDBC, NWIS, CO-OPS), and `request_with_retry`'s
+  "non-retryable error" block, which wraps the whole request including our
+  own helpers. A defect caught there is reported as the feed's failure and
+  pages through the repeated feed failures policy, not the application
+  error policy. A line
   that is not a feed failure names its own component: the historical
   top-up's unexpected failure, which does not fail the feed's update, is
   `component=archive`, so the application error policy still reports it.
@@ -744,7 +750,7 @@ Plot generation runs in a `ProcessPoolExecutor` (bounded to `os.cpu_count()` wor
 - **Submit**: Each serving cycle (`update_once()`) submits plot tasks to the pool via `loop.run_in_executor()` and returns immediately (no awaiting)
 - **Collect**: The capture job then calls `wait_for_plots()`, which harvests completed futures and stores the results until none are pending or the timeout passes. The event loop is never blocked by plot generation
 - **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): A worker still running after it is abandoned. Its job becomes `Failed`; the orphaned worker cannot be killed (Python limitation), its result is discarded, and the pool's shutdown waits for it; the publishing job logs its run summary before that shutdown, which cancels queued work
-- **Key constraint**: `ProcessPoolExecutor` futures cannot be cancelled. Never use `asyncio.wait_for` or `asyncio.gather` on them — cancelled futures appear "done" but the worker keeps running, causing task stacking
+- **Key constraint**: a `ProcessPoolExecutor` future cannot be cancelled once its worker is running; cancelling it only drops it while it is still queued. Never use `asyncio.wait_for` or `asyncio.gather` on them to bound a job — a cancelled future appears "done" while a running worker keeps going, causing task stacking. The manager therefore never cancels a plot job; the on-demand plot routes cancel a timed-out render so a queued one is dropped, and treat a running one as abandoned
 
 Each plotted feed has one plot job, a union in `core/plot_jobs.py` held in
 `LocationDataManager._plot_jobs`, keyed by feed. Every state names the feed
@@ -959,10 +965,10 @@ the cadence cannot turn a held feed unreached:
 
 | Result | States | Manifest | Run summary | Freshness |
 | --- | --- | --- | --- | --- |
-| `FETCHED` | `Fetched` | its frame, or the base entry when that was fetched later | published | `success`, INFO; `held`, INFO, or `stale`, WARNING, when the base entry is published |
+| `FETCHED` | `Fetched` | its frame, or the base entry when that was fetched later | published | `success`, INFO, when its own entry is published; on a newer `fetched` base entry `held`, INFO, or `stale`, WARNING; on a `failing` base entry `carried` or `stale`, WARNING |
 | `HELD` | `Held` or `HeldFailing`, not due | base entry byte for byte | published | `held`, INFO; `carried` or `stale`, WARNING, when the base entry is `failing` |
 | `UNREACHED` | `Unfetched`, or `Held`/`HeldFailing` due, so a defect stopped the cycle first | base entry byte for byte | unpublished | `carried` or `stale`, WARNING |
-| `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields, or the base entry unchanged when it was fetched after `failed_at` or records a later failure (DATA_PIPELINE.md "Carry-forward") | published only with a `last_good` | `success` with a frame, else `carried` or `stale`, WARNING |
+| `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields, or the base entry unchanged when it was fetched after `failed_at` or records a later failure (DATA_PIPELINE.md "Carry-forward") | published only with a `last_good` | `success` when its own entry (with a frame) is published; on a newer publisher's `fetched` entry kept over the failure `held`, INFO, or `stale`, WARNING; else `carried` or `stale`, WARNING |
 
 The snapshot builder and the run summary both match on it with one instant,
 and the builder's hold record (`FeedHold.result`) tells the freshness events

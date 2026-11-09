@@ -159,12 +159,13 @@ async def _render_in_pool(
 ) -> bytes:
     """Run one on-demand plot worker and return its bytes within PLOT_TIMEOUT.
 
-    A process pool future cannot be cancelled, so the worker is never wrapped
-    in `asyncio.wait_for`: it is awaited with `asyncio.wait`, and on timeout it
-    is abandoned rather than awaited, as the manager abandons a plot job
-    (ARCHITECTURE.md "Plot Generation"). The worker may keep running and hold
-    its pool slot until it finishes; its result is discarded. The same holds
-    when the awaiting handler is cancelled.
+    The worker is awaited with `asyncio.wait`. When it has not finished by
+    the timeout, or the awaiting handler is cancelled, its future is
+    cancelled: a render still queued in the pool is dropped, so a backlog of
+    timed-out requests drains instead of rendering later, while a worker
+    already running cannot be stopped and is abandoned, as the manager
+    abandons a plot job (ARCHITECTURE.md "Plot Generation"). It keeps its
+    pool slot until it finishes, and its result is discarded.
 
     Raises:
         TimeoutError: If the worker did not finish within PLOT_TIMEOUT.
@@ -176,10 +177,16 @@ async def _render_in_pool(
     # timeout, or the handler cancelled by a disconnect or shutdown) never
     # leaves an unretrieved exception for asyncio to log at ERROR.
     future.add_done_callback(_discard_abandoned_result)
-    done, _ = await asyncio.wait({future}, timeout=PLOT_TIMEOUT)
-    if not done:
-        raise TimeoutError(f"plot worker still running after {PLOT_TIMEOUT}s")
-    result = future.result()
+    try:
+        done, _ = await asyncio.wait({future}, timeout=PLOT_TIMEOUT)
+        if not done:
+            raise TimeoutError(f"plot worker still running after {PLOT_TIMEOUT}s")
+        result = future.result()
+    finally:
+        if not future.done():
+            # Drops the render if it is still queued; a running worker is
+            # unaffected and its result is discarded.
+            future.cancel()
     if not isinstance(result, bytes):
         raise RuntimeError(f"plot worker returned {type(result).__name__}, not bytes")
     return result

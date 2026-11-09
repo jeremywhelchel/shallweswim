@@ -1,8 +1,5 @@
 # TODO
 
-In flight: [design/implicit-invariants.md](design/implicit-invariants.md),
-making the assumptions the app relies on enforced or impossible.
-
 ## Product And UX
 
 ### Location Page Experience
@@ -30,6 +27,9 @@ making the assumptions the app relies on enforced or impossible.
   narrower compatibility surface, or be removed. Keep `/legacy/...` and legacy
   embed routes as long as they serve a real compatibility need, but make that an
   explicit decision rather than permanent drift.
+- The embed page renders the Windy map unconditionally, ignoring
+  `features.windy`, which `LocationPage.tsx` honors. Gate `WindyEmbed` in
+  `EmbedPage.tsx` on the same feature flag.
 
 ### External Embed Consumers
 
@@ -63,6 +63,10 @@ making the assumptions the app relies on enforced or impossible.
   local caveats, NYC current source override, map credits, and harbor-chart
   source links; expose those through bootstrap or another static app-config
   contract and render them generically.
+  The same pass should cover the frontend's copy of `util.MAGNITUDE_BINS`
+  (`binCurrentMagnitude`), the hardcoded `/static/plots/nyc/` current-chart path
+  and the tide-chart filename logic in `LocationPage.tsx`, which a second
+  static-chart location would need generic.
 - Preserve NYC as a derived current location if current prediction sources
   change. NYC currently estimates local swim-area current by averaging nearby
   NOAA current prediction station velocity curves. A future source upgrade
@@ -75,6 +79,14 @@ making the assumptions the app relies on enforced or impossible.
   could improve responsive layout, hover/inspection, and label collision
   handling, but it is a product/architecture decision because it would move
   presentation logic and possibly chart data contracts into the React app.
+- The tide/current detail plot clips the current axis at plus or minus 2.5 kt
+  (`ax.set_ylim(-2.5, 2.5)` in `plot.py`), so a station with stronger currents
+  would be cut off. Derive the limit from the data or from location config
+  before adding such a station.
+- `locationInstant` in `frontend/src/lib/planner.ts` assumes at most one
+  UTC-offset change within 24 hours of a wall time; it checks the offsets a day
+  either side. That holds for every configured zone, but state the assumption in
+  a test or derive the offset set without it.
 
 ### Conditions And Temperature Experience
 
@@ -99,6 +111,13 @@ making the assumptions the app relies on enforced or impossible.
   current year's recent actuals to the seasonal baseline, decay that anomaly
   forward over the horizon, and widen the uncertainty cone with horizon and
   observed volatility.
+- With `?at=` set, `useLocationConditions` disables its refetch interval
+  (`refetchInterval: at ? false : REFRESH_INTERVAL_MS`), so a planner tab left
+  open shows a stale temperature reading. Refetch on the ordinary cadence
+  regardless of `at`, or label the card with its age.
+- The two-month historic plot is centered on `util.utc_now().date()` in
+  `plot.py` rather than the location's local date, so the window can be a day
+  off around local midnight. Use the location clock.
 
 ### Installable App And Durable Web
 
@@ -141,6 +160,10 @@ making the assumptions the app relies on enforced or impossible.
 - Review whether public API `units` fields are consistently useful in tide and
   current responses. Keep them where they clarify mixed-unit locations; remove or
   normalize them where they add noise.
+- `/api/{loc}/data/{feed_name}` returns 503 for a feed name that exists but is
+  not configured for the location, where its docstring promises 404: `has_feed`
+  accepts any known feed name, so only a misspelled name reaches the 404. Return
+  404 for unconfigured feeds.
 
 ### Tide Curve Source Upgrade
 
@@ -180,6 +203,12 @@ Notes:
 - Review user-facing station and location names. Some source station names, such
   as "The Battery", may be accurate data-source labels but confusing as primary
   swim-condition copy.
+- An open browser tab never learns that the backend contract changed under it.
+  Decide whether bootstrap should carry a contract version that the app compares
+  on each conditions fetch, reloading on a mismatch.
+- Location codes `all` and `api` match the code pattern (`^[a-z]{3}$`) but would
+  be shadowed by the `/all` page and the `/api/` prefix. Reject reserved codes
+  in the location config validator.
 
 ## Data Sources And Quality
 
@@ -216,6 +245,18 @@ Notes:
   row count and daily tidal span; a later modeling pass should distinguish
   sensor gaps/flatlines from valid neap-ish low-range days so the training set
   does not quietly bias toward larger tidal ranges.
+- Neither side of the snapshot checks a feed's or location's identity against
+  its own configuration. Publish never compares a carried plot with its feed's
+  `source_identity`, and the web service never checks a loaded manifest's
+  `timezone` or `source_identity` against its own config. Decide whether a
+  mismatch is a load failure or a warning.
+- `util.local_to_utc` resolves an ambiguous fall-back wall time to standard time
+  (pytz default `is_dst=False`), while the serving index and `at=` parsing keep
+  the first fold (`is_dst=True`), so freshness ages are an hour off for that
+  hour each year. Make the two agree.
+- Only the NDBC client drops trailing rows with no reading; CO-OPS and NWIS keep
+  them and `queries.get_latest_row` tolerates them. Decide whether clients
+  should drop such rows uniformly.
 
 ### Source Client Work
 
@@ -271,6 +312,14 @@ Notes:
 - NWIS returns an empty body for years before a site's record begins (Austin
   2011 and 2012); the client reports it as a JSON parse error instead of
   station-unavailable, which logs at ERROR and lists the years as failed.
+- `DEFAULT_HISTORIC_TEMPS_START_YEAR` (2011, in `core/manager.py`) applies when
+  a historical temperature source sets no `start_year`, so a source whose record
+  begins later reports `partial` forever. Derive the start from the source or
+  require it explicitly.
+- CO-OPS treats every error body other than the stable "no data" answer as
+  transient (`clients/coops.py`), so a configuration mistake such as a bad datum
+  or product looks like an outage and retries. Classify the error bodies CO-OPS
+  returns for bad parameters as non-retryable.
 
 ## Operations And Infrastructure
 
@@ -288,6 +337,15 @@ Notes:
 - Evaluate dead-link monitoring for configured source, swim-location, webcam,
   and citation URLs. Keep it separate from data-feed health so broken reference
   links do not page like production data outages.
+- The snapshot load lag alert matches any load event with `age_seconds > 1800`,
+  so a cold start while the capture job is stopped fires it, though its
+  description says it catches a stuck refresh path and not a job that stopped
+  publishing. Adjust the policy (`alert_policies.tf`) or the text there and in
+  `alert_responses.json`.
+- `logging_utils.STRUCTURED_FIELDS` admits ids and timestamps (`run_id`,
+  `generation_id`, `observed_at`, `source_identity`) that could become unbounded
+  metric labels if a log-based metric used them. Bound which fields may become
+  labels.
 
 ### Runtime And Deployment
 
@@ -308,6 +366,9 @@ Notes:
 - Profile production-like CPU and memory usage, including process-pool sizing and
   aiohttp connection behavior. Add debug visibility only if it is useful for
   operational decisions; avoid building a broad `/api/debug` surface by default.
+  The plot process pools in `web.py` and `update.py` are sized by
+  `os.cpu_count()`, which ignores the container's CPU quota; size them from the
+  cgroup limit or a setting.
 - Evaluate infrastructure-as-code for Cloud Run and related GCP resources. Keep
   credential material and project-specific secrets out of the repo, but consider
   whether service configuration, monitoring resources, and deployment topology
@@ -330,6 +391,20 @@ Notes:
 - Consider enabling object versioning on the archive bucket as a safety net
   against a defective merge rewriting a partition; retention would need a
   matching lifecycle rule for noncurrent versions.
+- Generation GC reports `blocked` for any manifest read that raises, including a
+  transient store error, which is indistinguishable from a real unparsable
+  manifest (`_read_or_flag` in `snapshot/gc.py`). Separate the two outcomes so
+  only a parse failure blocks object deletion at ERROR.
+- At publish, a current pointer naming a missing manifest is treated as no base
+  without a log (`snapshot/publish.py` matches `None` into the same branch as a
+  readable manifest). Log a WARNING.
+- The startup probe budget (30 s delay plus 6 probes 15 s apart, about 120 s, in
+  `infra/service.yaml`) only just fits one failed snapshot load plus a retry,
+  and nothing tracks cold-load time growth against the 20 s refresh timeout. Add
+  a measurement or a budget test.
+- The USGS API key secret is mounted on the web service in `infra/service.yaml`,
+  which never calls USGS; only the capture job needs it. Remove it from the
+  service manifest.
 
 ## Codebase Maintenance
 
@@ -357,6 +432,9 @@ Notes:
   ARCHITECTURE.md "Retry" bullet's intent. Decide whether the cycle should be
   counted per run (for example, incremented by the job once per
   `serve_location`) rather than per `update_once()` call.
+  The same re-entry also runs after a non-feed exception, which no retry
+  schedule suppresses, so an internal error logs ERROR once per feed and
+  produces no plots; decide the re-entry rule for internal errors.
 
 ### Test And Tooling Maintenance
 
@@ -388,6 +466,28 @@ Notes:
 - Add a full-stack live check to the release routine: per-client integration
   tests passed while the CO-OPS leap-year window regression was only caught by
   `tests/test_api_integration.py`.
+- The Playwright image tag in `.github/workflows/frontend.yml` and the pnpm
+  version in the docs and commands are aligned only by convention (AGENTS.md
+  rule 10). `tests/test_tooling_config.py` checks the Python and frontend
+  Playwright pins; extend it to the image tag and the pnpm version.
+- `tests/test_deployment_config.py` imports PyYAML, which `uv.lock` carries only
+  as an indirect dependency. Declare it in the dev group or parse the manifests
+  another way.
+- `tests/test_log_event_contract.py` reads only `jsonPayload.x="v"`,
+  `jsonPayload.x!="v"`, and `metric.label.outcome` terms from the Terraform.
+  An interpolated value, `=~`, `one_of` on a `jsonPayload` field, or
+  `metric.label.feed` would go unchecked. It also checks only that each value
+  the Terraform names exists as an `events.py` constant, not that Python emits
+  it.
+- The emit-site check in the same test covers dict literals only. A literal
+  passed positionally or as a helper's argument, such as
+  `_event("success", ...)` in `snapshot/refresh.py`, is not compared with the
+  `events.py` constants.
+- Two corners of the publish rule in `snapshot/publish.py` need a decision.
+  When a feed's own entry wins and the run produced no plot, the base plot is
+  carried even if it was drawn from a different `source_identity`. In local
+  mode, an own failing-with-frame entry is classified `success` and compared
+  with the base by `fetch_timestamp` rather than `failed_at`.
 
 ## Location Backlog
 

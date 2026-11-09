@@ -617,6 +617,51 @@ def test_a_timed_out_detail_plot_is_abandoned_not_awaited(
 
 
 @pytest.mark.asyncio
+async def test_a_timed_out_queued_render_is_dropped_and_a_running_one_abandoned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under a backlog, a timed-out render still queued never runs later."""
+    # Long enough that the first render cannot time out before it starts.
+    monkeypatch.setattr(routes, "PLOT_TIMEOUT", 30.0)
+    release = threading.Event()
+    running_started = threading.Event()
+    running_finished = threading.Event()
+    queued_ran = threading.Event()
+
+    def running_worker() -> bytes:
+        running_started.set()
+        release.wait(timeout=30)
+        running_finished.set()
+        return b"<svg/>"
+
+    def queued_worker() -> bytes:
+        queued_ran.set()
+        return b"<svg/>"
+
+    # One worker, held by the first render, so the second stays queued.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        running = asyncio.create_task(routes._render_in_pool(executor, running_worker))
+        assert await asyncio.to_thread(running_started.wait, 30)
+        monkeypatch.setattr(routes, "PLOT_TIMEOUT", 0.05)
+        with pytest.raises(TimeoutError):
+            await routes._render_in_pool(executor, queued_worker)
+        # The running render's handler is cancelled, as on a disconnect.
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        # The running worker was abandoned, not stopped.
+        assert not running_finished.is_set()
+        release.set()
+        assert await asyncio.to_thread(running_finished.wait, 30)
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert not queued_ran.is_set()
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_plot_request_leaves_no_unretrieved_worker_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

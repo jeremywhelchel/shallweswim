@@ -518,10 +518,12 @@ for the locations the generation carries.
 The only per-request work that is not a lookup is the on-demand tide and
 current detail plot (`/api/{location}/plots/current_tide` and `/plots/tide`),
 drawn and rendered to SVG bytes in the web server's process pool from the
-loaded frames, so the event loop only relays bytes. A worker still running
-after `PLOT_TIMEOUT` (30 s) is abandoned, not awaited, as the manager abandons
-a plot job: the request gets a 503, and the worker finishes in its pool slot
-with its result discarded.
+loaded frames, so the event loop only relays bytes. A render not finished
+after `PLOT_TIMEOUT` (30 s), or whose request is cancelled, is cancelled: one
+still queued in the pool is dropped, so an overload drains, and one already
+running is abandoned, not awaited, as the manager abandons a plot job. The
+request gets a 503, and a running worker finishes in its pool slot with its
+result discarded.
 
 ### Freshness of what is served
 

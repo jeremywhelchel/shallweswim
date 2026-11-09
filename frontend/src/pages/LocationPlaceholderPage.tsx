@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { useBootstrapView } from "../api/bootstrap";
+import { bootstrapLocation, useBootstrapView } from "../api/bootstrap";
 import { PageMessage } from "../components/PageMessage";
 import { assertNever } from "../lib/assertNever";
 
@@ -34,7 +34,7 @@ export function LocationPlaceholderPage({
   // "Location not found" only once bootstrap has answered and the code is
   // not in it.
   const effectiveCode = locationCode ?? bootstrap.data.default_location_code;
-  const location = bootstrap.data.locations[effectiveCode]?.metadata;
+  const location = bootstrapLocation(bootstrap.data, effectiveCode)?.metadata;
 
   if (!location) {
     return (

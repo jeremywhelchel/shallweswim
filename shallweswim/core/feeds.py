@@ -192,6 +192,10 @@ class Feed(BaseModel, abc.ABC):
     # feed has not captured (no archive bucket, or no capture attempted this
     # update).
     _last_capture: CaptureResult | None = None
+    # The feed name the update in progress reports under (`update`'s
+    # `feed_name`), so an ERROR logged during it carries the same `feed`
+    # label as its `feed_update` event; None outside an update.
+    _updating_as: FeedName | None = None
 
     # Modern Pydantic v2 configuration using model_config
     model_config = ConfigDict(
@@ -421,21 +425,24 @@ class Feed(BaseModel, abc.ABC):
     def _failure_fields(self, feed_name: FeedName | None = None) -> dict[str, object]:
         """Structured fields for an ERROR a feed logs while fetching or validating.
 
-        They name the feed whose update the error fails, as the update's own
-        failed event does, so the application error policy excludes the line
-        and the repeated feed failures policy reports it. No `operation` is
-        set, so no metric counts the line twice. Without `feed_name` the feed
-        is named by its class, as the update event names a feed updated
-        without one.
+        They name the feed whose update the error fails with the same `feed`
+        value as the update's own `feed_update` event (`feed_name`, else the
+        name of the update in progress), so the application error policy
+        excludes the line and the repeated feed failures policy reports it.
+        No `operation` is set, so no metric counts the line twice. With no
+        feed name known, outside an update, the `feed` label is omitted
+        rather than invented, and the line reaches the application error
+        policy.
         """
-        return {
+        name = feed_name if feed_name is not None else self._updating_as
+        fields: dict[str, object] = {
             "component": events.COMPONENT_UPDATER,
             "location": self.location_config.code,
-            "feed": feed_name.value
-            if feed_name is not None
-            else self.__class__.__name__,
             "outcome": events.OUTCOME_FAILED,
         }
+        if name is not None:
+            fields["feed"] = name.value
+        return fields
 
     def _update_event_fields(
         self, feed_name: FeedName | None, outcome: str, started_at: float
@@ -527,6 +534,7 @@ class Feed(BaseModel, abc.ABC):
         # A stale count must never outlive the update that produced it. Reset
         # once here so the captures _fetch runs accumulate into this update.
         self._last_capture = None
+        self._updating_as = feed_name
         try:
             self.log(f"Fetching data for {self.__class__.__name__}", logging.DEBUG)
             # Pass clients to _fetch
@@ -600,6 +608,8 @@ class Feed(BaseModel, abc.ABC):
                 self._state, e, utc_now(), self.expiration_interval
             )
             raise
+        finally:
+            self._updating_as = None
 
     async def _capture_observations(
         self,

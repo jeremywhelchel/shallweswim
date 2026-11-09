@@ -6,10 +6,10 @@ via Pydantic models. Internal types are defined in types.py.
 
 # Standard library imports
 import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 # Third-party imports
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 # Local imports
 from shallweswim.types import (
@@ -33,6 +33,22 @@ TemperatureUnit = Literal["F", "C"]
 WaterMovementDetailPlotType = Literal["current_tide", "tide"]
 
 
+def _reject_aware(value: datetime.datetime) -> datetime.datetime:
+    if value.tzinfo is not None:
+        raise ValueError(
+            "must be a naive datetime: a location-local wall time carries no offset"
+        )
+    return value
+
+
+NaiveDatetime = Annotated[datetime.datetime, AfterValidator(_reject_aware)]
+"""A timezone-naive wall time (location-local, or naive UTC where documented).
+
+Every datetime on a response carries this type except the generation's
+`published_at` and `loaded_at`, which are UTC instants.
+"""
+
+
 class LocationInfo(BaseModel):
     """Location information for API responses."""
 
@@ -51,11 +67,11 @@ class DataFrameSummary(BaseModel):
     length: int = Field(..., description="Number of rows in the DataFrame.")
     width: int = Field(..., description="Number of columns in the DataFrame.")
     column_names: list[str] = Field(..., description="List of column names.")
-    index_oldest: datetime.datetime | None = Field(
+    index_oldest: NaiveDatetime | None = Field(
         None,
         description="Oldest timestamp in the DataFrame index (timezone-naive). None if empty/non-datetime index.",
     )
-    index_newest: datetime.datetime | None = Field(
+    index_newest: NaiveDatetime | None = Field(
         None,
         description="Newest timestamp in the DataFrame index (timezone-naive). None if empty/non-datetime index.",
     )
@@ -139,7 +155,7 @@ class TemperatureInfo(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    timestamp: datetime.datetime = Field(
+    timestamp: NaiveDatetime = Field(
         ...,
         description="Timestamp of the reading in the location's local timezone",
     )
@@ -160,7 +176,7 @@ class TideEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    time: datetime.datetime = Field(
+    time: NaiveDatetime = Field(
         ...,
         description="Timestamp of the tide event in the location's local timezone",
     )
@@ -173,7 +189,7 @@ class TideState(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    timestamp: datetime.datetime = Field(
+    timestamp: NaiveDatetime = Field(
         ...,
         description="Timestamp of the tide-state estimate in the location's local timezone",
     )
@@ -218,7 +234,7 @@ class CurrentRangePoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    timestamp: datetime.datetime = Field(
+    timestamp: NaiveDatetime = Field(
         ...,
         description="Timestamp of this current range point in the location's local timezone",
     )
@@ -250,7 +266,7 @@ class CurrentInfo(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    timestamp: datetime.datetime = Field(
+    timestamp: NaiveDatetime = Field(
         ...,
         description="Timestamp of the prediction or observation in the location's local timezone",
     )
@@ -365,7 +381,7 @@ class NavigationInfo(BaseModel):
         deprecated=True,
     )
     plot_url: str = Field(..., description="Matching tide/current plot URL")
-    at: datetime.datetime | None = Field(
+    at: NaiveDatetime | None = Field(
         default=None,
         description="Location-local planner timestamp when the request used at",
     )
@@ -378,10 +394,10 @@ class FeedStatus(BaseModel):
 
     name: str = Field(..., description="Class name of the Feed")
     location: str = Field(..., description="Location code associated with the feed")
-    fetch_timestamp: datetime.datetime | None = Field(
+    fetch_timestamp: NaiveDatetime | None = Field(
         None, description="Timestamp of the last successful data fetch (naive UTC)"
     )
-    next_fetch_after: datetime.datetime | None = Field(
+    next_fetch_after: NaiveDatetime | None = Field(
         None,
         description=(
             "Timestamp of the next scheduled refresh or retry attempt (naive UTC)"
@@ -695,7 +711,7 @@ class CurrentsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     location: LocationInfo
-    timestamp: datetime.datetime = Field(
+    timestamp: NaiveDatetime = Field(
         ...,
         description="Timestamp of the prediction in the location's local timezone",
     )

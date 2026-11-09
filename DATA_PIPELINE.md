@@ -351,14 +351,14 @@ run itself, and the rules below never let a late run regress a feed. One
 comparison recurs in them: a `failing` base entry records a **later failure**
 than the run's own when its `consecutive_failures` is greater, or equal with
 a later `next_fetch_after` (failures only climb the retry ladder; a missing
-retry time is never later, and the run's own count is zero when its entry is
-`fetched`).
+retry time is never later).
 
 - A feed this run **fetched**, whose entry has a frame from this process,
   keeps the base entry for the same source instead when the base entry's
-  `fetch_timestamp` is later than its own. On equal timestamps it keeps a
-  `failing` base entry that records a later failure; otherwise its own entry
-  is published.
+  `fetch_timestamp` is later than its own. On equal timestamps its own entry
+  is published, except that a `failing` own entry yields to a `failing` base
+  entry that records a later failure; a `fetched` own entry always wins a
+  tie, because this run's success is the more recent observation.
 - A **held** feed, one the run did not attempt because it is not due
   (including a restored failing feed whose next retry is not due), keeps the
   base entry byte for byte, failure fields included.
@@ -386,10 +386,13 @@ retry time is never later, and the run's own count is zero when its entry is
   next retry become the feed's own. The count is authoritative, restored
   from the base entry and advanced by this run's failure. A transient
   provider failure never drops last-known-good data from a generation.
-- A **plot** is this run's or the base generation's, whichever has the later
-  `feed_fetch_timestamp`, this run's on a tie; a base plot is a candidate only
-  while the feed it was drawn from is in the assembled manifest. A plot this
-  run did not produce therefore keeps the base generation's.
+- A **plot** follows its feed's chosen entry. When the entry is the base
+  generation's (as is, or with this run's failure fields), the plot is the
+  base generation's or none, because this run's plot was drawn from an older
+  frame than the one served. When the entry is this run's, the plot is this
+  run's, or the base generation's when this run produced none (a worker that
+  did not finish in time), whose `feed_fetch_timestamp` says it shows an
+  older frame. A plot never outlives its feed.
 - Nothing is carried for a feed the base generation lacks or published from a
   different source, and a feed or location no longer configured is absent.
 
@@ -411,17 +414,19 @@ fails the publish like any other store error.
 After assembly, whether or not the generation is promoted, the job logs one
 `component=snapshot` `operation=freshness` event per location and configured
 feed with `outcome` `success` (fetched), `held` (not due, as carry-forward
-classifies it, with a `fetched` entry, or failed this run but published on
-a newer publisher's `fetched` entry kept over the failure), `carried`
-(attempted and failed,
+classifies it, with a `fetched` entry, or fetched or failed this run but
+published on a newer publisher's `fetched` entry), `carried` (attempted and
+failed,
 unreached, or held with a `failing` entry, a restored failing feed waiting on
 its ladder retry), `stale`, or `absent` and the served frame's
 `age_seconds`. A held failing feed still counts as published in the run
 summary, but its source failed when last attempted, so between ladder
 retries its freshness says so on every run rather than only on the runs
-that retry it. A failed feed kept on a newer `fetched` entry is classified
-from that entry: its frame is current, so it is `held`, not `carried`, and
-the stale rule still applies to it. A carried feed becomes `stale`
+that retry it. Every feed is classified from the entry assembly published:
+`success` only when that entry is this run's own; a fetched or failed feed
+published on a newer publisher's `fetched` entry is `held`, since its frame is
+current, with the stale rule still applied; one published on a `failing`
+base entry is `carried`. A carried feed becomes `stale`
 once its age passes its own interval plus `HEALTH_CHECK_BUFFER`, the rule
 `/api/status` applies, so the verdict comes from the feed's own interval and
 the one alert policy on it needs no thresholds. Fetched and held are INFO;

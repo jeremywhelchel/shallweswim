@@ -863,3 +863,23 @@ def test_historic_monthly_plot_frame_wraps_the_year(today: datetime.date) -> Non
     assert len(around_new_year) == 48
     assert around_new_year.notna().all()
     assert around_new_year.to_numpy() == pytest.approx(58.0)
+
+
+def test_generate_live_temp_plot_windows_the_frame_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = pd.date_range("2025-07-01 00:00", "2025-07-03 00:00", freq="6min")
+    live_temps = pd.DataFrame(
+        {"water_temp": np.linspace(60.0, 70.0, len(index))}, index=index
+    )
+    calls: list[int] = []
+    original = plot._live_temp_window
+
+    def counting(frame: pd.DataFrame) -> pd.Series:
+        calls.append(len(frame))
+        return original(frame)
+
+    monkeypatch.setattr(plot, "_live_temp_window", counting)
+
+    assert b"<svg" in plot.generate_live_temp_plot(live_temps, "nyc", None)
+    assert len(calls) == 1

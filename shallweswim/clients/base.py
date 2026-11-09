@@ -211,10 +211,15 @@ class BaseApiClient:
     ) -> None:
         """Log a message with standardized formatting including client type and location.
 
-        A client logs ERROR only about a provider's answer, so a record at
-        ERROR or above whose `extra` names no `component` gets
-        `failure_fields`, merged under any fields given: every such line is
-        tagged as a feed's failure without each call site remembering to.
+        A record at ERROR or above whose `extra` names no `component` gets
+        `failure_fields`, merged under any fields given, so every ERROR a
+        client logs is tagged as a feed's failure without each call site
+        remembering to. Most are about a provider's answer. Some are not: the
+        `except Exception` blocks that wrap processing after a successful
+        fetch (in the NDBC, NWIS, and CO-OPS clients) also catch defects in
+        our own parsing code. Those are tagged too, so such a defect is
+        reported as the feed's failure and pages through the repeated feed
+        failures policy, not the application error policy.
         tests/test_log_event_contract.py holds every ERROR in the clients to
         this method.
 
@@ -234,23 +239,26 @@ class BaseApiClient:
     def failure_fields(location_code: str | None) -> dict[str, object]:
         """Structured fields for an ERROR a provider's answer caused.
 
-        Every ERROR a client logs while fetching or validating a provider's
-        response carries them: they mark it as a feed's failure, which the
-        repeated feed failures policy reports, so the application error
-        policy excludes it (infra/MONITORING.md). No `operation` is set, so
-        no metric counts the line; the feed's own `feed_update` event does.
+        Every ERROR a client logs carries them (see `log`): they mark it as
+        a feed's failure, which the repeated feed failures policy reports, so
+        the application error policy excludes it (infra/MONITORING.md). No
+        `operation` is set, so no metric counts the line; the feed's own
+        `feed_update` event does.
 
         Args:
-            location_code: The location the request was made for.
+            location_code: The location the request was made for; with none,
+                the `location` field is omitted rather than logged as null.
 
         Returns:
             The fields to pass as the log call's `extra`.
         """
-        return {
+        fields: dict[str, object] = {
             "component": events.COMPONENT_CLIENT,
-            "location": location_code,
             "outcome": events.OUTCOME_FAILED,
         }
+        if location_code is not None:
+            fields["location"] = location_code
+        return fields
 
     def _log_retry(self, retry_state: tenacity.RetryCallState) -> None:
         """Log retry attempts using tenacity's state and the instance's log method."""

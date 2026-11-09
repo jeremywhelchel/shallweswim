@@ -192,9 +192,16 @@ def get_row_at_time(df: pd.DataFrame, t: datetime.datetime) -> pd.Series:
 
     Returns:
         The latest row at or before the specified time as a pandas Series
+
+    Raises:
+        DataUnavailableError: If no row is at or before the time.
+        ValueError: If the index is not sorted ascending; a served frame
+            always is, so an unsorted one is a defect, not missing data.
     """
     # All times should be assumed to be naive
     _require_naive_datetime_index(df, "Point-in-time lookup")
+    if not df.index.is_monotonic_increasing:
+        raise ValueError("Point-in-time lookup requires an ascending index")
 
     # Positional, so a timestamp the index repeats still yields one row: the
     # last one at or before `t`.

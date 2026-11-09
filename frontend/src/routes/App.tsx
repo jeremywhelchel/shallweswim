@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { BrowserRouter, Route, Routes, useParams } from "react-router-dom";
-import { useBootstrapView } from "../api/bootstrap";
+import { bootstrapLocation, useBootstrapView } from "../api/bootstrap";
 import { AppShell } from "../components/AppShell";
 import { assertNever } from "../lib/assertNever";
 import {
@@ -26,12 +26,12 @@ const queryClient = new QueryClient({
   },
 });
 
-function DefaultLocationPage() {
+export function DefaultLocationPage() {
   const bootstrap = useBootstrapView();
   const data = bootstrap.kind === "ready" ? bootstrap.data : null;
   const savedLocationCode = getLastLocationCode();
   const savedLocationIsValid = Boolean(
-    data && savedLocationCode && data.locations[savedLocationCode],
+    data && savedLocationCode && bootstrapLocation(data, savedLocationCode),
   );
 
   useEffect(() => {
@@ -69,7 +69,7 @@ export function LocationRoute() {
   const effectiveCode = locationCode ?? data?.default_location_code ?? "nyc";
 
   useEffect(() => {
-    if (data?.locations[effectiveCode]) {
+    if (data && bootstrapLocation(data, effectiveCode)) {
       setLastLocationCode(effectiveCode);
     }
   }, [data, effectiveCode]);
@@ -83,7 +83,7 @@ export function LocationRoute() {
       // and local selections such as the temperature plot reset when
       // navigating between locations. The temperature unit lives in
       // localStorage and survives.
-      return bootstrap.data.locations[effectiveCode] ? (
+      return bootstrapLocation(bootstrap.data, effectiveCode) ? (
         <LocationPage
           bootstrap={bootstrap.data}
           key={effectiveCode}

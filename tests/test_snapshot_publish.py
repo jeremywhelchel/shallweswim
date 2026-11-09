@@ -1365,3 +1365,120 @@ async def test_carried_objects_are_checked_concurrently() -> None:
 
     # The held feed's frame and its plot are checked at once.
     assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_an_equal_fetch_publishes_the_own_fetched_entry_over_a_failing_base() -> (
+    None
+):
+    """This run's success is the more recent observation of the same frame."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        _with_failing_live_frame(
+            sample_snapshot(), consecutive_failures=2, next_fetch_after=RETRY_AT
+        ),
+        run_id="run-2",
+        now=NOW,
+    )
+
+    result = await publish(store, sample_snapshot(), run_id="run-1", now=LATER)
+
+    assert result.outcome == "success"
+    live = (await _base_manifest(store)).locations["nyc"].feeds[FeedName.LIVE_TEMPS]
+    assert isinstance(live, FetchedFeedObject)
+    assert live.fetch_timestamp == FETCHED_AT
+
+
+@pytest.mark.asyncio
+async def test_a_newer_base_entry_without_a_plot_drops_the_older_plot() -> None:
+    """A plot never sits beside a newer frame than the one it was drawn from."""
+    store = SnapshotStore(MemoryObjectStore())
+    newer = sample_snapshot(live_offset=1.0, live_fetch_timestamp=NEWER_FETCH)
+    location = newer.locations["nyc"]
+    no_live_plot = dataclasses.replace(
+        location,
+        plots={
+            name: plot
+            for name, plot in location.plots.items()
+            if name is not PlotName.LIVE_TEMPS
+        },
+    )
+    await publish(
+        store, Snapshot(locations={"nyc": no_live_plot}), run_id="run-2", now=NOW
+    )
+
+    await publish(store, sample_snapshot(), run_id="run-1", now=LATER)
+
+    published = (await _base_manifest(store)).locations["nyc"]
+    assert published.feeds[FeedName.LIVE_TEMPS].fetch_timestamp == NEWER_FETCH
+    assert PlotName.LIVE_TEMPS not in published.plots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age", "outcome", "level"),
+    [
+        (datetime.timedelta(minutes=1), "held", logging.INFO),
+        (datetime.timedelta(hours=2), "stale", logging.WARNING),
+    ],
+)
+async def test_a_fetched_feed_replaced_by_a_newer_entry_reports_that_entry(
+    caplog: pytest.LogCaptureFixture,
+    age: datetime.timedelta,
+    outcome: str,
+    level: int,
+) -> None:
+    """This run fetched it, but the newer entry published decides freshness."""
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        sample_snapshot(live_offset=1.0, live_fetch_timestamp=NEWER_FETCH),
+        run_id="run-2",
+        now=NOW,
+    )
+
+    with caplog.at_level(logging.INFO):
+        await publish(store, sample_snapshot(), run_id="run-1", now=NEWER_FETCH + age)
+
+    events = _freshness(caplog)
+    assert (
+        events[FeedName.LIVE_TEMPS].outcome,
+        events[FeedName.LIVE_TEMPS].levelno,
+    ) == (
+        outcome,
+        level,
+    )
+    # A feed whose own entry was published is still a success.
+    assert events[FeedName.TIDES].outcome == "success"
+
+
+@pytest.mark.asyncio
+async def test_a_fetched_feed_published_on_a_failing_base_entry_is_carried(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = SnapshotStore(MemoryObjectStore())
+    await publish(
+        store,
+        _with_failing_live_frame(
+            sample_snapshot(), consecutive_failures=2, next_fetch_after=RETRY_AT
+        ),
+        run_id="run-2",
+        now=NOW,
+    )
+
+    with caplog.at_level(logging.INFO):
+        await publish(
+            store,
+            _with_failing_live_frame(
+                sample_snapshot(),
+                consecutive_failures=1,
+                next_fetch_after=RETRY_AT - datetime.timedelta(minutes=5),
+            ),
+            run_id="run-1",
+            now=FETCHED_AT + datetime.timedelta(minutes=1),
+        )
+
+    live = _freshness(caplog)[FeedName.LIVE_TEMPS]
+    assert live.outcome == "carried"
+    assert live.levelno == logging.WARNING

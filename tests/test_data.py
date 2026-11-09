@@ -1788,6 +1788,21 @@ def test_row_at_time_with_a_duplicated_timestamp() -> None:
         queries.get_row_at_time(frame, datetime.datetime(2025, 7, 1, 10, 0))
 
 
+def test_row_at_time_rejects_an_unsorted_index() -> None:
+    """An unsorted served frame is a defect, raised loudly rather than guessed."""
+    index = pd.DatetimeIndex(
+        [
+            datetime.datetime(2025, 7, 1, 11, 12),
+            datetime.datetime(2025, 7, 1, 11, 0),
+            datetime.datetime(2025, 7, 1, 11, 6),
+        ]
+    )
+    frame = pd.DataFrame({"velocity": [0.4, 0.1, 0.2]}, index=index)
+
+    with pytest.raises(ValueError, match="ascending index"):
+        queries.get_row_at_time(frame, datetime.datetime(2025, 7, 1, 11, 6))
+
+
 def test_current_temperature_all_blank_is_unavailable(
     mock_config: config_lib.LocationConfig,
 ) -> None:

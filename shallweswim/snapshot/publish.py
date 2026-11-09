@@ -47,6 +47,7 @@ from typing import assert_never
 from shallweswim import events
 from shallweswim.core.feed_state import FeedRunResult
 from shallweswim.core.feeds import HEALTH_CHECK_BUFFER, FeedName, PlotName
+from shallweswim.core.plot_jobs import PLOT_SOURCE_FEEDS
 from shallweswim.snapshot.model import (
     SCHEMA_VERSION,
     CurrentPointer,
@@ -183,11 +184,26 @@ def _failing_base_is_newer(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class Assembled:
+    """One location's assembled entry, and which feed entries are this run's.
+
+    Attributes:
+        manifest: The location's manifest entry.
+        own_entries: The feeds whose entry is the one this run produced; every
+            other feed in `manifest` has the base generation's entry, as is or
+            with this run's failure fields.
+    """
+
+    manifest: LocationManifest
+    own_entries: frozenset[FeedName]
+
+
 def _carry_forward(
     location: LocationManifest,
     snapshot: LocationSnapshot,
     base: LocationManifest | None,
-) -> LocationManifest:
+) -> Assembled:
     """Resolve one location's feeds and plots against the base generation.
 
     The base is the generation current when publication began, which a run
@@ -197,9 +213,9 @@ def _carry_forward(
 
     - A feed this run fetched (its entry has a frame) keeps the base entry
       instead when the base entry's `fetch_timestamp` is later than its own.
-      On equal timestamps it keeps a failing base entry that records a later
-      failure (`_failing_base_is_newer`, its own count zero when its entry is
-      fetched), and otherwise its own entry wins.
+      On equal timestamps its own entry wins, unless its own entry is
+      failing and the base entry is a failing one recording a later failure
+      (`_failing_base_is_newer`).
     - A feed the run did not attempt, held or unreached, keeps the base entry
       exactly as published: the run learned nothing about it.
     - A failed feed keeps the base entry unchanged when that entry is
@@ -212,10 +228,14 @@ def _carry_forward(
       failure count, error, and scheduled retry replacing any the base entry
       had. The count is authoritative: the feed restored it from the base
       entry and advanced it by this run's failure.
-    - Each plot is this run's or the base generation's, whichever has the
-      later `feed_fetch_timestamp`, this run's on a tie; a base plot is a
-      candidate only while the feed it was drawn from is in the assembled
-      manifest, so a plot never outlives its feed.
+    - A plot follows its feed's chosen entry. When the entry is the base
+      generation's (as is or with this run's failure fields), the plot is
+      the base generation's or none: this run's plot was drawn from an
+      older frame than the one served. When the entry is this run's, the
+      plot is this run's, or the base generation's when this run produced
+      none (a worker that did not finish in time); its
+      `feed_fetch_timestamp` then says it shows an older frame. A plot never
+      outlives its feed.
 
     Nothing is carried for a feed the base generation lacks or published from
     a different source, and a feed or location that is no longer configured
@@ -231,21 +251,22 @@ def _carry_forward(
         The location's assembled manifest entry.
     """
     if base is None:
-        return location
+        return Assembled(location, frozenset(location.feeds))
     feed_objects = dict(location.feeds)
+    own_entries = set(location.feeds)
     for feed_name, own in location.feeds.items():
         base_feed = _base_entry(base, feed_name, own.source_identity)
         if base_feed is None:
             continue
         if base_feed.fetch_timestamp > own.fetch_timestamp or (
             base_feed.fetch_timestamp == own.fetch_timestamp
+            and isinstance(own, FailingFeedObject)
             and _failing_base_is_newer(
-                base_feed,
-                own.consecutive_failures if isinstance(own, FailingFeedObject) else 0,
-                own.next_fetch_after,
+                base_feed, own.consecutive_failures, own.next_fetch_after
             )
         ):
             feed_objects[feed_name] = base_feed
+            own_entries.discard(feed_name)
     for feed_name, hold in snapshot.holds.items():
         base_feed = _base_entry(base, feed_name, hold.source_identity)
         if base_feed is not None:
@@ -271,20 +292,21 @@ def _carry_forward(
         )
     plot_objects: dict[PlotName, PlotObject] = {}
     for plot_name in PlotName:
-        chosen = location.plots.get(plot_name)
+        feed_name = PLOT_SOURCE_FEEDS[plot_name]
+        if feed_name not in feed_objects:
+            continue
         base_plot = base.plots.get(plot_name)
-        if (
-            base_plot is not None
-            and base_plot.feed in feed_objects
-            and (
-                chosen is None
-                or base_plot.feed_fetch_timestamp > chosen.feed_fetch_timestamp
-            )
-        ):
-            chosen = base_plot
+        chosen = (
+            location.plots.get(plot_name, base_plot)
+            if feed_name in own_entries
+            else base_plot
+        )
         if chosen is not None:
             plot_objects[plot_name] = chosen
-    return LocationManifest(feeds=feed_objects, plots=plot_objects)
+    return Assembled(
+        LocationManifest(feeds=feed_objects, plots=plot_objects),
+        frozenset(own_entries),
+    )
 
 
 def _carried_keys(
@@ -338,7 +360,7 @@ async def _assemble(
     objects: dict[str, bytes],
     snapshot: Snapshot,
     base: Manifest | None,
-) -> dict[str, LocationManifest]:
+) -> dict[str, Assembled]:
     """Assemble every location, carrying only base objects the store still has.
 
     Every object key the assembly would carry from the base generation is
@@ -346,21 +368,25 @@ async def _assemble(
     referencing a missing object would fail every load, and every later
     generation would inherit the key while the feed stays held or failing;
     so an entry whose object is gone is dropped from the base, and the
-    locations are assembled again. Dropping base entries never adds a carried key, so the second
-    assembly carries only checked objects. A store error propagates.
+    locations are assembled again. Dropping base entries never adds a
+    carried key, so the second assembly carries only checked objects. A
+    store error propagates.
     """
     bases = {
         code: None if base is None else base.locations.get(code) for code in locations
     }
 
-    def assemble() -> dict[str, LocationManifest]:
+    def assemble() -> dict[str, Assembled]:
         return {
             code: _carry_forward(location, snapshot.locations[code], bases[code])
             for code, location in locations.items()
         }
 
+    def manifests(assembled: dict[str, Assembled]) -> dict[str, LocationManifest]:
+        return {code: entry.manifest for code, entry in assembled.items()}
+
     assembled = assemble()
-    carried = sorted(_carried_keys(assembled, objects))
+    carried = sorted(_carried_keys(manifests(assembled), objects))
     present = await asyncio.gather(*(store.object_exists(key) for key in carried))
     missing = {key for key, exists in zip(carried, present, strict=True) if not exists}
     if not missing:
@@ -370,12 +396,15 @@ async def _assemble(
         for code, location in bases.items()
     }
     assembled = assemble()
-    assert _carried_keys(assembled, objects) <= set(carried) - missing
+    assert _carried_keys(manifests(assembled), objects) <= set(carried) - missing
     return assembled
 
 
 def _log_freshness(
-    manifest: Manifest, snapshot: Snapshot, now: datetime.datetime
+    manifest: Manifest,
+    snapshot: Snapshot,
+    own_entries: dict[str, frozenset[FeedName]],
+    now: datetime.datetime,
 ) -> None:
     """Log one freshness event per location and configured feed.
 
@@ -390,11 +419,13 @@ def _log_freshness(
     entry is failing (restored failing, its next ladder retry not due) is
     `carried` too: its source failed when last attempted, so between retries
     it is described as on the retry runs, not as current. It still counts as
-    published in the run summary. A failed feed whose assembled entry is a
-    newer publisher's `fetched` one (fetched after this run's failure) is
-    `held` at INFO: the entry is kept unchanged and its frame is current, so
-    neither the carried WARNING nor the stale page applies unless its age
-    passes the rule below. A carried feed whose age has
+    published in the run summary. Every feed is classified from the entry
+    assembly chose: one whose published entry is this run's is `success`; a
+    fetched or failed feed published on a newer publisher's `fetched` entry
+    is `held` at INFO, since that entry is kept unchanged and its frame is
+    current, unless its age passes the rule below; one published on a
+    `failing` base entry is `carried` like a failed feed. A carried feed
+    whose age has
     passed its own interval plus the health buffer is `stale`: the served
     frame is older than the feed's rule allows, whatever the cause, and that
     verdict is what pages.
@@ -403,6 +434,8 @@ def _log_freshness(
         manifest: The assembled manifest, whose entries name the served frames.
         snapshot: The built serving state, distinguishing fetched from held
             from carried.
+        own_entries: Per location, the feeds whose published entry is this
+            run's own.
         now: The publication instant the ages are measured against.
     """
     for code, location in manifest.locations.items():
@@ -415,7 +448,7 @@ def _log_freshness(
                 and age_seconds
                 > feed_object.expiration_seconds + HEALTH_CHECK_BUFFER.total_seconds()
             )
-            if feed_name in built.feeds:
+            if feed_name in own_entries[code]:
                 outcome = events.FRESHNESS_SUCCESS
             elif (
                 hold is not None
@@ -424,12 +457,12 @@ def _log_freshness(
             ):
                 outcome = events.FRESHNESS_HELD
             elif (
-                feed_name in built.failures
+                hold is None
                 and isinstance(feed_object, FetchedFeedObject)
                 and not stale
             ):
-                # A newer publisher fetched it after this run's failure, and
-                # assembly kept that entry: the frame served is current.
+                # Fetched or failed this run, but a newer publisher's fetched
+                # entry was kept: the frame served is current.
                 outcome = events.FRESHNESS_HELD
             elif stale:
                 outcome = events.FRESHNESS_STALE
@@ -513,16 +546,22 @@ async def publish(
                     current_manifest = read
 
         locations, objects = await _serialize(snapshot)
+        assembled = await _assemble(
+            store, locations, objects, snapshot, current_manifest
+        )
         manifest = Manifest(
             schema_version=SCHEMA_VERSION,
             generation_id=new_generation_id,
             published_at=now,
             previous_generation_id=previous_generation_id,
-            locations=await _assemble(
-                store, locations, objects, snapshot, current_manifest
-            ),
+            locations={code: entry.manifest for code, entry in assembled.items()},
         )
-        _log_freshness(manifest, snapshot, now)
+        _log_freshness(
+            manifest,
+            snapshot,
+            {code: entry.own_entries for code, entry in assembled.items()},
+            now,
+        )
         # Only what the manifest references is stored: an object assembly
         # set aside for a newer base entry would be an orphan.
         referenced = {

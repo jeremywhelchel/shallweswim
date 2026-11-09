@@ -1,5 +1,9 @@
 import { useParams } from "react-router-dom";
-import { type BootstrapView, useBootstrapView } from "../api/bootstrap";
+import {
+  type BootstrapView,
+  bootstrapLocation,
+  useBootstrapView,
+} from "../api/bootstrap";
 import {
   CONDITIONS_FAILED_MESSAGE,
   CONDITIONS_REFRESH_ERROR_MESSAGE,
@@ -28,7 +32,7 @@ export function EmbedPage() {
   const bootstrap = useBootstrapView();
   const location =
     bootstrap.kind === "ready"
-      ? bootstrap.data.locations[locationCode]
+      ? bootstrapLocation(bootstrap.data, locationCode)
       : undefined;
   usePageTitle(
     location

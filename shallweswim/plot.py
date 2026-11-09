@@ -755,20 +755,20 @@ def live_temp_plot_frame(live_temps: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def create_live_temp_plot(live_temps: pd.DataFrame, station_name: str | None) -> Figure:
+def create_live_temp_plot(plot_frame: pd.DataFrame, station_name: str | None) -> Figure:
     """Create a plot of recent water temperature data.
 
     Creates a plot showing both raw temperature readings and a 2-hour
     rolling average trend line for the past 48 hours.
 
     Args:
-        live_temps: DataFrame containing temperature data
+        plot_frame: The windowed frame `live_temp_plot_frame` returns
         station_name: Station name for plot title or None
 
     Returns:
         Figure object with the plot
     """
-    df = live_temp_plot_frame(live_temps)
+    df = plot_frame
 
     # Create the figure and plot
     fig = create_standard_figure()
@@ -797,11 +797,11 @@ def generate_live_temp_plot(
         bytes: The plot as SVG bytes
     """
     logging.info(f"[{location_code}] Generating live temperature plot")
-    # Too little data is an expected condition, not an internal error, so it is
-    # checked before the logged section.
-    _live_temp_window(live_temps)
+    # Too little data is an expected condition, not an internal error, so the
+    # frame, which raises it, is built once before the logged section.
+    plot_frame = live_temp_plot_frame(live_temps)
     try:
-        live_fig = create_live_temp_plot(live_temps, station_name)
+        live_fig = create_live_temp_plot(plot_frame, station_name)
         plot_bytes = fig_to_bytes(live_fig)
         logging.info(f"[{location_code}] Live temperature plot generated successfully")
         return plot_bytes

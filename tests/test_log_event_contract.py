@@ -334,14 +334,10 @@ def test_the_client_log_method_tags_errors(
     ("level", "extra", "expected"),
     [
         (
+            # Outside an update no feed name is known, so none is invented.
             logging.ERROR,
             None,
-            {
-                "component": "updater",
-                "location": "tst",
-                "feed": "CoopsTidesFeed",
-                "outcome": "failed",
-            },
+            {"component": "updater", "location": "tst", "outcome": "failed"},
         ),
         (
             logging.ERROR,
@@ -376,13 +372,51 @@ def test_the_feed_log_method_tags_errors(
     assert _logged_extra(caplog) == expected
 
 
+@pytest.mark.asyncio
+async def test_an_error_during_an_update_carries_the_update_events_feed_label(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The auto-tagged line and the feed_update event group as one feed."""
+    feed = fresh_manager()._feeds[FeedName.TIDES]
+    assert feed is not None
+
+    async def failing_fetch(self: object, clients: object) -> object:
+        feed.log("provider answer did not validate", logging.ERROR)
+        raise ValueError("provider answer did not validate")
+
+    monkeypatch.setattr(type(feed), "_fetch", failing_fetch)
+    with caplog.at_level(logging.ERROR), pytest.raises(ValueError):
+        await feed.update({}, FeedName.TIDES)
+
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == 2
+    assert {getattr(record, "feed", None) for record in errors} == {"tides"}
+    assert [getattr(record, "operation", None) for record in errors] == [
+        None,
+        events.OPERATION_FEED_UPDATE,
+    ]
+    # The update is over, so a later line names no feed.
+    assert "feed" not in feed._failure_fields()
+
+
+def test_client_failure_fields_omit_an_unknown_location(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert "location" not in BaseApiClient.failure_fields(None)
+    with caplog.at_level(logging.ERROR):
+        CoopsApi(session=MagicMock()).log("message", level=logging.ERROR)
+    (record,) = caplog.records
+    assert not hasattr(record, "location")
+    assert record.component == "client"
+
+
 def test_the_failure_fields_match_the_application_error_exclusion() -> None:
     assert _FEED_FAILURE_EXCLUSION in TERRAFORM
     feed = fresh_manager()._feeds[FeedName.TIDES]
     assert feed is not None
     helper_fields = [
         BaseApiClient.failure_fields("nyc"),
-        feed._failure_fields(),
+        BaseApiClient.failure_fields(None),
         feed._failure_fields(FeedName.CURRENTS),
     ]
     for fields in helper_fields:

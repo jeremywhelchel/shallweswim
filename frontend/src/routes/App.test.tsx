@@ -29,7 +29,7 @@ import {
 import { LocationPlaceholderPage } from "../pages/LocationPlaceholderPage";
 import { LocationsPage, LocationsRoutePage } from "../pages/LocationsPage";
 import { NotFoundPage } from "../pages/NotFoundPage";
-import { LocationRoute } from "./App";
+import { DefaultLocationPage, LocationRoute } from "./App";
 
 // Fixtures plan for 2026-05-13T08:30 New York time, which the planner accepts
 // only within its range of the current time, so pin the clock to 07:30 there
@@ -2606,4 +2606,36 @@ describe("planner chart", () => {
     ).toHaveAttribute("src", "/plot?at=9");
     expect(screen.queryByText("Updating")).toBeNull();
   });
+});
+
+test("a stored location key that names an inherited property is ignored", async () => {
+  window.localStorage.setItem(
+    "shallweswim.appPreferences",
+    JSON.stringify({ version: 1, lastLocationCode: "constructor" }),
+  );
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+    },
+  });
+  queryClient.setQueryData(["app-bootstrap"], bootstrapPayload);
+  queryClient.setQueryData(
+    ["location-conditions", "nyc", null],
+    conditionsPayload,
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/"]}>
+        <Routes>
+          <Route path="/" element={<DefaultLocationPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() =>
+    expect(document.title).toBe(
+      locationPageTitle("Grimaldo's Chair, Brighton Beach"),
+    ),
+  );
 });

@@ -377,10 +377,15 @@ Two error types for data availability, at different layers:
   so, and no `operation`, so it is counted by no metric. The shared log
   methods attach the fields: `BaseApiClient.log` gives a record at ERROR or
   above that names no `component` the fields of a provider's failed answer
-  (`component=client`, `location`, `outcome=failed`;
+  (`component=client`, `outcome=failed`, and `location` when known;
   `BaseApiClient.failure_fields`), and `Feed.log` gives one the feed's
-  failure (`component=updater`, `location`, `feed`, `outcome=failed`;
-  `Feed._failure_fields`), merged under any fields the call passes. A line
+  failure (`component=updater`, `location`, `outcome=failed`, and the same
+  `feed` value its `feed_update` event carries, omitted outside an update;
+  `Feed._failure_fields`), merged under any fields the call passes. This
+  includes the clients' `except Exception` blocks around processing after a
+  successful fetch, which also catch defects in our own parsing code: such a
+  defect is reported as the feed's failure and pages through the repeated
+  feed failures policy, not the application error policy. A line
   that is not a feed failure names its own component: the historical
   top-up's unexpected failure, which does not fail the feed's update, is
   `component=archive`, so the application error policy still reports it.
@@ -954,7 +959,7 @@ the cadence cannot turn a held feed unreached:
 
 | Result | States | Manifest | Run summary | Freshness |
 | --- | --- | --- | --- | --- |
-| `FETCHED` | `Fetched` | its frame, or the base entry when that was fetched later | published | `success`, INFO |
+| `FETCHED` | `Fetched` | its frame, or the base entry when that was fetched later | published | `success`, INFO; `held`, INFO, or `stale`, WARNING, when the base entry is published |
 | `HELD` | `Held` or `HeldFailing`, not due | base entry byte for byte | published | `held`, INFO; `carried` or `stale`, WARNING, when the base entry is `failing` |
 | `UNREACHED` | `Unfetched`, or `Held`/`HeldFailing` due, so a defect stopped the cycle first | base entry byte for byte | unpublished | `carried` or `stale`, WARNING |
 | `FAILED` | `Failing` | its `last_good` frame, or the base entry with this run's failure fields, or the base entry unchanged when it was fetched after `failed_at` or records a later failure (DATA_PIPELINE.md "Carry-forward") | published only with a `last_good` | `success` with a frame, else `carried` or `stale`, WARNING |

@@ -90,3 +90,39 @@ def test_high_low_tide_predictions_require_usable_rows() -> None:
             raw_df=raw_df,
             height_offset_m=2.01,
         )
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: str) -> None:
+        self.status = status
+        self._body = body
+
+    async def __aenter__(self) -> "_FakeResponse":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def text(self) -> str:
+        return self._body
+
+
+@pytest.mark.asyncio
+async def test_404_no_matching_results_is_station_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ERDDAP's 404 for an empty selection is routine: WARNING, not ERROR."""
+    session = MagicMock()
+    session.get.return_value = _FakeResponse(
+        404,
+        'Error {\n    code=404;\n    message="Not Found: Your query produced no '
+        "matching results. (time>=2026-06-14T00:00:00Z is outside of the "
+        "variable's actual_range)\";\n}\n",
+    )
+    client = MarineInstituteApi(session=session)
+
+    with caplog.at_level("DEBUG"), pytest.raises(StationUnavailableError):
+        await client._execute_csv_request("https://example.test/x.csv", "dub")
+
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+    assert [r for r in caplog.records if r.levelname == "WARNING"]

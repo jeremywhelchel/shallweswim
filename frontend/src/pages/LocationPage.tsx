@@ -16,6 +16,7 @@ import {
   Video,
 } from "react-feather";
 import { Link, useSearchParams } from "react-router-dom";
+import { bootstrapLocation } from "../api/bootstrap";
 import {
   CONDITIONS_FAILED_MESSAGE,
   CONDITIONS_REFRESH_ERROR_MESSAGE,
@@ -138,7 +139,7 @@ declare global {
 }
 
 export function LocationPage({ bootstrap, locationCode }: LocationPageProps) {
-  const location = bootstrap.locations[locationCode];
+  const location = bootstrapLocation(bootstrap, locationCode);
   usePageTitle(
     location
       ? locationPageTitle(location.metadata.swim_location)
@@ -2026,7 +2027,7 @@ function WebcamEmbed({ config }: { config: AppWebcamConfig }) {
       embed = <ExternalWebcamLink config={config} />;
       break;
     default:
-      throw new Error(`Unsupported webcam provider: ${config.provider}`);
+      return assertNever(config.provider);
   }
 
   return (

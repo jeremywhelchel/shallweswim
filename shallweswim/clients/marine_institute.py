@@ -105,6 +105,19 @@ class MarineInstituteApi(BaseApiClient):
                 MARINE_INSTITUTE_MAX_CONCURRENT_REQUESTS,
             ):
                 async with self._session.get(url, timeout=timeout) as response:
+                    if response.status == 404 and _is_no_matching_results(
+                        await response.text()
+                    ):
+                        # ERDDAP answers an empty selection with a 404.
+                        error_msg = (
+                            f"Marine Institute has no matching results for {url}"
+                        )
+                        self.log(
+                            error_msg,
+                            level=logging.WARNING,
+                            location_code=location_code,
+                        )
+                        raise StationUnavailableError(error_msg)
                     if response.status != 200:
                         error_msg = f"HTTP error {response.status} for {url}"
                         raise_if_retryable_http_status(response.status, error_msg)
@@ -203,6 +216,11 @@ class MarineInstituteApi(BaseApiClient):
             raw_df=raw_df,
             height_offset_m=height_offset_m,
         )
+
+
+def _is_no_matching_results(body: str) -> bool:
+    """Whether an ERDDAP error body says the query selected no rows."""
+    return "no matching results" in body.lower()
 
 
 def _format_erddap_time(timestamp: datetime.datetime) -> str:

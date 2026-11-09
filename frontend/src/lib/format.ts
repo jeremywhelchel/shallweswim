@@ -1,3 +1,15 @@
+import { parseWallTime } from "./planner";
+
+// A wall time, optionally followed by fractional seconds and an offset. The API
+// sends naive location-local times, with microseconds when derived from the
+// request time; fractions and any offset are dropped because the wall time is
+// what the location shows, whatever zone the viewer is in.
+const WALL_TIME_WITH_SUFFIX = /^(.+?)(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/;
+
+/**
+ * Format a location-local wall time. The components are read off the string
+ * and formatted as UTC, so the browser's zone never shifts them.
+ */
 export function formatTimestamp(
   isoString: string | undefined,
   options: Intl.DateTimeFormatOptions,
@@ -6,12 +18,17 @@ export function formatTimestamp(
     return "";
   }
 
-  const date = new Date(isoString);
-  if (Number.isNaN(date.getTime())) {
+  const wall = parseWallTime(
+    isoString.match(WALL_TIME_WITH_SUFFIX)?.[1] ?? isoString,
+  );
+  if (wall === null) {
     return "";
   }
 
-  return date.toLocaleString("en-US", options);
+  return new Date(wall).toLocaleString("en-US", {
+    ...options,
+    timeZone: "UTC",
+  });
 }
 
 export function formatTideDate(isoString: string | undefined) {

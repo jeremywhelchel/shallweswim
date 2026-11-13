@@ -17,7 +17,6 @@ import os
 import re
 import signal
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import (
     Any,
@@ -31,7 +30,7 @@ from fastapi import HTTPException, Request, Response, responses, templating
 from starlette.middleware.gzip import GZipMiddleware
 
 # Local imports
-from shallweswim import api, canonical, config, util
+from shallweswim import api, canonical, config, plot_pool, util
 
 # Local imports
 from shallweswim.archive.store import object_store
@@ -105,8 +104,7 @@ async def lifespan(app: fastapi.FastAPI) -> AsyncGenerator[None]:
         None when setup is complete
     """
     # Create a process pool for CPU-bound tasks (the on-demand detail plots).
-    # Bound to CPU count to prevent over-subscription on the machine.
-    pool = ProcessPoolExecutor(max_workers=os.cpu_count())
+    pool = plot_pool.create()
     app.state.process_pool = pool
 
     try:

@@ -371,9 +371,6 @@ Notes:
 - Profile production-like CPU and memory usage, including process-pool sizing and
   aiohttp connection behavior. Add debug visibility only if it is useful for
   operational decisions; avoid building a broad `/api/debug` surface by default.
-  The plot process pools in `web.py` and `update.py` are sized by
-  `os.cpu_count()`, which ignores the container's CPU quota; size them from the
-  cgroup limit or a setting.
 - Evaluate infrastructure-as-code for Cloud Run and related GCP resources. Keep
   credential material and project-specific secrets out of the repo, but consider
   whether service configuration, monitoring resources, and deployment topology

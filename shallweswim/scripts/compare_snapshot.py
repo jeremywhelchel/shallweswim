@@ -28,7 +28,6 @@ import math
 import os
 import sys
 from collections.abc import Callable, Sequence
-from concurrent.futures import ProcessPoolExecutor
 from enum import StrEnum
 
 import aiohttp
@@ -36,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 from shallweswim import config as config_lib
-from shallweswim import logging_utils
+from shallweswim import logging_utils, plot_pool
 from shallweswim.archive.store import object_store
 from shallweswim.clients import create_api_clients
 from shallweswim.core.feeds import FeedName, PlotName
@@ -612,7 +611,7 @@ async def _fetch_legacy(
         The managers, keyed by location code, after their serving cycle and
         their plots have completed.
     """
-    pool = ProcessPoolExecutor(max_workers=os.cpu_count())
+    pool = plot_pool.create()
     try:
         async with aiohttp.ClientSession() as session:
             clients = create_api_clients(session)

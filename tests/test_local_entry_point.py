@@ -459,7 +459,7 @@ def test_first_request_is_served_from_the_first_published_generation(
     )
     # The cycle's plot stubs are patched in this process, so the plots must run
     # here rather than in a real process pool's workers.
-    monkeypatch.setattr(web_module, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(web_module.plot_pool, "create", ThreadPoolExecutor)
 
     app = web_module.start_app()
     original_lifespan = app.router.lifespan_context

@@ -256,11 +256,11 @@ names the publish outcome in its message. Exit code is 0 for `success` and
 `partial`, 1 for `failed` or a run that raised.
 
 The summary is logged before the plot process pool shuts down, and the
-shutdown cancels queued work. A plot worker abandoned after
-`PLOT_HARD_TIMEOUT` keeps running and the shutdown waits for it, so the
-platform's task timeout may kill the process there; the summary of a run that
-published is already in the log, and the heartbeat does not read it as a run
-that never happened. There is no cycle timeout of its own.
+shutdown kills the pool's workers instead of waiting for them, since nothing a
+worker could still produce is wanted once the summary is out. A plot worker
+abandoned after `PLOT_HARD_TIMEOUT` therefore ends with the run rather than
+holding the process open until the platform's task timeout. There is no cycle
+timeout of its own.
 
 ## The bundle
 

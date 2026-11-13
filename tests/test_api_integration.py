@@ -15,7 +15,6 @@ import logging
 import os
 import platform
 from collections.abc import AsyncGenerator
-from concurrent.futures import ProcessPoolExecutor
 
 # Third-party imports
 import aiohttp
@@ -27,7 +26,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from shallweswim import api, config
+from shallweswim import api, config, plot_pool
 from shallweswim.clients import create_api_clients
 from shallweswim.core.manager import LocationDataManager
 from shallweswim.types import (
@@ -72,7 +71,7 @@ async def test_app(
     app = create_test_app(title="ShallWeSwim API Test App")
 
     # Create a process pool for CPU-bound tasks (e.g., plotting)
-    pool = ProcessPoolExecutor(max_workers=os.cpu_count())  # Match production config
+    pool = plot_pool.create()  # Match production config
     app.state.process_pool = pool  # Assign to app state
 
     # The historical temperature feed serves every year from the archive, so

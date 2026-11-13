@@ -58,8 +58,8 @@ DEFAULT_HISTORIC_TEMPS_START_YEAR = 2011
 # Hard timeout for plot generation in the configured executor (seconds).
 # If a worker hasn't finished after this long, we assume it's hung and its job
 # becomes Failed, so the next cycle can retry. The underlying task may keep
-# running (a process pool future cannot be cancelled), and the pool's shutdown
-# waits for it.
+# running (a process pool future cannot be cancelled); the capture job kills
+# every worker once its run summary is logged.
 PLOT_HARD_TIMEOUT = 300.0
 
 # Each plotted feed's test of whether its frame holds enough readings to plot.

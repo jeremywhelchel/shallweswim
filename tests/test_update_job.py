@@ -10,7 +10,6 @@ import datetime
 import json
 import logging
 import os
-import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -23,7 +22,7 @@ import pandas as pd
 import pytest
 import pytz
 
-from shallweswim import config, update
+from shallweswim import config, plot_pool, update
 from shallweswim.archive import store as archive_store
 from shallweswim.archive.observations import (
     CURRENTS_UNIT,
@@ -491,6 +490,19 @@ def test_identical_second_run_archives_no_new_or_revised_rows(
 # =============================================================================
 
 
+class ThreadPlotPool(ThreadPoolExecutor):
+    """A thread pool standing in for the plot pool, with its kill method."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kill_calls = 0
+
+    def kill_workers(self) -> None:
+        # Threads cannot be killed; the stub plots return at once anyway.
+        self.kill_calls += 1
+        self.shutdown(wait=False, cancel_futures=True)
+
+
 def _install_publish_environment(
     monkeypatch: pytest.MonkeyPatch,
     configs: list[LocationConfig],
@@ -503,7 +515,7 @@ def _install_publish_environment(
     coops_client, nwis_client, store = _install_job_environment(monkeypatch, configs)
     monkeypatch.setenv("SHALLWESWIM_SNAPSHOT_PUBLISH", "1")
     monkeypatch.setenv("SHALLWESWIM_ARCHIVE_READ_BUCKET", "test-archive")
-    monkeypatch.setattr(update, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(plot_pool, "create", ThreadPlotPool)
     monkeypatch.setattr(
         manager_module, "_generate_live_temp_plot", lambda *args: b"<svg>live</svg>"
     )
@@ -529,47 +541,45 @@ def _published_keys(store: MemoryObjectStore, prefix: str) -> list[str]:
     return sorted(key for key in store._objects if key.startswith(prefix))
 
 
-def test_the_run_summary_is_logged_before_the_pool_shutdown_waits(
+def test_the_run_summary_is_logged_before_the_pool_workers_are_killed(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A worker that never finishes cannot hide a completed run's summary.
+    """The run ends by killing the plot workers, after its summary is out.
 
-    The pool's shutdown blocks, as it would waiting on an abandoned plot
-    worker, until the test releases it; by then the summary is logged.
+    The pool is never shut down by waiting, which an abandoned plot worker
+    would hold open until the platform's task timeout.
     """
     _install_publish_environment(monkeypatch, [TEST_CONFIG_FULL])
-    shutdown_entered = threading.Event()
-    release = threading.Event()
-    shutdown_calls: list[tuple[bool, bool]] = []
+    pools: list[ThreadPlotPool] = []
+    summary_at_kill: list[bool] = []
 
-    class HungWorkerPool(ThreadPoolExecutor):
+    class RecordingPool(ThreadPlotPool):
+        def __init__(self) -> None:
+            super().__init__()
+            pools.append(self)
+
+        def kill_workers(self) -> None:
+            summary_at_kill.append(
+                any(
+                    record.getMessage().startswith("Capture run")
+                    for record in caplog.records
+                )
+            )
+            super().kill_workers()
+
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-            shutdown_calls.append((wait, cancel_futures))
-            shutdown_entered.set()
-            assert release.wait(timeout=30)
+            assert not wait, "the job must not wait on plot workers"
             super().shutdown(wait=wait, cancel_futures=cancel_futures)
 
-    monkeypatch.setattr(update, "ProcessPoolExecutor", HungWorkerPool)
-    exit_codes: list[int] = []
+    monkeypatch.setattr(plot_pool, "create", RecordingPool)
 
     with caplog.at_level(logging.INFO):
-        runner = threading.Thread(target=lambda: exit_codes.append(update.main([])))
-        runner.start()
-        try:
-            assert shutdown_entered.wait(timeout=30)
-            # The shutdown is still waiting, and the summary is already out.
-            summary = _summary_record(caplog)
-            assert summary.outcome == "success"
-            assert "snapshot publish success" in summary.getMessage()
-            assert exit_codes == []
-        finally:
-            release.set()
-            runner.join(timeout=30)
+        exit_code = update.main([])
 
-    assert not runner.is_alive()
-    assert exit_codes == [0]
-    # Queued work is cancelled rather than extending the wait.
-    assert shutdown_calls == [(True, True)]
+    assert exit_code == 0
+    assert _summary_record(caplog).outcome == "success"
+    assert [pool.kill_calls for pool in pools] == [1]
+    assert summary_at_kill == [True]
 
 
 def test_publish_run_writes_one_generation_with_every_feed_and_plot(
@@ -1461,7 +1471,7 @@ def test_publish_disabled_keeps_the_capture_only_path(
         monkeypatch.setenv("SHALLWESWIM_SNAPSHOT_PUBLISH", publish_flag)
     monkeypatch.delenv("SHALLWESWIM_ARCHIVE_READ_BUCKET", raising=False)
     pool_factory = Mock()
-    monkeypatch.setattr(update, "ProcessPoolExecutor", pool_factory)
+    monkeypatch.setattr(plot_pool, "create", pool_factory)
 
     assert update.main([]) == 0
 
@@ -1952,7 +1962,7 @@ def test_backfill_publishes_nothing_and_never_hydrates(
     hydration_store = Mock(side_effect=AssertionError("backfill must not hydrate"))
     monkeypatch.setattr(feeds, "object_store", hydration_store)
     pool_factory = Mock()
-    monkeypatch.setattr(update, "ProcessPoolExecutor", pool_factory)
+    monkeypatch.setattr(plot_pool, "create", pool_factory)
 
     assert update.main(["--backfill-from", "2025"]) == 0
 

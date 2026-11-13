@@ -772,11 +772,11 @@ Timeouts raise `RetryableClientError` and are automatically retried by `request_
 
 ### Plot Generation
 
-Plot generation runs in a `ProcessPoolExecutor` (bounded to `os.cpu_count()` workers) using a fire-and-forget pattern:
+Plot generation runs in a `ProcessPoolExecutor` created by `plot_pool.create()`, using a fire-and-forget pattern. Its workers start by forkserver, never by fork, because a child forked from the multi-threaded parent can inherit a lock another thread held and block on it forever; the forkserver preloads `shallweswim.plot`. The pool is sized to the CPUs the process may use, capped by the cgroup CPU quota, since `os.cpu_count()` reports the host's processors:
 
 - **Submit**: Each serving cycle (`update_once()`) submits plot tasks to the pool via `loop.run_in_executor()` and returns immediately (no awaiting)
 - **Collect**: The capture job then calls `wait_for_plots()`, which harvests completed futures and stores the results until none are pending or the timeout passes. The event loop is never blocked by plot generation
-- **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): A worker still running after it is abandoned. Its job becomes `Failed`; the orphaned worker cannot be killed (Python limitation), its result is discarded, and the pool's shutdown waits for it; the publishing job logs its run summary before that shutdown, which cancels queued work
+- **Hard timeout** (`PLOT_HARD_TIMEOUT`, 300s): A worker still running after it is abandoned. Its job becomes `Failed` and its result is discarded. A running future cannot be cancelled, so the orphaned worker keeps running until the pool ends; the publishing job logs its run summary and then kills every worker (`kill_workers()`) rather than waiting
 - **Key constraint**: a `ProcessPoolExecutor` future cannot be cancelled once its worker is running; cancelling it only drops it while it is still queued. Never use `asyncio.wait_for` or `asyncio.gather` on them to bound a job — a cancelled future appears "done" while a running worker keeps going, causing task stacking. The manager therefore never cancels a plot job; the on-demand plot routes cancel a timed-out render so a queued one is dropped, and treat a running one as abandoned
 
 Each plotted feed has one plot job, a union in `core/plot_jobs.py` held in

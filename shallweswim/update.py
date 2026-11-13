@@ -46,12 +46,12 @@ import os
 import sys
 import time
 import uuid
-from concurrent.futures import Executor, ProcessPoolExecutor
+from concurrent.futures import Executor
 
 import aiohttp
 
 from shallweswim import config as config_lib
-from shallweswim import events, logging_utils
+from shallweswim import events, logging_utils, plot_pool
 from shallweswim.archive.capture import CaptureResult
 from shallweswim.archive.store import object_store
 from shallweswim.clients import create_api_clients
@@ -572,10 +572,10 @@ async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
     """Capture every enabled location concurrently and emit one summary event.
 
     The publishing path's process pool is shut down only after the summary is
-    logged, and with its queued work cancelled: an abandoned plot worker can
-    outlive the run, and the platform's task timeout may kill the process
-    while the shutdown waits for it. The summary must already be in the log
-    then, or a run that published would read as one that never ran.
+    logged, and by killing its workers rather than waiting for them: nothing a
+    worker could still produce is wanted once the summary is out, and a plot
+    worker abandoned after `PLOT_HARD_TIMEOUT` would otherwise hold the
+    process open until the platform's task timeout kills it.
 
     Args:
         full_history: Whether the historical feed serves the full configured
@@ -590,11 +590,11 @@ async def _run(*, full_history: bool, publish_snapshot: bool) -> int:
     """
     if not publish_snapshot:
         return await _run_cycle(full_history=full_history, pool=None)
-    pool = ProcessPoolExecutor(max_workers=os.cpu_count())
+    pool = plot_pool.create()
     try:
         return await _run_cycle(full_history=full_history, pool=pool)
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        pool.kill_workers()
 
 
 async def _run_cycle(*, full_history: bool, pool: Executor | None) -> int:

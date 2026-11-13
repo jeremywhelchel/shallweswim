@@ -29,6 +29,8 @@
       "Bash(gcloud monitoring:*)",
       "Bash(gcloud run:*)",
 
+      "Bash(./infra/build_and_deploy.sh:*)",
+
       "Bash(rumdl config:*)",
       "Bash(rumdl explain:*)",
       "Bash(rumdl schema:*)"

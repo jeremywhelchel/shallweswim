@@ -222,6 +222,7 @@ run "monitoring_plan" {
       strcontains(google_monitoring_alert_policy.snapshot_load_lag.conditions[0].condition_matched_log[0].filter, "resource.type=\"cloud_run_revision\""),
       strcontains(google_logging_metric.slow_live_feed_updates.filter, "jsonPayload.duration_ms > 45000"),
       strcontains(google_monitoring_alert_policy.live_plot_availability_latency.conditions[0].condition_matched_log[0].filter, "jsonPayload.duration_ms > 120000"),
+      strcontains(google_monitoring_alert_policy.live_plot_availability_latency.conditions[0].condition_matched_log[0].filter, "jsonPayload.outcome=\"success\""),
     ])
     error_message = "The load lag and latency policies must match the exact event values against the reviewed thresholds."
   }
@@ -353,6 +354,7 @@ run "monitoring_plan" {
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT logName:\"run.googleapis.com%2Frequests\""),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT logName:\"cloudaudit.googleapis.com\""),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT (jsonPayload.outcome=\"failed\" AND ((jsonPayload.component=\"updater\" AND jsonPayload.feed:*) OR jsonPayload.component=\"client\"))"),
+      strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "NOT (jsonPayload.component=\"plot\" AND jsonPayload.operation=\"plot_generation\" AND jsonPayload.outcome=\"failed\")"),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "resource.labels.job_name=\"shallweswim-capture\""),
       strcontains(google_monitoring_alert_policy.application_errors.conditions[0].condition_matched_log[0].filter, "resource.labels.service_name=\"shallweswim\""),
       google_monitoring_alert_policy.application_errors.alert_strategy[0].auto_close == "1800s",

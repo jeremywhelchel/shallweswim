@@ -27,7 +27,7 @@
     "policy": "Application error",
     "urgency": "Act today",
     "title": "Application error",
-    "action": "Read the matched entry and fix the defect it names. A feed's failed update never reaches this policy."
+    "action": "Read the matched entry and fix the defect it names. A feed's failed update and a failed plot never reach this policy."
   },
   "plot_generation_failure": {
     "policy": "Plot generation failure",
@@ -81,6 +81,6 @@
     "policy": "Live plot availability latency",
     "urgency": "Wait once",
     "title": "Live plots slow: ${log.extracted_label.location}",
-    "action": "A single run is noise. Every run means the process pool is starved, which is a defect."
+    "action": "A single run is noise. Every run means the process pool is starved, which is a defect. A plot that failed or was abandoned is reported by plot generation failure instead."
   }
 }

@@ -199,7 +199,14 @@ async def test_wait_for_plots_abandons_a_hung_worker(
         await asyncio.wait_for(manager.wait_for_plots(timeout=5.0), timeout=2.0)
 
     assert manager._pending_plot_jobs() == {}
-    assert any("abandoning" in record.getMessage() for record in caplog.records)
+    (record,) = [r for r in caplog.records if "abandoning" in r.getMessage()]
+    # These fields route the failure to the plot generation failure policy and
+    # keep it out of the application error policy (infra/MONITORING.md).
+    assert (record.component, record.operation, record.outcome) == (
+        "plot",
+        "plot_generation",
+        "failed",
+    )
     hung.cancel()
 
 

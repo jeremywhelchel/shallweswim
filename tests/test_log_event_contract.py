@@ -189,6 +189,15 @@ _FEED_FAILURE_EXCLUSION = (
 )
 
 
+# The application error policy's exclusion of a failed plot, which the plot
+# generation failure policy reports instead.
+_PLOT_FAILURE_EXCLUSION = (
+    f'NOT (jsonPayload.component=\\"{events.COMPONENT_PLOT}\\"'
+    f' AND jsonPayload.operation=\\"{events.OPERATION_PLOT_GENERATION}\\"'
+    f' AND jsonPayload.outcome=\\"{events.OUTCOME_FAILED}\\")'
+)
+
+
 def _excluded_from_application_errors(fields: dict[str, object]) -> bool:
     """The exclusion above, restated over one record's structured fields."""
     return fields.get("outcome") == events.OUTCOME_FAILED and (
@@ -426,3 +435,8 @@ def test_the_failure_fields_match_the_application_error_exclusion() -> None:
     assert _excluded_from_application_errors(
         feed._update_event_fields(FeedName.TIDES, events.OUTCOME_FAILED, 0.0)
     )
+
+
+def test_the_plot_failure_exclusion_names_the_plot_event() -> None:
+    """The exclusion is spelled from the event constants the manager logs."""
+    assert _PLOT_FAILURE_EXCLUSION in TERRAFORM

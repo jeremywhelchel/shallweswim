@@ -134,8 +134,8 @@ operator's environment, so no address is in the repository.
 | Repeated feed failures | job | more than two `feed_updates` with outcome `failed` in a hundred minutes, per location and feed; `unavailable` is excluded. A failing ten-minute feed is attempted every run, so the window holds nine or ten failures while it keeps failing. A failing three-hour or daily feed is attempted on its first five failing runs and then every third run (DATA_PIPELINE.md, "The serving cycle"), so late in a streak its failures arrive thirty minutes apart and the window still holds three; the policy opens on the third failure either way, and stays open while the feed is down. One incident per location and feed, so a second failing feed notifies separately, and the notification subject names both | ERROR |
 | Plot generation failure | job | any `plot_generations` with outcome `failed` in five minutes | ERROR |
 | Live feed update latency | job | at least three `live_temps` updates with `duration_ms` above 45 s within thirty minutes, per location | WARNING |
-| Live plot availability latency | job | a `live_temps` plot event with `duration_ms` above 120 s; the duration is submission to collection and includes queueing in the process pool on purpose, and the first run after a deploy queues live plots for about 80 s behind every historical plot | WARNING |
-| Application error | service and job | any application log entry at ERROR or above, request logs and Cloud Audit logs excluded (a denied or failed administrative call against the service or the job is written at ERROR on the same resource but is not the application's), and a feed's failed update excluded with every entry that restates it (every ERROR a client logs, a feed's ERROR while fetching or validating, and the cycle error naming the feed, each tagged as ARCHITECTURE.md "Logging" describes), which the repeated feed failures policy owns; the client ERRORs include two catch-alls that also catch defects in our own code, the `except Exception` blocks around processing after a successful fetch (NDBC, NWIS, CO-OPS) and `request_with_retry`'s "non-retryable error" block around the whole request, so such a defect pages through the repeated feed failures policy instead; the application logs ERROR only for a defect or an exhausted critical operation, so this is the catch-all for failures no other policy anticipated; one notification an hour | ERROR |
+| Live plot availability latency | job | a successful `live_temps` plot event with `duration_ms` above 120 s, so a failed or abandoned plot pages only through plot generation failure; the duration is submission to collection and includes queueing in the process pool on purpose, and the first run after a deploy queues live plots for about 80 s behind every historical plot | WARNING |
+| Application error | service and job | any application log entry at ERROR or above, request logs and Cloud Audit logs excluded (a denied or failed administrative call against the service or the job is written at ERROR on the same resource but is not the application's), and a feed's failed update excluded with every entry that restates it (every ERROR a client logs, a feed's ERROR while fetching or validating, and the cycle error naming the feed, each tagged as ARCHITECTURE.md "Logging" describes), which the repeated feed failures policy owns, and a failed plot event excluded, which the plot generation failure policy owns; the client ERRORs include two catch-alls that also catch defects in our own code, the `except Exception` blocks around processing after a successful fetch (NDBC, NWIS, CO-OPS) and `request_with_retry`'s "non-retryable error" block around the whole request, so such a defect pages through the repeated feed failures policy instead; the application logs ERROR only for a defect or an exhausted critical operation, so this is the catch-all for failures no other policy anticipated; one notification an hour | ERROR |
 | Request 5xx | service | any response in a minute with a `5xx` status other than `503`, from Cloud Run's request count; `503` is the deliberate no-data answer | ERROR |
 | Homepage uptime failure | uptime check | the uptime check below fails for five minutes, with missing data counted as failure | CRITICAL |
 | Archive read gap | job | a historical refresh's archive read event with any outcome but `success`: a configured year was absent from the archive or could not be read, so the plots have a gap they should not | WARNING |
@@ -172,9 +172,10 @@ The policy that fired says which, so the first question is always which
 policy, not how many emails.
 
 Why the split is reliable: a feed's failed update is reported only by the
-repeated feed failures policy, so the application error policy fires only
-for an error that is not a feed failure, and the uptime, heartbeat, and
-request policies watch things no provider can break.
+repeated feed failures policy, and a failed plot only by the plot generation
+failure policy, so the application error policy fires only for an error that
+is neither, and the uptime, heartbeat, and request policies watch things no
+provider can break.
 
 ### Triage
 
@@ -205,7 +206,7 @@ together.
 | Capture job heartbeat | Act now | Check the job's executions and whether its scheduler job is paused, then run the job by hand to see the failure. |
 | Snapshot publish heartbeat | Act now | Read the latest run summaries and their publish events; a failed publish names its error. If the capture job heartbeat is open too, the job is not running; follow that policy instead. |
 | Request 5xx | Act today | Read the request log for the URL and traceback. This is a defect. |
-| Application error | Act today | Read the matched entry and fix the defect it names. A feed's failed update never reaches this policy. |
+| Application error | Act today | Read the matched entry and fix the defect it names. A feed's failed update and a failed plot never reach this policy. |
 | Plot generation failure | Act today | Read the plot event. The last good plot stays up; a failure that repeats for one location is a defect in that plot's data handling. |
 | Snapshot load failures | Act today | Check the service identity's access to the bucket and that the published pointer exists. Instances keep serving the generation they have. |
 | Snapshot load lag | Act today if it repeats | One after a deploy or a cold start is expected. Repeats mean the refresh path is stuck; a new revision clears it. |
@@ -214,7 +215,7 @@ together.
 | Repeated feed failures | Wait, then check once | Request the URL in the feed's error by hand. A timeout, refused connection, or 5xx is the provider's outage and needs nothing; a 4xx, a changed format, or a validation error is a code change. The incident closes on its own after the feed recovers; for a three-hour or daily feed it can also close while the feed is still failing, because the job then attempts it only every third run, so check the feed's latest feed_update before calling it recovered. |
 | Snapshot feed stale | Wait | Nothing while the provider is down: the site is serving the feed's last good frame. Act only if the outage outlasts the carried predictions. |
 | Live feed update latency | Wait | Nothing unless it lasts days; the fetches are succeeding. Then look at the provider's response times. |
-| Live plot availability latency | Wait once | A single run is noise. Every run means the process pool is starved, which is a defect. |
+| Live plot availability latency | Wait once | A single run is noise. Every run means the process pool is starved, which is a defect. A plot that failed or was abandoned is reported by plot generation failure instead. |
 
 ### A provider outage
 

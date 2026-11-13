@@ -79,7 +79,7 @@ resource "google_monitoring_alert_policy" "live_plot_availability_latency" {
     subject   = local.alert_subject.live_plot_availability_latency
     mime_type = "text/markdown"
     content = join("\n\n", [
-      "A live temperature plot took longer than 120 seconds from submission to harvest. The duration includes queueing in the process pool on purpose: it is how long the plot took to become available. The first run after a deploy redraws every plot at once and queues live plots for about 80 seconds, which stays under this threshold; anything over it means the pool is stuck or starved.",
+      "A live temperature plot succeeded but took longer than 120 seconds from submission to harvest. The duration includes queueing in the process pool on purpose: it is how long the plot took to become available. The first run after a deploy redraws every plot at once and queues live plots for about 80 seconds, which stays under this threshold; anything over it means the pool is starved. A plot that failed, including one abandoned after the hard timeout, is reported by the plot generation failure policy instead.",
       local.alert_guidance.live_plot_availability_latency,
     ])
   }
@@ -91,7 +91,7 @@ resource "google_monitoring_alert_policy" "live_plot_availability_latency" {
     display_name = "Live plot availability over 120s"
 
     condition_matched_log {
-      filter = "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${var.job_name}\" AND jsonPayload.operation=\"plot_generation\" AND jsonPayload.feed=\"live_temps\" AND jsonPayload.duration_ms > 120000"
+      filter = "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${var.job_name}\" AND jsonPayload.operation=\"plot_generation\" AND jsonPayload.feed=\"live_temps\" AND jsonPayload.outcome=\"success\" AND jsonPayload.duration_ms > 120000"
 
       label_extractors = {
         location = "EXTRACT(jsonPayload.location)"
@@ -461,7 +461,9 @@ resource "google_monitoring_alert_policy" "snapshot_feed_stale" {
 # about a provider's answer, a feed's error validating a fetch, and the cycle
 # error naming the feed): the repeated feed failures policy owns those, one
 # incident per location and feed, so a provider outage or format change does
-# not hold this policy open and bury a defect.
+# not hold this policy open and bury a defect. A failed plot is excluded for
+# the same reason: the plot generation failure policy owns it, and one event
+# should open one incident.
 resource "google_monitoring_alert_policy" "application_errors" {
   display_name          = "[Terraform] Application error"
   combiner              = "OR"
@@ -474,7 +476,7 @@ resource "google_monitoring_alert_policy" "application_errors" {
     subject   = local.alert_subject.application_errors
     mime_type = "text/markdown"
     content = join("\n\n", [
-      "The web service or the capture job logged an ERROR other than a feed's failed update, which the repeated feed failures policy reports. The application reserves ERROR for a defect or an exhausted critical operation. The matched entry carries the message; the labels name the component, location, and feed when the entry has them. One notification an hour; the incident closes on its own once the errors stop.",
+      "The web service or the capture job logged an ERROR other than a feed's failed update, which the repeated feed failures policy reports, or a failed plot, which the plot generation failure policy reports. The application reserves ERROR for a defect or an exhausted critical operation. The matched entry carries the message; the labels name the component, location, and feed when the entry has them. One notification an hour; the incident closes on its own once the errors stop.",
       local.alert_guidance.application_errors,
     ])
   }
@@ -483,7 +485,7 @@ resource "google_monitoring_alert_policy" "application_errors" {
     display_name = "Any application ERROR"
 
     condition_matched_log {
-      filter = "((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${var.service_name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${var.job_name}\")) AND severity>=ERROR AND NOT logName:\"run.googleapis.com%2Frequests\" AND NOT logName:\"cloudaudit.googleapis.com\" AND NOT (jsonPayload.outcome=\"failed\" AND ((jsonPayload.component=\"updater\" AND jsonPayload.feed:*) OR jsonPayload.component=\"client\"))"
+      filter = "((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${var.service_name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${var.job_name}\")) AND severity>=ERROR AND NOT logName:\"run.googleapis.com%2Frequests\" AND NOT logName:\"cloudaudit.googleapis.com\" AND NOT (jsonPayload.outcome=\"failed\" AND ((jsonPayload.component=\"updater\" AND jsonPayload.feed:*) OR jsonPayload.component=\"client\")) AND NOT (jsonPayload.component=\"plot\" AND jsonPayload.operation=\"plot_generation\" AND jsonPayload.outcome=\"failed\")"
 
       label_extractors = {
         component = "EXTRACT(jsonPayload.component)"

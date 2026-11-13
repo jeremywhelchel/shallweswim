@@ -54,7 +54,7 @@ class ReactStackServer:
     """Local server details for the React/FastAPI stack test."""
 
     base_url: str
-    manager: "FakeNycDataManager"
+    manager: FakeNycDataManager
     server: uvicorn.Server
     thread: threading.Thread
 

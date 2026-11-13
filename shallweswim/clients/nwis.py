@@ -575,7 +575,7 @@ class NwisApi(BaseApiClient):
             )
             return current_df
 
-        except (NwisDataError, RetryableClientError, NwisApiError):
+        except NwisDataError, RetryableClientError, NwisApiError:
             # Let specific handled errors propagate
             raise
         except Exception as e:

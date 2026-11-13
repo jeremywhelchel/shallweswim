@@ -97,7 +97,7 @@ class _FakeResponse:
         self.status = status
         self._body = body
 
-    async def __aenter__(self) -> "_FakeResponse":
+    async def __aenter__(self) -> _FakeResponse:
         return self
 
     async def __aexit__(self, *exc: object) -> None:

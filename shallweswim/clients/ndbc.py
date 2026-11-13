@@ -165,7 +165,7 @@ class NdbcApi(BaseApiClient):
         url: str,
         station_id: str,
         location_code: str,
-    ) -> "_NdbcHttpResponse":
+    ) -> _NdbcHttpResponse:
         """Fetch one NDBC URL with real async timeout and process-wide throttling."""
         timeout = request_timeout(self.REQUEST_TIMEOUT)
 
@@ -207,7 +207,7 @@ class NdbcApi(BaseApiClient):
         station_id: str,
         location_code: str,
         timeout: aiohttp.ClientTimeout,
-    ) -> "_NdbcHttpResponse":
+    ) -> _NdbcHttpResponse:
         async with provider_request_slot(NDBC_PROVIDER, NDBC_MAX_CONCURRENT_REQUESTS):
             self.log(f"GET {url}", level=logging.DEBUG, location_code=location_code)
             async with session.get(url, timeout=timeout, allow_redirects=True) as resp:

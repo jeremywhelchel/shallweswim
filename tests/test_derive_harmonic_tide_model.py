@@ -23,7 +23,7 @@ class FakeResponse(io.BytesIO):
         if content_length is not None:
             self.headers["content-length"] = str(content_length)
 
-    def __enter__(self) -> "FakeResponse":
+    def __enter__(self) -> FakeResponse:
         return self
 
     def __exit__(

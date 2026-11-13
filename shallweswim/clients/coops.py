@@ -330,7 +330,7 @@ class CoopsApi(BaseApiClient):
                         error_msg = f"HTTP error {response.status} for {url}"
                         try:
                             detail = response_detail(await response.text())
-                        except (TimeoutError, aiohttp.ClientError):
+                        except TimeoutError, aiohttp.ClientError:
                             # The body is diagnostic detail only; failing to read
                             # it must not reclassify the HTTP error itself.
                             detail = ""

@@ -785,7 +785,7 @@ class WebcamConfig(BaseModel, frozen=True):
     ] = None
 
     @model_validator(mode="after")
-    def validate_provider_fields(self) -> "WebcamConfig":
+    def validate_provider_fields(self) -> WebcamConfig:
         """Ensure each webcam provider has the fields needed to render it."""
         if self.provider == types.WebcamProvider.YOUTUBE_LIVE and not (
             self.channel_id and self.embed_url and self.watch_url
@@ -1055,7 +1055,7 @@ class LocationConfig(BaseModel, frozen=True):
         return value
 
     @model_validator(mode="after")
-    def validate_static_charts_sources(self) -> "LocationConfig":
+    def validate_static_charts_sources(self) -> LocationConfig:
         """Require the sources the static chart pages are built from."""
         if self.currents_source is None or not self.currents_source.has_static_charts:
             return self
@@ -1071,7 +1071,7 @@ class LocationConfig(BaseModel, frozen=True):
         return self
 
     @model_validator(mode="after")
-    def validate_temperature_display_notes(self) -> "LocationConfig":
+    def validate_temperature_display_notes(self) -> LocationConfig:
         """Keep temperature display notes scoped to the live source."""
         live_note = (
             self.live_temp_source.display_note if self.live_temp_source else None

@@ -532,7 +532,7 @@ async def test_execute_request_retries_transient_http_statuses(
     class MockResponse:
         status = status_code
 
-        async def __aenter__(self) -> "MockResponse":
+        async def __aenter__(self) -> MockResponse:
             return self
 
         async def __aexit__(self, *args: object) -> None:
@@ -567,7 +567,7 @@ async def test_execute_request_uses_provider_request_gate(
     class MockResponse:
         status = 200
 
-        async def __aenter__(self) -> "MockResponse":
+        async def __aenter__(self) -> MockResponse:
             return self
 
         async def __aexit__(self, *args: object) -> None:
@@ -596,7 +596,7 @@ async def test_execute_request_keeps_non_retryable_http_statuses_terminal(
     class MockResponse:
         status = 404
 
-        async def __aenter__(self) -> "MockResponse":
+        async def __aenter__(self) -> MockResponse:
             return self
 
         async def __aexit__(self, *args: object) -> None:
@@ -620,7 +620,7 @@ async def test_execute_request_reports_the_error_response_body(
     class MockResponse:
         status = 400
 
-        async def __aenter__(self) -> "MockResponse":
+        async def __aenter__(self) -> MockResponse:
             return self
 
         async def __aexit__(self, *args: object) -> None:
@@ -711,7 +711,7 @@ class BodyResponse:
     def __init__(self, body: str) -> None:
         self._body = body
 
-    async def __aenter__(self) -> "BodyResponse":
+    async def __aenter__(self) -> BodyResponse:
         return self
 
     async def __aexit__(self, *args: object) -> None:

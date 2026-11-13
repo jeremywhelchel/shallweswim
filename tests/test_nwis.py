@@ -489,7 +489,7 @@ async def test_fetch_json_page_limits_active_nwis_http_requests(
     class MockResponse:
         status = 200
 
-        async def __aenter__(self) -> "MockResponse":
+        async def __aenter__(self) -> MockResponse:
             nonlocal active_requests, max_active_requests
             active_requests += 1
             max_active_requests = max(max_active_requests, active_requests)

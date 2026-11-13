@@ -268,7 +268,7 @@ async def test_fetch_url_with_session_uses_provider_request_gate(
     class MockResponse:
         status = 200
 
-        async def __aenter__(self) -> "MockResponse":
+        async def __aenter__(self) -> MockResponse:
             return self
 
         async def __aexit__(self, *args: object) -> None:

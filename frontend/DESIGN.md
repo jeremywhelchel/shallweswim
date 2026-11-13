@@ -503,7 +503,7 @@ workflow_dispatch
 Required first-milestone jobs:
 
 - check out the repository
-- set up Python 3.13 and `uv`
+- set up Python 3.14 and `uv`
 - install backend dev dependencies with `uv sync --dev`
 - set up Node 24
 - enable Corepack or use pinned `pnpm@10.18.3` without a global install

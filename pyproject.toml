@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Open water swimming conditions for popular swimming spots"
 authors = [{name = "Jeremy Whelchel", email = "jeremy@whelchel.me"}]
 readme = "README.md"
-requires-python = "~=3.13.0"
+requires-python = "~=3.14.0"
 dependencies = [
     "numpy>=2,<3",
     "pandas>=3,<4",
@@ -54,7 +54,7 @@ dev = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py313"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = [
@@ -88,7 +88,7 @@ filterwarnings = [
 
 [tool.pyrefly]
 # Python version
-python-version = "3.13"
+python-version = "3.14"
 
 # Virtual environment
 python-interpreter-path = ".venv/bin/python3"

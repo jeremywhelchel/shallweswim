@@ -72,7 +72,7 @@ class HarmonicTideModel:
     metadata: dict[str, Any]
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "HarmonicTideModel":
+    def from_dict(cls, raw: dict[str, Any]) -> HarmonicTideModel:
         """Load and validate a harmonic tide model from decoded JSON."""
         if raw.get("schema_version") != MODEL_SCHEMA_VERSION:
             raise ValueError(

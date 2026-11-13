@@ -58,7 +58,7 @@ def _json_safe(value: Any) -> Any:
     """Return a JSON-compatible value without failing application logging."""
     try:
         json.dumps(value, allow_nan=False)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return str(value)
     return value
 

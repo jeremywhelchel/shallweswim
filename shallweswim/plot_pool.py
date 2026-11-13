@@ -13,8 +13,12 @@ forked from it instead. It preloads the plotting module, so each worker starts
 with Matplotlib already imported rather than importing it again.
 
 The pool is sized to the CPUs the process may use, which in a container is
-the CPU quota, not the host's processor count: `os.cpu_count()` reports the
-host's, and a worker per host CPU on a two-CPU job only adds contention.
+its CPU limit, not the host's processor count: `os.cpu_count()` reports the
+host's, and a worker per host CPU on a two-CPU job only adds contention. A
+deployment states the count in `SHALLWESWIM_PLOT_WORKERS`, because a platform
+need not expose the limit inside the container (a two-CPU Cloud Run job sized
+its pool to five workers from what it could see); without it, the cgroup v2
+quota caps the processors this process may run on.
 """
 
 import logging
@@ -23,6 +27,9 @@ import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
+# The worker count a deployment states, matching its container's CPU limit.
+WORKERS_ENV_VAR = "SHALLWESWIM_PLOT_WORKERS"
 
 # Imported once in the forkserver, so every worker inherits it.
 PRELOAD_MODULES = ["shallweswim.plot"]
@@ -60,15 +67,31 @@ def cgroup_cpu_limit(cpu_max: Path = CGROUP_CPU_MAX) -> int | None:
 def worker_count(cpu_max: Path = CGROUP_CPU_MAX) -> int:
     """Return how many workers the pool gets.
 
-    The CPUs this process may run on, capped by the cgroup CPU quota when one
-    is set.
+    `SHALLWESWIM_PLOT_WORKERS` when set; otherwise the CPUs this process may
+    run on, capped by the cgroup CPU quota when one is set.
 
     Args:
         cpu_max: The cgroup's `cpu.max` file.
 
     Returns:
         The worker count, at least one.
+
+    Raises:
+        ValueError: `SHALLWESWIM_PLOT_WORKERS` is set but not a positive
+            integer. A misconfigured deployment fails at startup rather than
+            silently running with a guessed count.
     """
+    configured = os.environ.get(WORKERS_ENV_VAR, "").strip()
+    if configured:
+        try:
+            workers = int(configured)
+        except ValueError:
+            workers = 0
+        if workers < 1:
+            raise ValueError(
+                f"{WORKERS_ENV_VAR} must be a positive integer, got {configured!r}"
+            )
+        return workers
     available = os.process_cpu_count() or 1
     limit = cgroup_cpu_limit(cpu_max)
     return available if limit is None else min(available, limit)

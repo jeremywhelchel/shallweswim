@@ -40,6 +40,9 @@ spec:
                   value: "1"
                 - name: SHALLWESWIM_ARCHIVE_READ_BUCKET
                   value: ${SHALLWESWIM_ARCHIVE_BUCKET}
+                # Matches the CPU limit below; the container cannot see it.
+                - name: SHALLWESWIM_PLOT_WORKERS
+                  value: "2"
                 - name: USGS_WATERDATA_API_KEY
                   valueFrom:
                     secretKeyRef:

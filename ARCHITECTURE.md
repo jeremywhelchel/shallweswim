@@ -772,7 +772,7 @@ Timeouts raise `RetryableClientError` and are automatically retried by `request_
 
 ### Plot Generation
 
-Plot generation runs in a `ProcessPoolExecutor` created by `plot_pool.create()`, using a fire-and-forget pattern. Its workers start by forkserver, never by fork, because a child forked from the multi-threaded parent can inherit a lock another thread held and block on it forever; the forkserver preloads `shallweswim.plot`. The pool is sized to the CPUs the process may use, capped by the cgroup CPU quota, since `os.cpu_count()` reports the host's processors:
+Plot generation runs in a `ProcessPoolExecutor` created by `plot_pool.create()`, using a fire-and-forget pattern. Its workers start by forkserver, never by fork, because a child forked from the multi-threaded parent can inherit a lock another thread held and block on it forever; the forkserver preloads `shallweswim.plot`. The pool is sized by `SHALLWESWIM_PLOT_WORKERS`, which each Cloud Run manifest sets to its container's CPU limit because the limit is not visible inside the container; without it, by the CPUs the process may use, capped by the cgroup CPU quota, since `os.cpu_count()` reports the host's processors:
 
 - **Submit**: Each serving cycle (`update_once()`) submits plot tasks to the pool via `loop.run_in_executor()` and returns immediately (no awaiting)
 - **Collect**: The capture job then calls `wait_for_plots()`, which harvests completed futures and stores the results until none are pending or the timeout passes. The event loop is never blocked by plot generation

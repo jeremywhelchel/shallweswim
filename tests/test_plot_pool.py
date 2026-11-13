@@ -38,12 +38,33 @@ def test_cgroup_cpu_limit_without_the_file(tmp_path: Path) -> None:
 def test_worker_count_is_capped_by_the_quota(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv(plot_pool.WORKERS_ENV_VAR, raising=False)
     monkeypatch.setattr(plot_pool.os, "process_cpu_count", lambda: 32)
     assert plot_pool.worker_count(_cpu_max(tmp_path, "200000 100000\n")) == 2
     assert plot_pool.worker_count(_cpu_max(tmp_path, "max 100000\n")) == 32
     # A quota above the CPUs the process may run on does not raise the count.
     monkeypatch.setattr(plot_pool.os, "process_cpu_count", lambda: 1)
     assert plot_pool.worker_count(_cpu_max(tmp_path, "400000 100000\n")) == 1
+
+
+def test_the_configured_worker_count_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(plot_pool.os, "process_cpu_count", lambda: 32)
+    monkeypatch.setenv(plot_pool.WORKERS_ENV_VAR, "2")
+    assert plot_pool.worker_count(_cpu_max(tmp_path, "max 100000\n")) == 2
+    # The setting is the deployment's statement of its limit, so it is used
+    # even where a quota says otherwise.
+    assert plot_pool.worker_count(_cpu_max(tmp_path, "800000 100000\n")) == 2
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two", "1.5"])
+def test_an_invalid_configured_worker_count_fails(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(plot_pool.WORKERS_ENV_VAR, value)
+    with pytest.raises(ValueError, match=plot_pool.WORKERS_ENV_VAR):
+        plot_pool.worker_count()
 
 
 def test_workers_are_forked_from_the_forkserver_not_this_process() -> None:

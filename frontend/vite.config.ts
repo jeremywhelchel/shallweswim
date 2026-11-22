@@ -7,6 +7,8 @@ export default defineConfig({
     environment: "jsdom",
     exclude: ["node_modules", "dist", "tests/e2e"],
     globals: true,
+    // Keep parallel jsdom workers bounded on shared/cgroup-constrained hosts.
+    maxWorkers: 2,
     setupFiles: "./src/test/setup.ts",
   },
 });

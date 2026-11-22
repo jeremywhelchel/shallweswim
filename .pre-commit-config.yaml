@@ -18,6 +18,7 @@ repos:
       - id: prettier
         types_or: [yaml, json, html]
         exclude: ^(shallweswim/static/manifest\.json|frontend/(openapi\.json|pnpm-lock\.yaml))$
+        require_serial: true
 
   # Biome for frontend linting and formatting
   - repo: https://github.com/biomejs/pre-commit

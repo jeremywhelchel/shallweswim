@@ -11,6 +11,9 @@ export default defineConfig({
     timeout: 20_000,
   },
   fullyParallel: true,
+  // Cap browser workers so cgroup-constrained boxes do not fan out across
+  // host CPU counts (os.cpus().length) and spike memory.
+  workers: 2,
   use: {
     baseURL: "http://127.0.0.1:5173",
     trace: "on-first-retry",

@@ -20,13 +20,15 @@ const EMBED_PATH_PATTERN = /^\/[^/]+\/embed\/?$/;
 const IOS_DEVICE_PATTERN = /iPhone|iPad|iPod/i;
 const MACINTOSH_PATTERN = /Macintosh/i;
 const IOS_ALT_BROWSER_PATTERN = /(?:CriOS|FxiOS|EdgiOS)\//i;
+const IOS_SAFARI_VERSION_PATTERN = /Version\/(\d+)(?:\.\d+)*/i;
+const IOS_SAFARI_MORE_MENU_MIN_MAJOR = 26;
 const IOS_EXCLUDED_SAFARI_TOKEN_PATTERN =
   /(?:OPiOS|DuckDuckGo|GSA|FBAN|FBAV|FBIOS|Instagram|Line\/|MicroMessenger|Twitter|LinkedInApp|Snapchat|TikTok|BytedanceWebview|Musical_ly|Barcelona|WhatsApp|Slack|Pinterest|Reddit|Focus\/|Klar\/|YaBrowser|Vivaldi|Brave)/i;
 const MOBILE_UA_PATTERN = /Android|Mobile|IEMobile|Opera Mini/i;
 
 export type InstallOfferReadyState =
   | { kind: "ready"; mode: "native"; isInstalling: boolean }
-  | { kind: "ready"; mode: "ios-manual" };
+  | { kind: "ready"; mode: "ios-manual"; shareViaMoreMenu: boolean };
 
 export type InstallOfferState =
   | { kind: "ineligible" }
@@ -146,6 +148,24 @@ export function isAllowlistedIosBrowser(env: InstallPromptEnvironment) {
   );
 }
 
+/**
+ * Safari 26+ on iOS/iPadOS defaults to the Compact toolbar, where Share lives
+ * inside the three-dot (•••) menu rather than directly on the bar.
+ */
+export function usesIosSafariMoreMenu(env: InstallPromptEnvironment) {
+  if (
+    !isAllowlistedIosBrowser(env) ||
+    IOS_ALT_BROWSER_PATTERN.test(env.userAgent)
+  ) {
+    return false;
+  }
+  const match = IOS_SAFARI_VERSION_PATTERN.exec(env.userAgent);
+  if (!match) {
+    return false;
+  }
+  return Number.parseInt(match[1], 10) >= IOS_SAFARI_MORE_MENU_MIN_MAJOR;
+}
+
 export function isMobileDevice(env: InstallPromptEnvironment) {
   if (isIosDevice(env)) {
     return true;
@@ -203,7 +223,11 @@ export function evaluateInstallOffer(
 
   if (isIosDevice(env)) {
     return isAllowlistedIosBrowser(env)
-      ? { kind: "ready", mode: "ios-manual" }
+      ? {
+          kind: "ready",
+          mode: "ios-manual",
+          shareViaMoreMenu: usesIosSafariMoreMenu(env),
+        }
       : { kind: "ineligible" };
   }
 

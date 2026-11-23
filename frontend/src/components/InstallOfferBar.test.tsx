@@ -16,6 +16,8 @@ import { AppShell } from "./AppShell";
 
 const IOS_SAFARI_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+const IOS_SAFARI_26_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
 const ANDROID_CHROME_UA =
   "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36";
 
@@ -118,6 +120,23 @@ test("shows iOS manual offer on the 5th visit recorded before render and dismiss
   );
   expect(readAppPreferences().installPrompt?.dismissCount).toBe(1);
   expect(readAppPreferences().installPrompt?.dismissedAt).toBeTruthy();
+});
+
+test("shows three-dot menu step on iOS Safari 26+", () => {
+  stubEnv({ userAgent: IOS_SAFARI_26_UA });
+  writeAppPreferences({
+    version: 1,
+    installPrompt: { organicVisitCount: 5 },
+  });
+
+  renderShell();
+
+  const offer = screen.getByRole("complementary", {
+    name: "Add to home screen",
+  });
+  expect(offer).toHaveTextContent(
+    /Tap\s+•••\s+→then\s+Share, then Add to Home Screen/,
+  );
 });
 
 test("captures beforeinstallprompt fired before React mounts and installs on click", async () => {

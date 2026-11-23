@@ -66,7 +66,15 @@ function OfferContent({
             Add to home screen
           </p>
           <p className="mt-0.5 text-slate-600 text-xs leading-snug">
-            Tap <IosShareIcon />{" "}
+            Tap{" "}
+            {state.shareViaMoreMenu ? (
+              <>
+                <strong className="font-semibold text-swim-ink">•••</strong>{" "}
+                <span aria-hidden="true">→</span>
+                <span className="sr-only">then</span>{" "}
+              </>
+            ) : null}
+            <IosShareIcon />{" "}
             <strong className="font-semibold text-swim-ink">Share</strong>, then{" "}
             <strong className="font-semibold text-swim-ink">
               Add to Home Screen

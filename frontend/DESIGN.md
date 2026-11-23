@@ -1492,18 +1492,17 @@ capabilities and `localStorage`; nothing is sent to the backend.
 
 Placement and appearance:
 
-- Rendered inside `AppShell` as a fixed light edge-to-edge bottom bar (`z-30`)
-  so it stays in the thumb zone, avoids any collision with the Water Movement
-  card's `sticky top-0 z-20` control strip, causes no top-of-page layout shift
-  if `beforeinstallprompt` arrives after first paint, and automatically skips
-  `EmbedPage`.
-- Clears phone notches and home indicators with `env(safe-area-inset-bottom)`
-  and horizontal safe-area insets. While visible, `<main>` adds bottom
-  clearance so the bottom location navigation can scroll above the bar.
-- Uses the app's restrained surface (`bg-white/95`, `border-swim-line`,
-  `/static/apple-touch-icon.png`), heading `Add to home screen`, an honest
-  one-tap benefit line (never claiming offline support), and a 44x44 dismiss
-  control.
+- Rendered inside `AppShell` as a fixed light edge-to-edge bottom bar layered
+  above the Water Movement card's sticky top control strip, so it stays in the
+  thumb zone, avoids top-of-page layout shift if `beforeinstallprompt` arrives
+  after first paint, and automatically skips `EmbedPage`.
+- Clears phone notches and home indicators with bottom and horizontal safe-area
+  insets. While visible, `<main>` adds matching bottom clearance so the bottom
+  location navigation can scroll above the bar.
+- Uses the app's restrained light translucent surface, subtle top hairline
+  border, `/static/apple-touch-icon.png`, heading `Add to home screen`, an
+  honest one-tap benefit line (never claiming offline support), and a 44x44
+  dismiss control.
 
 Eligibility and timing:
 
@@ -1535,14 +1534,16 @@ Platform modes:
   tokens), Chrome (`CriOS`), Firefox (`FxiOS`), and Edge (`EdgiOS`), including
   iPadOS desktop-mode user agents (`Macintosh` with
   `navigator.maxTouchPoints > 1`) — sees non-interactive instructions:
-  `Tap [Share icon] Share, then Add to Home Screen for one-tap checks.` The
-  Share icon is styled in normal text ink, not link color, because the Web
-  Share API cannot trigger Add to Home Screen and the user must tap the
-  browser's own Share button. In-app browsers (Instagram, Facebook, Google App,
-  generic `WKWebView`, and others outside the allowlist) stay silent. Because
-  iOS isolates home-screen app storage from Safari, an already-installed user
-  revisiting Safari relies on the low-friction dismissal below rather than
-  extra UI.
+  `Tap [Share icon] Share, then Add to Home Screen for one-tap checks.`, or on
+  real Safari `Version/26` and newer (where the default Compact toolbar puts
+  Share inside the three-dot menu) `Tap ••• → [Share icon] Share, then Add to
+  Home Screen for one-tap checks.` The Share icon is styled in normal text ink,
+  not link color, because the Web Share API cannot trigger Add to Home Screen
+  and the user must tap the browser's own Share button. In-app browsers
+  (Instagram, Facebook, Google App, generic `WKWebView`, and others outside the
+  allowlist) stay silent. Because iOS isolates home-screen app storage from
+  Safari, an already-installed user revisiting Safari relies on the
+  low-friction dismissal below rather than extra UI.
 - **Other mobile browsers:** Firefox Android and other non-Chromium mobile
   browsers that do not fire `beforeinstallprompt` stay silent.
 

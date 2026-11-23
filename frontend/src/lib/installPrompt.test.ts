@@ -18,6 +18,7 @@ import {
   resetInstallPromptStoreForTests,
   subscribeInstallPromptStore,
   triggerNativeInstallPrompt,
+  usesIosSafariMoreMenu,
 } from "./installPrompt";
 import {
   PREFERENCES_STORAGE_KEY,
@@ -30,14 +31,18 @@ const NOW_MS = Date.parse("2026-11-22T12:00:00.000Z");
 
 const IOS_SAFARI_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+const IOS_SAFARI_26_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
 const IPAD_DESKTOP_SAFARI_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const IPAD_DESKTOP_SAFARI_26_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15";
 const IOS_CHROME_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1";
 const IOS_FIREFOX_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15";
 const IOS_EDGE_UA =
-  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/130.0.2849.68 Version/18.0 Mobile/15E148 Safari/605.1.15";
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/130.0.2849.68 Version/26.0 Mobile/15E148 Safari/605.1.15";
 const IOS_INSTAGRAM_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22A3354 Instagram 350.0.0.0";
 const IOS_FACEBOOK_UA =
@@ -175,6 +180,41 @@ describe("device and browser detection", () => {
     ).toBe(true);
   });
 
+  test("flags Safari 26+ on iOS and iPadOS as using the three-dot menu, but not older Safari or alt iOS browsers", () => {
+    expect(
+      usesIosSafariMoreMenu(
+        makeEnv({
+          userAgent: IOS_SAFARI_26_UA,
+          userAgentDataMobile: undefined,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      usesIosSafariMoreMenu(
+        makeEnv({
+          userAgent: IPAD_DESKTOP_SAFARI_26_UA,
+          maxTouchPoints: 5,
+          userAgentDataMobile: undefined,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      usesIosSafariMoreMenu(
+        makeEnv({ userAgent: IOS_SAFARI_UA, userAgentDataMobile: undefined }),
+      ),
+    ).toBe(false);
+    expect(
+      usesIosSafariMoreMenu(
+        makeEnv({ userAgent: IOS_CHROME_UA, userAgentDataMobile: undefined }),
+      ),
+    ).toBe(false);
+    expect(
+      usesIosSafariMoreMenu(
+        makeEnv({ userAgent: IOS_EDGE_UA, userAgentDataMobile: undefined }),
+      ),
+    ).toBe(false);
+  });
+
   test("excludes iOS in-app browsers and generic WKWebViews", () => {
     for (const ua of [
       IOS_INSTAGRAM_UA,
@@ -243,7 +283,18 @@ describe("evaluateInstallOffer", () => {
         NO_PROMPT,
         NOW_MS,
       ),
-    ).toEqual({ kind: "ready", mode: "ios-manual" });
+    ).toEqual({ kind: "ready", mode: "ios-manual", shareViaMoreMenu: false });
+    expect(
+      evaluateInstallOffer(
+        { organicVisitCount: INSTALL_OFFER_MIN_VISITS },
+        makeEnv({
+          userAgent: IOS_SAFARI_26_UA,
+          userAgentDataMobile: undefined,
+        }),
+        NO_PROMPT,
+        NOW_MS,
+      ),
+    ).toEqual({ kind: "ready", mode: "ios-manual", shareViaMoreMenu: true });
   });
 
   test("returns native mode on Android only when beforeinstallprompt is captured or installing", () => {
@@ -350,7 +401,7 @@ describe("evaluateInstallOffer", () => {
         NO_PROMPT,
         NOW_MS + INSTALL_OFFER_SNOOZE_MS,
       ),
-    ).toEqual({ kind: "ready", mode: "ios-manual" });
+    ).toEqual({ kind: "ready", mode: "ios-manual", shareViaMoreMenu: false });
 
     // Legacy record without dismissCount behaves as first dismissal.
     expect(

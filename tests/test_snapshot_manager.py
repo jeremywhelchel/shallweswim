@@ -120,7 +120,6 @@ async def test_snapshot_manager_answers_like_the_manager_it_was_built_from() -> 
     assert snapshot_manager.loaded_at == LOADED_AT
     assert snapshot_manager.has_data is manager.has_data is True
     for feed_name in FeedName:
-        assert snapshot_manager.has_feed(feed_name) is manager.has_feed(feed_name)
         assert snapshot_manager.has_feed_data(feed_name) is manager.has_feed_data(
             feed_name
         )
@@ -129,7 +128,6 @@ async def test_snapshot_manager_answers_like_the_manager_it_was_built_from() -> 
             manager.get_feed_values(feed_name),
             check_freq=False,
         )
-    assert snapshot_manager.has_feed("nope") is manager.has_feed("nope") is False
     for plot_name in PlotName:
         assert snapshot_manager.get_plot(plot_name) == manager.get_plot(plot_name)
 
@@ -319,8 +317,6 @@ def test_empty_location_reports_no_data_and_serves_nothing() -> None:
 
     assert manager.has_data is False
     assert manager.status.feeds == {}
-    assert manager.has_feed("tides") is True
-    assert manager.has_feed("nope") is False
     assert manager.has_feed_data(FeedName.TIDES) is False
     assert manager.get_plot(PlotName.LIVE_TEMPS) is None
     assert manager.predict_tide_at_time(LOCAL_T) is None

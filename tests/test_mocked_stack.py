@@ -546,22 +546,6 @@ async def test_locations_endpoint(mock_api_client: TestClient) -> None:
     assert nyc_data["has_data"] is True
 
 
-@pytest.mark.asyncio
-async def test_feed_data_endpoint(mock_api_client: TestClient) -> None:
-    """Raw feed data endpoint returns data."""
-    response = mock_api_client.get("/api/nyc/data/tides")
-
-    assert response.status_code == 200
-    data = response.json()
-
-    # Should have tide entries
-    assert len(data) > 0
-    # Check structure (dict with timestamp keys)
-    for _key, value in data.items():
-        assert "prediction" in value
-        assert "type" in value
-
-
 # =============================================================================
 # Failure Condition Tests
 # =============================================================================

@@ -1,7 +1,5 @@
 """Pandera DataFrame models for validating internal data structures."""
 
-from typing import ClassVar
-
 import pandas as pd
 import pandera.pandas as pa
 import pandera.typing as pa_typing
@@ -36,9 +34,6 @@ class TimeSeriesDataModel(pa.DataFrameModel):
         # IMPORTANT: Coercion is explicitly disabled for maximum strictness.
         # Data must match the defined types exactly.
         coerce = False
-        # Controls how the DataFrame is serialized to JSON for FastAPI output.
-        to_format = "dict"
-        to_format_kwargs: ClassVar[dict[str, str]] = {"orient": "index"}
 
 
 class WaterTempDataModel(TimeSeriesDataModel):

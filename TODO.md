@@ -154,10 +154,6 @@
 - Review whether public API `units` fields are consistently useful in tide and
   current responses. Keep them where they clarify mixed-unit locations; remove or
   normalize them where they add noise.
-- `/api/{loc}/data/{feed_name}` returns 503 for a feed name that exists but is
-  not configured for the location, where its docstring promises 404: `has_feed`
-  accepts any known feed name, so only a misspelled name reaches the 404. Return
-  404 for unconfigured feeds.
 
 ### Tide Curve Source Upgrade
 

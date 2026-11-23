@@ -197,14 +197,6 @@ class SnapshotLocationManager:
         """Whether any feed of this location holds data."""
         return bool(self._feeds)
 
-    def has_feed(self, feed_name: FeedName | str) -> bool:
-        """Whether `feed_name` names a feed, configured for this location or not."""
-        try:
-            FeedName(feed_name)
-        except ValueError:
-            return False
-        return True
-
     def has_feed_data(self, feed_name: FeedName) -> bool:
         """Whether the generation holds a frame for the feed."""
         return feed_name in self._feeds

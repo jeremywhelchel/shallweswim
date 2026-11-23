@@ -120,9 +120,6 @@ def mock_data_managers(
     nyc_data.config = nyc_config
     nyc_data._feeds = {}  # Initialize _feeds attribute
 
-    def nyc_has_feed(feed_name: str) -> bool:
-        return feed_name in nyc_data._feeds
-
     def nyc_get_feed_values(feed_name: str) -> pd.DataFrame:
         if feed_name not in nyc_data._feeds:
             raise KeyError(feed_name)
@@ -131,7 +128,6 @@ def mock_data_managers(
             raise DataUnavailableError(f"Feed '{feed_name}' data not available")
         return feed.values
 
-    nyc_data.has_feed.side_effect = nyc_has_feed
     nyc_data.get_feed_values.side_effect = nyc_get_feed_values
     nyc_data.status = LocationStatus(
         feeds={
@@ -191,7 +187,6 @@ def mock_data_managers(
     sf_data = MagicMock(spec=LocationDataManager)
     sf_data.config = sf_config
     sf_data._feeds = {}
-    sf_data.has_feed.side_effect = lambda feed_name: feed_name in sf_data._feeds
     sf_data.get_feed_values.side_effect = lambda feed_name: (
         sf_data._feeds[feed_name].values
     )
@@ -1206,114 +1201,6 @@ def test_get_location_conditions_missing_data(
     # Expect a ValueError because the API should fail fast when data is missing
     with pytest.raises(ValueError):
         test_client.get("/api/nyc/conditions")
-
-
-def test_get_feed_data_success(
-    test_client: TestClient, mock_data_managers: dict[str, LocationConfig]
-) -> None:
-    """Debug feed data endpoint returns raw feed cache data."""
-    # Define mock feed data
-    mock_feed_data = pd.DataFrame({"value": [1, 2, 3]})
-    mock_feed_name = "MockFeed"
-
-    # Get the mock data manager
-    assert isinstance(test_client.app, FastAPI)  # Help mypy
-    mock_data_managers_dict = test_client.app.state.snapshot.managers
-
-    mock_data_managers_dict["nyc"]._feeds[FEED_TIDES] = MagicMock(
-        values=mock_feed_data, name=mock_feed_name
-    )
-
-    # Call the API endpoint
-    response = test_client.get(f"/api/nyc/data/{FEED_TIDES}")
-
-    # Assert the response
-    assert response.status_code == status.HTTP_200_OK
-    data = response.json()
-    # The default serialization seems to be orient='index'
-    # e.g., {'0': {'value': 1}, '1': {'value': 2}, ...}
-    assert isinstance(data, dict)
-    # Check if keys look like indices and values contain the 'value' key
-    assert len(data) == len(mock_feed_data)
-    for key, value_dict in data.items():
-        assert key.isdigit()  # Check if key looks like an index
-        assert isinstance(value_dict, dict)
-        assert "value" in value_dict
-
-
-def test_feed_data_endpoint_excluded_from_openapi(test_client: TestClient) -> None:
-    """Raw feed data is a debug endpoint, not public OpenAPI surface."""
-    response = test_client.get("/openapi.json")
-    assert response.status_code == status.HTTP_200_OK
-
-    paths = response.json()["paths"]
-    assert "/api/{loc}/data/{feed_name}" not in paths
-
-
-def test_get_feed_data_location_not_found(
-    test_client: TestClient, mock_data_managers: dict[str, LocationConfig]
-) -> None:
-    """Test the feed data endpoint with an invalid location."""
-    response = test_client.get("/api/invalid_loc/data/testfeed")
-    assert response.status_code == status.HTTP_404_NOT_FOUND
-    assert "Location 'invalid_loc' not found" in response.json()["detail"]
-
-
-def test_get_feed_data_location_absent_from_the_generation_returns_503() -> None:
-    """A configured location the loaded generation omits has nothing to serve."""
-    app = create_test_app()
-    install_managers(app, {})
-    register_routes(app)
-
-    config = LocationConfig(
-        code="nyc",
-        name="New York City",
-        swim_location="Test Swim Spot NYC",
-        swim_location_link="http://example.com/nyc",
-        description="Mock NYC description",
-        latitude=40.7128,
-        longitude=-74.0060,
-        timezone=pytz.timezone("US/Eastern"),
-        default_temperature_unit="F",
-        live_temp_source=CoopsTempFeedConfig(
-            station=8518750, name="The Battery", live_enabled=True
-        ),
-        historic_temp_source=CoopsTempFeedConfig(
-            station=8518750, name="The Battery", live_enabled=True
-        ),
-        tide_source=CoopsTideFeedConfig(station=8518750, name="The Battery"),
-        currents_source=CoopsCurrentsFeedConfig(
-            stations=["NYH1914"], name="Narrows North"
-        ),
-        enabled=True,
-    )
-
-    with patch("shallweswim.config.get") as mock_get:
-        mock_get.return_value = config
-        client = TestClient(app)
-        response = client.get("/api/nyc/data/tides")
-
-    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
-    assert "temporarily unavailable" in response.json()["detail"]
-
-
-def test_get_feed_data_feed_not_found(
-    test_client: TestClient, mock_data_managers: dict[str, LocationConfig]
-) -> None:
-    """Test the feed data endpoint when the feed type is invalid for the location."""
-    assert isinstance(test_client.app, FastAPI)  # Help mypy
-    # Ensure the specific feed doesn't exist for the mock manager
-    mock_data_managers_dict = test_client.app.state.snapshot.managers
-    # Safely remove 'badfeed' if it exists in _feeds
-    if (
-        hasattr(mock_data_managers_dict["nyc"], "_feeds")
-        and "badfeed" in mock_data_managers_dict["nyc"]._feeds
-    ):
-        del mock_data_managers_dict["nyc"]._feeds["badfeed"]
-
-    response = test_client.get("/api/nyc/data/badfeed")
-    assert response.status_code == status.HTTP_404_NOT_FOUND
-    assert "Feed 'badfeed' not found for location 'nyc'" in response.json()["detail"]
 
 
 def test_currents_endpoint_no_currents_source_returns_404(

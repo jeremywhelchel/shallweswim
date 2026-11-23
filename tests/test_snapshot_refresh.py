@@ -782,9 +782,9 @@ async def test_routes_serve_the_generation_the_last_refresh_loaded(
     app.state.snapshot = state
     client = TestClient(app)
 
-    first = client.get("/api/nyc/data/live_temps")
+    first = client.get("/api/nyc/conditions")
     assert first.status_code == 200
-    first_temps = list(first.json().values())
+    first_temp = first.json()["temperature"]["water_temp_f"]
 
     await publish(store, sample_snapshot(live_offset=5.0), run_id="run-2", now=LATER)
     # Still the first generation: nothing has elected a check yet.
@@ -793,12 +793,11 @@ async def test_routes_serve_the_generation_the_last_refresh_loaded(
     )
 
     clock.advance(refresh_module.CHECK_INTERVAL_SECONDS)
-    second = client.get("/api/nyc/data/live_temps")
+    second = client.get("/api/nyc/conditions")
 
     assert second.status_code == 200
-    second_temps = list(second.json().values())
-    assert [row["water_temp"] for row in second_temps] == pytest.approx(
-        [row["water_temp"] + 5.0 for row in first_temps]
+    assert second.json()["temperature"]["water_temp_f"] == pytest.approx(
+        first_temp + 5.0
     )
 
 

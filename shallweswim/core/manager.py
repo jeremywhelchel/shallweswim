@@ -324,22 +324,6 @@ class LocationDataManager:
         feed = self._feeds.get(feed_name)
         return feed is not None and feed.has_data
 
-    def has_feed(self, feed_name: feeds.FeedName | str) -> bool:
-        """Check if a feed name is known for this manager.
-
-        Args:
-            feed_name: Name of the feed to check.
-
-        Returns:
-            True if the feed name is part of this manager's feed set, even if
-            the feed is not configured for this location.
-        """
-        try:
-            normalized_feed_name = feeds.FeedName(feed_name)
-        except ValueError:
-            return False
-        return normalized_feed_name in self._feeds
-
     def get_feed_values(self, feed_name: feeds.FeedName | str) -> pd.DataFrame:
         """Get feed data by name.
 

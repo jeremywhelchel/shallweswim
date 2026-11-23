@@ -352,15 +352,19 @@ Two error types for data availability, at different layers:
 ### Logging
 
 - Use the standard `logging` module.
+
 - Format: `logging.info(f"[{context}] Message")` where context is often the location code or component name.
+
 - Local runs default to human-readable logs on stderr. Hosted deployments set
   `SHALLWESWIM_LOG_FORMAT=json` to emit one structured JSON object per line on
   stdout; the container platform captures and routes that stream.
+
 - The Uvicorn application factory configures logging in the server process so
   reload child processes use the same application format. Uvicorn access logs
   retain their own human-readable development format in console mode. JSON
   deployments disable Uvicorn access logs because the hosting platform emits
   richer native request logs; this avoids duplicate production request events.
+
 - Application code must not use a provider logging SDK, call a monitoring
   API, or export telemetry itself; it writes events to stdout and the
   platform's extraction rules build metrics from them, so the same events
@@ -378,6 +382,7 @@ Two error types for data availability, at different layers:
   sets. Station identifiers from requests, URLs, exception text,
   timestamps, and generation or run ids never become fields; they stay in
   the message, so no metric label is unbounded and no secret can leak.
+
 - Each unit of pipeline work emits one structured completion event, named by
   `component` and `operation`, with `outcome` from a short set;
   DATA_PIPELINE.md defines the pipeline's events and infra/MONITORING.md
@@ -391,6 +396,7 @@ Two error types for data availability, at different layers:
   is not checked. Request starts and
   provider-specific details remain DEBUG diagnostics rather than routine
   INFO events.
+
 - An ERROR that restates a feed's failed update carries the fields that say
   so, and no `operation`, so it is counted by no metric. The shared log
   methods attach the fields: `BaseApiClient.log` gives a record at ERROR or
@@ -415,6 +421,7 @@ Two error types for data availability, at different layers:
   defect in the cycle itself. `tests/test_log_event_contract.py` fails when
   an ERROR in `shallweswim/clients/` or `core/feeds.py` bypasses the shared
   log method.
+
 - Successful route-entry and response events rely on platform-native request
   logs rather than duplicate application INFO messages. Application logs record
   domain work, state changes, degraded availability, and failures.

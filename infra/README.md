@@ -430,6 +430,7 @@ After the first scheduled runs:
 
 1. `gcloud run jobs executions list --job=shallweswim-capture --region="$CLOUDSDK_RUN_REGION"`
    shows recent executions and their task completion state.
+
 2. The run summary event is present and reports the expected outcome:
 
    ```bash

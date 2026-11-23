@@ -17,6 +17,7 @@ at memory without any code knowing it is not a bucket.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import datetime
 
@@ -109,7 +110,7 @@ class ObjectStore(Protocol):
         """Return whether an object is stored at `key`, without reading it."""
         ...
 
-    async def list(self, prefix: str) -> list[ListedObject]:
+    async def list(self, prefix: str) -> builtins.list[ListedObject]:
         """Return every object under `prefix` with its update time and token."""
         ...
 
@@ -205,7 +206,7 @@ class MemoryObjectStore:
             self._stamp(key)
             return _content_version(data)
 
-    async def list(self, prefix: str) -> list[ListedObject]:
+    async def list(self, prefix: str) -> builtins.list[ListedObject]:
         _validate_key(prefix)
         async with self._lock:
             return [
@@ -340,10 +341,10 @@ class FilesystemObjectStore:
                     temporary_path.unlink(missing_ok=True)
             return _content_version(data)
 
-    async def list(self, prefix: str) -> list[ListedObject]:
+    async def list(self, prefix: str) -> builtins.list[ListedObject]:
         return await asyncio.to_thread(self._list_sync, prefix)
 
-    def _list_sync(self, prefix: str) -> list[ListedObject]:
+    def _list_sync(self, prefix: str) -> builtins.list[ListedObject]:
         """List one directory tree, dot-files excluded.
 
         The lock directory and the partially written temporaries CAS creates
@@ -511,11 +512,11 @@ class GcsObjectStore:
             raise RuntimeError(f"GCS write returned no generation: {key}")
         return str(blob.generation)
 
-    async def list(self, prefix: str) -> list[ListedObject]:
+    async def list(self, prefix: str) -> builtins.list[ListedObject]:
         _validate_key(prefix)
         return await asyncio.to_thread(self._list_sync, prefix)
 
-    def _list_sync(self, prefix: str) -> list[ListedObject]:
+    def _list_sync(self, prefix: str) -> builtins.list[ListedObject]:
         listed = []
         for blob in self._bucket.list_blobs(prefix=prefix):
             if blob.updated is None:

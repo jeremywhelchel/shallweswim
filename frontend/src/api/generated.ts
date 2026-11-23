@@ -156,7 +156,8 @@ export interface paths {
          *         JSON response with tide and temperature information
          *
          *     Raises:
-         *         HTTPException: If the location is not configured
+         *         HTTPException: 404 if the location is not configured; 503 if a
+         *             configured feed's data is unavailable
          */
         get: operations["location_conditions_api__location__conditions_get"];
         put?: never;

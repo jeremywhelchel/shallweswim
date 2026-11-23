@@ -1901,7 +1901,7 @@
     },
     "/api/{location}/conditions": {
       "get": {
-        "description": "API endpoint that returns tide and temperature data for a specific location.\n\nArgs:\n    location: Location code (e.g., 'nyc')\n    shift: Time shift in minutes from current time (optional)\n    at: Location-local ISO-8601 timestamp within 24 hours; overrides shift\n\nReturns:\n    JSON response with tide and temperature information\n\nRaises:\n    HTTPException: If the location is not configured",
+        "description": "API endpoint that returns tide and temperature data for a specific location.\n\nArgs:\n    location: Location code (e.g., 'nyc')\n    shift: Time shift in minutes from current time (optional)\n    at: Location-local ISO-8601 timestamp within 24 hours; overrides shift\n\nReturns:\n    JSON response with tide and temperature information\n\nRaises:\n    HTTPException: 404 if the location is not configured; 503 if a\n        configured feed's data is unavailable",
         "operationId": "location_conditions_api__location__conditions_get",
         "parameters": [
           {

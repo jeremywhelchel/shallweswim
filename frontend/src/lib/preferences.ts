@@ -3,8 +3,10 @@ const PREFERENCES_VERSION = 1;
 
 export type TemperatureUnit = "F" | "C";
 
-type InstallPromptPreferences = {
+export type InstallPromptPreferences = {
+  dismissCount?: number;
   dismissedAt?: string;
+  installedAt?: string;
   lastSeenAt?: string;
   organicVisitCount: number;
 };
@@ -40,21 +42,23 @@ export function parseAppPreferences(raw: string | null): AppPreferences {
   }
 }
 
-export function writeAppPreferences(preferences: AppPreferences) {
+export function writeAppPreferences(preferences: AppPreferences): boolean {
   try {
     window.localStorage.setItem(
       PREFERENCES_STORAGE_KEY,
       JSON.stringify(normalizePreferences(preferences)),
     );
+    return true;
   } catch {
     // Preference persistence is best-effort; storage can be unavailable.
+    return false;
   }
 }
 
 export function updateAppPreferences(
   update: (preferences: AppPreferences) => AppPreferences,
-) {
-  writeAppPreferences(update(readAppPreferences()));
+): boolean {
+  return writeAppPreferences(update(readAppPreferences()));
 }
 
 export function getLastLocationCode() {
@@ -107,6 +111,56 @@ export function recordAppVisit() {
   return nextPreferences;
 }
 
+export function getInstallPromptDismissCount(
+  installPrompt: InstallPromptPreferences | undefined,
+) {
+  if (!installPrompt) {
+    return 0;
+  }
+  return installPrompt.dismissCount ?? (installPrompt.dismissedAt ? 1 : 0);
+}
+
+export function recordInstallPromptDismissal(dismissedAt: string): boolean {
+  return updateAppPreferences((preferences) => {
+    const installPrompt = preferences.installPrompt ?? { organicVisitCount: 0 };
+    const priorCount = getInstallPromptDismissCount(installPrompt);
+    return {
+      ...preferences,
+      installPrompt: {
+        ...installPrompt,
+        dismissCount: priorCount + 1,
+        dismissedAt,
+      },
+    };
+  });
+}
+
+export function recordInstallPromptInstalled(installedAt: string): boolean {
+  return updateAppPreferences((preferences) => {
+    const installPrompt = preferences.installPrompt ?? { organicVisitCount: 0 };
+    return {
+      ...preferences,
+      installPrompt: {
+        ...installPrompt,
+        installedAt,
+      },
+    };
+  });
+}
+
+export function recordInstallPromptSeen(lastSeenAt: string): boolean {
+  return updateAppPreferences((preferences) => {
+    const installPrompt = preferences.installPrompt ?? { organicVisitCount: 0 };
+    return {
+      ...preferences,
+      installPrompt: {
+        ...installPrompt,
+        lastSeenAt,
+      },
+    };
+  });
+}
+
 export function resetPreferenceRuntimeForTests() {
   appVisitRecordedForThisPage = false;
 }
@@ -137,10 +191,30 @@ function normalizePreferences(value: unknown): AppPreferences {
           : 0,
     };
 
-    if (typeof value.installPrompt.dismissedAt === "string") {
+    const dismissCount = value.installPrompt.dismissCount;
+    if (
+      typeof dismissCount === "number" &&
+      Number.isFinite(dismissCount) &&
+      dismissCount >= 1
+    ) {
+      preferences.installPrompt.dismissCount = Math.floor(dismissCount);
+    }
+    if (
+      typeof value.installPrompt.dismissedAt === "string" &&
+      value.installPrompt.dismissedAt
+    ) {
       preferences.installPrompt.dismissedAt = value.installPrompt.dismissedAt;
     }
-    if (typeof value.installPrompt.lastSeenAt === "string") {
+    if (
+      typeof value.installPrompt.installedAt === "string" &&
+      value.installPrompt.installedAt
+    ) {
+      preferences.installPrompt.installedAt = value.installPrompt.installedAt;
+    }
+    if (
+      typeof value.installPrompt.lastSeenAt === "string" &&
+      value.installPrompt.lastSeenAt
+    ) {
       preferences.installPrompt.lastSeenAt = value.installPrompt.lastSeenAt;
     }
   }

@@ -1307,11 +1307,12 @@ Optional, additive, none of these block 3.A or 3.B:
   explicitly reserved so React routing does not mask API/static/legacy routes
 - remove the `/app` route after the root-mounted React launch
 
-### Milestone 5: Adoption Banner
+### Milestone 5: Install Offer
 
-- skipped for root launch; React is becoming the default experience directly
-- keep the local preference store visit-count and dismissible-prompt groundwork
-  for a later install-app butter bar, not for a "try the new app" campaign
+- skipped the "try the new app" adoption banner because React became the
+  default experience directly
+- provides the mobile-only "Add to home screen" bottom bar described under
+  "Add to Home Screen Offer" below, backed by the on-device preference store
 
 ## First Implementation Milestone
 
@@ -1483,6 +1484,83 @@ if it were current. If service workers are considered later, they should be
 limited to app-shell/static-asset caching with explicit stale/unavailable data
 messaging.
 
+### Add to Home Screen Offer
+
+Repeat mobile visitors are offered a compact bottom bar to add the app to their
+home screen. The offer is purely on-device UI behavior driven by browser
+capabilities and `localStorage`; nothing is sent to the backend.
+
+Placement and appearance:
+
+- Rendered inside `AppShell` as a fixed light edge-to-edge bottom bar (`z-30`)
+  so it stays in the thumb zone, avoids any collision with the Water Movement
+  card's `sticky top-0 z-20` control strip, causes no top-of-page layout shift
+  if `beforeinstallprompt` arrives after first paint, and automatically skips
+  `EmbedPage`.
+- Clears phone notches and home indicators with `env(safe-area-inset-bottom)`
+  and horizontal safe-area insets. While visible, `<main>` adds bottom
+  clearance so the bottom location navigation can scroll above the bar.
+- Uses the app's restrained surface (`bg-white/95`, `border-swim-line`,
+  `/static/apple-touch-icon.png`), heading `Add to home screen`, an honest
+  one-tap benefit line (never claiming offline support), and a 44x44 dismiss
+  control.
+
+Eligibility and timing:
+
+- Mobile and tablet browsers only; desktop browsers never see the offer.
+- Shown only once `installPrompt.organicVisitCount >= 5` on the device. The
+  visit is recorded synchronously in `main.tsx` before React's first render so
+  the 5th visit evaluates the updated count immediately, skipping embed routes
+  and standalone/installed launches.
+- Never shown inside an installed app (`matchMedia("(display-mode: standalone)")`
+  or `navigator.standalone === true`) or in embed routes.
+
+Platform modes:
+
+- **Native install (`native`) — Android and Chromium mobile browsers:**
+  `beforeinstallprompt` and `appinstalled` listeners are attached in `main.tsx`
+  before React mounts so early events are never missed. On mobile browsers, the
+  listener calls `preventDefault()` to suppress Chrome's automatic mini-infobar
+  before visit 5 or after dismissal; desktop browsers are left untouched. When
+  eligible and a deferred prompt is available, the bar shows `Check conditions
+  in one tap.` and an `Install` button that calls `prompt()` and awaits
+  `userChoice`. Accepting or receiving `appinstalled` hides the bar immediately
+  and records `installedAt` permanently; declining (`outcome === "dismissed"`)
+  counts as a dismissal. Chromium browsers do not fall back to manual
+  instructions when `beforeinstallprompt` does not fire, because withholding
+  the event is Chrome's main signal that the app is already installed.
+- **iOS / iPadOS manual instructions (`ios-manual`):** iOS has no install
+  event, so an explicit allowlist of install-capable iOS and iPadOS browsers —
+  real Safari (`Version/... Safari/...` excluding third-party and WebView
+  tokens), Chrome (`CriOS`), Firefox (`FxiOS`), and Edge (`EdgiOS`), including
+  iPadOS desktop-mode user agents (`Macintosh` with
+  `navigator.maxTouchPoints > 1`) — sees non-interactive instructions:
+  `Tap [Share icon] Share, then Add to Home Screen for one-tap checks.` The
+  Share icon is styled in normal text ink, not link color, because the Web
+  Share API cannot trigger Add to Home Screen and the user must tap the
+  browser's own Share button. In-app browsers (Instagram, Facebook, Google App,
+  generic `WKWebView`, and others outside the allowlist) stay silent. Because
+  iOS isolates home-screen app storage from Safari, an already-installed user
+  revisiting Safari relies on the low-friction dismissal below rather than
+  extra UI.
+- **Other mobile browsers:** Firefox Android and other non-Chromium mobile
+  browsers that do not fire `beforeinstallprompt` stay silent.
+
+Dismissal and persisted state:
+
+- First dismissal hides the offer for 90 days (`dismissCount: 1`,
+  `dismissedAt`).
+- Second dismissal hides the offer permanently on that device
+  (`dismissCount >= 2`).
+- Recording `installedAt` hides the offer permanently on that device.
+- `lastSeenAt` is updated once per page load when the offer becomes visible.
+- Stored under `shallweswim.appPreferences` (`version: 1`) with additive
+  optional fields so existing saved locations, temperature units, and visit
+  counts are preserved. A legacy record carrying `dismissedAt` without
+  `dismissCount` is interpreted as one prior dismissal. The in-memory
+  lifecycle is a discriminated union (`InstallOfferState`) evaluated by pure
+  functions taking the environment and clock explicitly.
+
 ### Persisted App State
 
 The installable app should remember the user's last viewed location so reopening
@@ -1508,10 +1586,11 @@ Current behavior:
   state, unless routing or analytics needs make canonicalization useful later.
 - If `localStorage` is unavailable, private, or cleared, silently fall back to
   the default location.
-- Record a local `organicVisitCount` for the future install-app prompt. This is
-  not analytics: it stays on the device, is not sent to the backend, and exists
-  only so the UI can avoid showing a prompt before the user has demonstrated
-  repeat interest.
+- Persist on-device `installPrompt` state (`organicVisitCount`, `dismissCount`,
+  `dismissedAt`, `installedAt`, `lastSeenAt`) for the "Add to home screen"
+  offer above. This is not analytics: it stays on the device, is never sent to
+  the backend, and gates repeat-visit eligibility, 90-day snooze, and
+  permanent dismissal.
 - Persist the chosen temperature unit. The dashboard, the locations page, and
   the embed all read it through `useTemperatureUnit`, falling back to the
   location default, and follow a change made in another tab. The latest
@@ -1528,7 +1607,6 @@ Potential future persisted preferences:
 
 - selected temperature plot mode
 - dismissed existing-site adoption banner
-- dismissed or snoozed install-app prompt
 
 ## External Embeds And Third-Party Data
 

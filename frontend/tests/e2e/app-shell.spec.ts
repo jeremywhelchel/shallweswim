@@ -308,6 +308,9 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/static/plots/nyc/**", async (route) => {
     await route.fulfill({ body: onePixelPng, contentType: "image/png" });
   });
+  await page.route("**/static/apple-touch-icon.png", async (route) => {
+    await route.fulfill({ body: onePixelPng, contentType: "image/png" });
+  });
   await page.route("**/static/tidecharts/**", async (route) => {
     await route.fulfill({ body: onePixelPng, contentType: "image/png" });
   });
@@ -807,4 +810,364 @@ test("embed reports conditions and bootstrap failures without app chrome @deskto
     page.getByRole("heading", { name: "Unable to load swimming conditions" }),
   ).toBeVisible();
   await expect(page.getByRole("navigation")).toHaveCount(0);
+});
+
+test("shows native Android install offer on 5th visit and installs on click", async ({
+  page,
+}) => {
+  test.skip(
+    test.info().project.name !== "mobile-chromium",
+    "Native mobile install prompt behavior is covered in mobile Chromium.",
+  );
+
+  await page.addInitScript(() => {
+    if (!window.localStorage.getItem("shallweswim.appPreferences")) {
+      window.localStorage.setItem(
+        "shallweswim.appPreferences",
+        JSON.stringify({
+          version: 1,
+          installPrompt: { organicVisitCount: 4 },
+        }),
+      );
+    }
+  });
+
+  await gotoApp(page, "/nyc");
+
+  await expect(
+    page.getByRole("heading", { name: "shall we swim today?" }),
+  ).toBeVisible();
+  const offer = page.getByRole("complementary", {
+    name: "Add to home screen",
+  });
+  await expect(offer).toHaveCount(0);
+
+  const eventResult = await page.evaluate(() => {
+    const win = window as Window & { __promptCalls?: number };
+    win.__promptCalls = 0;
+    const event = new Event("beforeinstallprompt", { cancelable: true });
+    Object.defineProperty(event, "prompt", {
+      value: () => {
+        win.__promptCalls = (win.__promptCalls ?? 0) + 1;
+        return Promise.resolve();
+      },
+    });
+    Object.defineProperty(event, "userChoice", {
+      value: Promise.resolve({ outcome: "accepted", platform: "web" }),
+    });
+    window.dispatchEvent(event);
+    return { defaultPrevented: event.defaultPrevented };
+  });
+  expect(eventResult.defaultPrevented).toBe(true);
+
+  await expect(offer).toBeVisible();
+  await expect(offer).toContainText("Add to home screen");
+  await expect(offer).toContainText("Check conditions in one tap.");
+  await expect(
+    page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    })),
+  ).resolves.toEqual({ scrollWidth: 390, clientWidth: 390 });
+
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          JSON.parse(
+            window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+          ).installPrompt?.lastSeenAt,
+      ),
+    )
+    .toBe("2026-05-13T11:30:00.000Z");
+
+  await offer.getByRole("button", { name: "Install", exact: true }).click();
+  await expect(offer).toHaveCount(0);
+  await expect(
+    page.evaluate(
+      () => (window as Window & { __promptCalls?: number }).__promptCalls,
+    ),
+  ).resolves.toBe(1);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          JSON.parse(
+            window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+          ).installPrompt?.installedAt,
+      ),
+    )
+    .toBe("2026-05-13T11:30:00.000Z");
+});
+
+test("shows iOS manual install offer on 5th visit and suppresses in-app browsers", async ({
+  page,
+}) => {
+  test.skip(
+    test.info().project.name !== "mobile-chromium",
+    "iOS install prompt behavior is covered in mobile Chromium.",
+  );
+
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    });
+    Object.defineProperty(navigator, "maxTouchPoints", {
+      configurable: true,
+      value: 5,
+    });
+    Object.defineProperty(navigator, "userAgentData", {
+      configurable: true,
+      value: undefined,
+    });
+    window.localStorage.setItem(
+      "shallweswim.appPreferences",
+      JSON.stringify({
+        version: 1,
+        installPrompt: { organicVisitCount: 4 },
+      }),
+    );
+  });
+
+  await gotoApp(page, "/nyc");
+
+  const offer = page.getByRole("complementary", {
+    name: "Add to home screen",
+  });
+  await expect(offer).toBeVisible();
+  await expect(offer).toContainText("Add to home screen");
+  await expect(offer).toContainText("Share, then Add to Home Screen");
+  await expect(
+    offer.getByRole("button", { name: "Install", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    })),
+  ).resolves.toEqual({ scrollWidth: 390, clientWidth: 390 });
+
+  // Scrolling to the bottom leaves the last location link clear of the fixed bar.
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  const allLocationsLink = page.getByRole("link", { name: "All", exact: true });
+  const linkBox = await allLocationsLink.boundingBox();
+  const offerBox = await offer.boundingBox();
+  expect(linkBox).not.toBeNull();
+  expect(offerBox).not.toBeNull();
+  if (linkBox && offerBox) {
+    expect(linkBox.y + linkBox.height).toBeLessThanOrEqual(offerBox.y);
+  }
+
+  // An iOS in-app browser (Instagram) stays silent even past 5 visits.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22A3354 Instagram 350.0.0.0",
+    });
+  });
+  await gotoApp(page, "/nyc");
+  await expect(
+    page.getByRole("heading", { name: "shall we swim today?" }),
+  ).toBeVisible();
+  await expect(offer).toHaveCount(0);
+});
+
+test("shows no install offer inside the installed standalone app", async ({
+  page,
+}) => {
+  test.skip(
+    test.info().project.name !== "mobile-chromium",
+    "Standalone install-offer suppression is covered in mobile Chromium.",
+  );
+
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    });
+    Object.defineProperty(navigator, "maxTouchPoints", {
+      configurable: true,
+      value: 5,
+    });
+    const originalMatchMedia = window.matchMedia.bind(window);
+    window.matchMedia = (query: string) =>
+      query === "(display-mode: standalone)"
+        ? ({
+            matches: true,
+            media: query,
+            onchange: null,
+            addListener: () => {},
+            removeListener: () => {},
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            dispatchEvent: () => false,
+          } as MediaQueryList)
+        : originalMatchMedia(query);
+
+    window.localStorage.setItem(
+      "shallweswim.appPreferences",
+      JSON.stringify({
+        version: 1,
+        installPrompt: { organicVisitCount: 10 },
+      }),
+    );
+  });
+
+  await gotoApp(page, "/nyc");
+  await expect(
+    page.getByRole("heading", { name: "shall we swim today?" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("complementary", { name: "Add to home screen" }),
+  ).toHaveCount(0);
+  await expect(
+    page.evaluate(
+      () =>
+        JSON.parse(
+          window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+        ).installPrompt?.organicVisitCount,
+    ),
+  ).resolves.toBe(10);
+});
+
+test("snoozes install offer for 90 days on first dismissal and hides permanently on second", async ({
+  page,
+}) => {
+  test.skip(
+    test.info().project.name !== "mobile-chromium",
+    "Install-offer dismissal lifecycle is covered in mobile Chromium.",
+  );
+
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    });
+    Object.defineProperty(navigator, "maxTouchPoints", {
+      configurable: true,
+      value: 5,
+    });
+    Object.defineProperty(navigator, "userAgentData", {
+      configurable: true,
+      value: undefined,
+    });
+    if (!window.localStorage.getItem("shallweswim.appPreferences")) {
+      window.localStorage.setItem(
+        "shallweswim.appPreferences",
+        JSON.stringify({
+          version: 1,
+          installPrompt: { organicVisitCount: 5 },
+        }),
+      );
+    }
+  });
+
+  await gotoApp(page, "/nyc");
+  const offer = page.getByRole("complementary", {
+    name: "Add to home screen",
+  });
+  await expect(offer).toBeVisible();
+
+  // First dismissal hides and snoozes for 90 days.
+  await offer.getByRole("button", { name: "Dismiss install offer" }).click();
+  await expect(offer).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          JSON.parse(
+            window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+          ).installPrompt,
+      ),
+    )
+    .toMatchObject({
+      dismissCount: 1,
+      dismissedAt: "2026-05-13T11:30:00.000Z",
+    });
+
+  // Reload within 90 days keeps it hidden.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(
+    page.getByRole("heading", { name: "shall we swim today?" }),
+  ).toBeVisible();
+  await expect(offer).toHaveCount(0);
+
+  // Backdate dismissedAt past 90 days -> offer returns.
+  await page.evaluate(() => {
+    const raw = JSON.parse(
+      window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+    );
+    raw.installPrompt.dismissedAt = "2026-02-11T11:30:00.000Z";
+    window.localStorage.setItem(
+      "shallweswim.appPreferences",
+      JSON.stringify(raw),
+    );
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(offer).toBeVisible();
+
+  // Second dismissal hides permanently, even well past 90 days.
+  await offer.getByRole("button", { name: "Dismiss install offer" }).click();
+  await expect(offer).toHaveCount(0);
+  await page.evaluate(() => {
+    const raw = JSON.parse(
+      window.localStorage.getItem("shallweswim.appPreferences") ?? "{}",
+    );
+    raw.installPrompt.dismissedAt = "2025-01-01T00:00:00.000Z";
+    window.localStorage.setItem(
+      "shallweswim.appPreferences",
+      JSON.stringify(raw),
+    );
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(
+    page.getByRole("heading", { name: "shall we swim today?" }),
+  ).toBeVisible();
+  await expect(offer).toHaveCount(0);
+});
+
+test("shows no install offer on desktop browsers @desktop", async ({
+  page,
+}) => {
+  test.skip(
+    test.info().project.name !== "desktop-chromium",
+    "Desktop install-offer suppression is covered in desktop Chromium.",
+  );
+
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      "shallweswim.appPreferences",
+      JSON.stringify({
+        version: 1,
+        installPrompt: { organicVisitCount: 10 },
+      }),
+    );
+  });
+
+  await gotoApp(page, "/nyc");
+  await expect(
+    page.getByRole("heading", { name: "shall we swim today?" }),
+  ).toBeVisible();
+
+  const defaultPrevented = await page.evaluate(() => {
+    const event = new Event("beforeinstallprompt", { cancelable: true });
+    Object.defineProperty(event, "prompt", {
+      value: () => Promise.resolve(),
+    });
+    Object.defineProperty(event, "userChoice", {
+      value: Promise.resolve({ outcome: "accepted", platform: "web" }),
+    });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+
+  expect(defaultPrevented).toBe(false);
+  await expect(
+    page.getByRole("complementary", { name: "Add to home screen" }),
+  ).toHaveCount(0);
 });

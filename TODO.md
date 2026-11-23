@@ -121,12 +121,6 @@
 
 ### Installable App And Durable Web
 
-- Decide whether to add an install-app butter bar for the launched React app.
-  The local preference store already records `installPrompt.organicVisitCount`
-  for this purpose; use it only as on-device UI state. The prompt should appear
-  only after enough organic use, should not appear in standalone/PWA display
-  mode, and should support permanent dismissal via the same local preference
-  store.
 - Consider richer durable app HTML only after there is a clear consumer need.
   The current FastAPI-rendered app shell already provides location-aware
   title/meta/canonical tags, JSON API discovery links, compact no-JavaScript

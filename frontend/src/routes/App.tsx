@@ -7,7 +7,6 @@ import { assertNever } from "../lib/assertNever";
 import {
   clearLastLocationCode,
   getLastLocationCode,
-  recordAppVisit,
   setLastLocationCode,
 } from "../lib/preferences";
 import { EmbedPage } from "../pages/EmbedPage";
@@ -98,12 +97,6 @@ export function LocationRoute() {
 }
 
 export function App() {
-  useEffect(() => {
-    if (!/^\/[^/]+\/embed\/?$/.test(window.location.pathname)) {
-      recordAppVisit();
-    }
-  }, []);
-
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>

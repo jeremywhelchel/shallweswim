@@ -4,6 +4,9 @@ import {
   getTemperatureUnit,
   readAppPreferences,
   recordAppVisit,
+  recordInstallPromptDismissal,
+  recordInstallPromptInstalled,
+  recordInstallPromptSeen,
   resetPreferenceRuntimeForTests,
   setLastLocationCode,
   setTemperatureUnit,
@@ -116,4 +119,86 @@ test("treats browser storage failures as non-fatal", () => {
 
   getItem.mockRestore();
   setItem.mockRestore();
+});
+
+test("records install prompt dismissals, installs, and impressions", () => {
+  writeAppPreferences({
+    version: 1,
+    lastLocationCode: "nyc",
+    installPrompt: { organicVisitCount: 5 },
+  });
+
+  recordInstallPromptSeen("2026-11-22T12:00:00.000Z");
+  expect(readAppPreferences().installPrompt).toEqual({
+    organicVisitCount: 5,
+    lastSeenAt: "2026-11-22T12:00:00.000Z",
+  });
+
+  recordInstallPromptDismissal("2026-11-22T12:01:00.000Z");
+  expect(readAppPreferences().installPrompt).toEqual({
+    organicVisitCount: 5,
+    lastSeenAt: "2026-11-22T12:00:00.000Z",
+    dismissCount: 1,
+    dismissedAt: "2026-11-22T12:01:00.000Z",
+  });
+
+  recordInstallPromptDismissal("2027-03-01T12:00:00.000Z");
+  expect(readAppPreferences().installPrompt).toEqual({
+    organicVisitCount: 5,
+    lastSeenAt: "2026-11-22T12:00:00.000Z",
+    dismissCount: 2,
+    dismissedAt: "2027-03-01T12:00:00.000Z",
+  });
+
+  recordInstallPromptInstalled("2027-03-02T12:00:00.000Z");
+  expect(readAppPreferences()).toEqual({
+    version: 1,
+    lastLocationCode: "nyc",
+    installPrompt: {
+      organicVisitCount: 5,
+      lastSeenAt: "2026-11-22T12:00:00.000Z",
+      dismissCount: 2,
+      dismissedAt: "2027-03-01T12:00:00.000Z",
+      installedAt: "2027-03-02T12:00:00.000Z",
+    },
+  });
+});
+
+test("counts a legacy dismissedAt without dismissCount as one prior dismissal", () => {
+  writeAppPreferences({
+    version: 1,
+    installPrompt: {
+      organicVisitCount: 6,
+      dismissedAt: "2026-05-01T00:00:00.000Z",
+    },
+  });
+
+  recordInstallPromptDismissal("2026-11-22T00:00:00.000Z");
+
+  expect(readAppPreferences().installPrompt).toEqual({
+    organicVisitCount: 6,
+    dismissCount: 2,
+    dismissedAt: "2026-11-22T00:00:00.000Z",
+  });
+});
+
+test("drops invalid installPrompt subfields during normalization", () => {
+  window.localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      installPrompt: {
+        organicVisitCount: 5.9,
+        dismissCount: 0,
+        dismissedAt: "",
+        installedAt: 123,
+        lastSeenAt: "",
+      },
+    }),
+  );
+
+  expect(readAppPreferences()).toEqual({
+    version: 1,
+    installPrompt: { organicVisitCount: 5 },
+  });
 });

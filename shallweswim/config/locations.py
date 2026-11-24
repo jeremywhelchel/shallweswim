@@ -1498,6 +1498,24 @@ _CONFIG_LIST = [
             ),
         ),
         presentation=LocationPresentationConfig(
+            resources=[
+                PresentationLinkConfig(
+                    label="SFPUC Beaches and Bay water quality",
+                    url="https://webapps.sfpuc.org/sapps/beachesandbay.html",
+                    description=(
+                        "Official San Francisco beach water quality postings and "
+                        "sample results."
+                    ),
+                ),
+                PresentationLinkConfig(
+                    label="SwimSF",
+                    url="https://swimsf.com/",
+                    description=(
+                        "Local San Francisco Bay dashboard with Aquatic Park buoy "
+                        "readings, bay currents, and weather."
+                    ),
+                ),
+            ],
             webcam=WebcamConfig(
                 provider=types.WebcamProvider.YOUTUBE_LIVE,
                 channel_id="UCnlzUImPPun6OpOEaT7X2aw",

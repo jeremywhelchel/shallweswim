@@ -1497,11 +1497,38 @@ _CONFIG_LIST = [
                 "wind and harbor traffic can still change swimmer-facing conditions."
             ),
         ),
+        presentation=LocationPresentationConfig(
+            webcam=WebcamConfig(
+                provider=types.WebcamProvider.YOUTUBE_LIVE,
+                channel_id="UCnlzUImPPun6OpOEaT7X2aw",
+                embed_url=(
+                    "https://www.youtube.com/embed/live_stream"
+                    "?channel=UCnlzUImPPun6OpOEaT7X2aw"
+                    "&enablejsapi=1&controls=0&playsinline=1"
+                    "&iv_load_policy=3&rel=0"
+                ),
+                watch_url=(
+                    "https://www.youtube.com/channel/UCnlzUImPPun6OpOEaT7X2aw/live"
+                ),
+                note=(
+                    "Rooftop view overlooking Aquatic Park from the "
+                    "South End Rowing Club."
+                ),
+                source=PresentationLinkConfig(
+                    label="South End Rowing Club Rooftop Cam",
+                    url=(
+                        "https://www.youtube.com/channel/UCnlzUImPPun6OpOEaT7X2aw/live"
+                    ),
+                    description=(
+                        "Live view of Aquatic Park from the South End Rowing Club."
+                    ),
+                ),
+            ),
+        ),
         description=(
             "A sheltered San Francisco Bay swim area beside the historic "
             "Aquatic Park piers."
         ),
-        # webcam https://dolphinclub.org/weather/ (code in page JS source...)
     ),
     LocationConfig(
         code="sdf",

@@ -66,8 +66,9 @@ def test_configured_citation_keys_match_archive_contract() -> None:
             "tide_source": "coops:tide:9447130",
         },
         "sfo": {
-            "historic_temp_source": "ndbc:temperature:46237",
-            "live_temp_source": "ndbc:temperature:46237",
+            "currents_source": "coops:currents:SFB1204",
+            "historic_temp_source": "nwis:temperature:374938122251801:00010",
+            "live_temp_source": "nwis:temperature:374938122251801:00010",
             "tide_source": "coops:tide:9414305",
         },
         "tst": {

@@ -1452,7 +1452,6 @@ _CONFIG_LIST = [
         ),
     ),
     LocationConfig(
-        # TODO more SF stuff can be added. see here: https://dolphinclub.org/weather/
         code="sfo",
         name="San Francisco",
         nav_label="San Francisco, CA",
@@ -1463,30 +1462,17 @@ _CONFIG_LIST = [
         longitude=-122.426,
         timezone=pytz.timezone("US/Pacific"),
         default_temperature_unit="F",
-        # The San Francisco, CA - Station ID: 9414290 water temperature sensor
-        # remains disabled. Originally flagged 2025-01-17; NOAA re-reviewed and
-        # re-flagged it on 2025-12-10 22:23:00 ("Suspect Data - Data failed to
-        # meet QC standards - under review"). Tide predictions and water level
-        # observations at 9414290 are live, but its water temperature sensor
-        # (E1) is status=0/no data. NDBC 46237 below remains the live temp
-        # source for SFO.
-        # live_temp_source=CoopsTempFeedConfig(
-        #     station=9414290,
-        #     name="San Francisco, CA",
-        #     live_enabled=False,
-        # ),
-        # Alternative buoy that's further away. Note that this could be as much
-        # as 5 degrees off the Bay location!
         **_shared_temp_sources(
-            NdbcTempFeedConfig(
-                station="46237",
-                name="San Francisco Bar Buoy",
+            NwisTempFeedConfig(
+                site_no="374938122251801",
+                parameter_cd="00010",
+                name="Alcatraz Island",
                 display_note=(
-                    "San Francisco Bar Buoy is outside the Golden Gate; "
-                    "Aquatic Park is sheltered inside the bay."
+                    "Alcatraz Island is inside San Francisco Bay about 1.3 miles "
+                    "north of Aquatic Park; sheltered cove temperatures can differ."
                 ),
-                # Earliest year the provider holds, from the 2026-09-15 backfill.
-                start_year=2007,
+                # Earliest year the provider holds, from the 2026-11-24 backfill.
+                start_year=2003,
             )
         ),
         tide_source=CoopsTideFeedConfig(
@@ -1495,6 +1481,15 @@ _CONFIG_LIST = [
             display_note=(
                 "North Point Pier is inside San Francisco Bay near Aquatic Park; "
                 "wind and harbor traffic can still change swimmer-facing conditions."
+            ),
+        ),
+        currents_source=CoopsCurrentsFeedConfig(
+            stations=["SFB1204"],
+            name="Alcatraz Island, SW of",
+            display_note=(
+                "Predictions are for the main shipping channel about 0.5 miles "
+                "north of Fort Mason, where currents run much stronger than "
+                "inside sheltered Aquatic Park."
             ),
         ),
         presentation=LocationPresentationConfig(

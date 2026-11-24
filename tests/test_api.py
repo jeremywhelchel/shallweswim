@@ -378,10 +378,19 @@ def test_app_bootstrap_endpoint(test_client: TestClient) -> None:
 
     sfo = data["locations"]["sfo"]
     assert sfo["metadata"]["features"]["tides"] is True
-    assert sfo["metadata"]["features"]["currents"] is False
+    assert sfo["metadata"]["features"]["currents"] is True
     assert sfo["metadata"]["features"]["water_movement_planning"] is True
     assert sfo["metadata"]["features"]["water_movement_detail"] is True
-    assert sfo["metadata"]["features"]["water_movement_detail_plot_type"] == "tide"
+    assert (
+        sfo["metadata"]["features"]["water_movement_detail_plot_type"] == "current_tide"
+    )
+
+    san = data["locations"]["san"]
+    assert san["metadata"]["features"]["tides"] is True
+    assert san["metadata"]["features"]["currents"] is False
+    assert san["metadata"]["features"]["water_movement_planning"] is True
+    assert san["metadata"]["features"]["water_movement_detail"] is True
+    assert san["metadata"]["features"]["water_movement_detail_plot_type"] == "tide"
 
     chi = data["locations"]["chi"]
     assert chi["metadata"]["features"]["webcam"] is True

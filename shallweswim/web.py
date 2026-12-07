@@ -632,10 +632,17 @@ def frontend_app_shell_response(
 
 @app.get("/", include_in_schema=False)
 async def frontend_root() -> responses.Response:
-    """Serve the React app shell for the default location dashboard."""
+    """Serve the React app shell for the default location dashboard.
+
+    Canonical metadata points to ``/{default_location_code}`` so crawlers do not
+    see ``/`` and the default location route as conflicting self-canonical
+    duplicates while ``/`` remains a 200 entry point for returning users and the
+    installed PWA.
+    """
+    cfg = _root_config()
     return frontend_app_shell_response(
-        path="/",
-        cfg=_root_config(),
+        path=f"/{cfg.code}",
+        cfg=cfg,
         include_website=True,
     )
 

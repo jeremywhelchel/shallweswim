@@ -430,7 +430,12 @@ def test_root_app_route_renders_default_location_metadata(tmp_path) -> None:
     _assert_tag_with_attrs(
         response.text,
         "link",
-        ['rel="canonical"', f'href="{canonical.CANONICAL_BASE_URL}/"'],
+        ['rel="canonical"', f'href="{canonical.CANONICAL_BASE_URL}/{cfg.code}"'],
+    )
+    _assert_tag_with_attrs(
+        response.text,
+        "meta",
+        ['property="og:url"', f'content="{canonical.CANONICAL_BASE_URL}/{cfg.code}"'],
     )
     _assert_tag_with_attrs(
         response.text,
@@ -475,6 +480,7 @@ def test_root_app_route_renders_default_location_metadata(tmp_path) -> None:
         ],
     )
     assert '"@type": "WebSite"' in response.text
+    assert f'"url": "{canonical.CANONICAL_BASE_URL}/"' in response.text
     assert '"@type": "WebPage"' in response.text
     assert '"@type": "Place"' in response.text
     assert "<noscript>" in response.text
@@ -640,9 +646,16 @@ def test_canonical_html_routes_expose_real_config_metadata(tmp_path) -> None:
         else:
             app.state.frontend_dist = original_frontend_dist
 
+    expected_canonical_paths = {
+        "/": f"/{config.DEFAULT_LOCATION_CODE}",
+        "/locations": "/locations",
+        "/nyc": "/nyc",
+    }
+
     for path, response in responses.items():
         assert response.status_code == 200
-        assert f'href="{canonical.canonical_url(path)}"' in response.text
+        canonical_path = expected_canonical_paths[path]
+        assert f'href="{canonical.canonical_url(canonical_path)}"' in response.text
         assert '<link rel="alternate" type="application/json"' in response.text
         assert '<script type="application/ld+json">' in response.text
 

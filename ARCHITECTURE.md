@@ -942,6 +942,9 @@ be tuned from production or local logs.
 - Canonical production host is `https://shallweswim.today`
 - `www.shallweswim.today` redirects to the apex host with a permanent redirect
 - `/`, `/locations`, and enabled `/{location}` routes serve the React app shell
+- `/` points its canonical metadata at `/{DEFAULT_LOCATION_CODE}` so crawlers do
+  not see `/` and the default location page as conflicting duplicates, while
+  keeping `/` as an HTTP 200 entry point for returning users and the PWA
 - `/robots.txt` advertises `/sitemap.xml`
 - `/sitemap.xml` lists `/locations` and enabled location pages
 
